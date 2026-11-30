@@ -2,7 +2,8 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="L2 二级 SSD 缓存存储卷管理"
-        Width="680" Height="460" ResizeMode="NoResize"
+        Icon="pack://application:,,,/Assets/app.ico"
+        Width="740" Height="460" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         Background="#F3F6FA">
     <Grid Margin="14">
@@ -15,21 +16,23 @@
         <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="75"/>
-                    <ColumnDefinition Width="150"/>
-                    <ColumnDefinition Width="70"/>
+                    <ColumnDefinition Width="62"/>
+                    <ColumnDefinition Width="125"/>
+                    <ColumnDefinition Width="52"/>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="90"/>
+                    <ColumnDefinition Width="68"/>
                     <ColumnDefinition Width="75"/>
+                    <ColumnDefinition Width="65"/>
                     <ColumnDefinition Width="95"/>
                 </Grid.ColumnDefinitions>
                 <TextBlock Grid.Column="0" Text="卷名称：" VerticalAlignment="Center"/>
                 <TextBox x:Name="TxtL2Name" Grid.Column="1" Text="NVMe L2 缓存" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
                 <TextBlock Grid.Column="2" Text="路径：" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtL2Path" Grid.Column="3" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-                <TextBlock Grid.Column="4" Text="容量(MB)：" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtL2Size" Grid.Column="5" Text="256" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-                <Button Grid.Column="6" Content="+ 创建 L2" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnCreate_Click"/>
+                <TextBox x:Name="TxtL2Path" Grid.Column="3" VerticalContentAlignment="Center" Margin="0,0,4,0"/>
+                <Button Grid.Column="4" Content="浏览..." Style="{StaticResource ToolbarBtn}" Margin="0,0,8,0" Padding="6,4" Click="BtnBrowseL2_Click"/>
+                <TextBlock Grid.Column="5" Text="容量(MB)：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtL2Size" Grid.Column="6" Text="256" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <Button Grid.Column="7" Content="+ 创建 L2" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnCreate_Click"/>
             </Grid>
         </Border>
 

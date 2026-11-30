@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using TurboCache.Wpf.Models;
 using TurboCache.Wpf.Services;
+using Forms = System.Windows.Forms;
 
 namespace TurboCache.Wpf.Windows
 {
@@ -19,6 +20,18 @@ namespace TurboCache.Wpf.Windows
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "TurboCache", $"l2_ssd_{DateTime.Now:HHmmss}.tcl2");
             Loaded += async (_, __) => await LoadAsync();
+        }
+
+        private void BtnBrowseL2_Click(object sender, RoutedEventArgs e)
+        {
+            using (var dlg = new Forms.FolderBrowserDialog())
+            {
+                dlg.Description = "选择存放 L2 SSD 二级缓存文件的文件夹（建议选高速 NVMe SSD 分区）";
+                if (dlg.ShowDialog() == Forms.DialogResult.OK)
+                {
+                    TxtL2Path.Text = Path.Combine(dlg.SelectedPath, $"l2_ssd_{DateTime.Now:HHmmss}.tcl2");
+                }
+            }
         }
 
         private async Task LoadAsync()
