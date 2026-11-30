@@ -62,8 +62,8 @@
                             <Border x:Name="BadgeWinFsp" Background="#EEF2F7" CornerRadius="4" Padding="6,2" Margin="0,0,6,4">
                                 <TextBlock x:Name="TxtWinFspBadge" Text="WinFsp: 检测中" FontSize="11" Foreground="#4A5568"/>
                             </Border>
-                            <Border x:Name="BadgeKernel" Background="#EEF2F7" CornerRadius="4" Padding="6,2" Margin="0,0,0,4">
-                                <TextBlock x:Name="TxtKernelBadge" Text="内核驱动: 检测中" FontSize="11" Foreground="#4A5568"/>
+                            <Border x:Name="BadgeKernel" Background="#EEF2F7" CornerRadius="4" Padding="6,2" Margin="0,0,0,4" MouseLeftButtonUp="BadgeAdmin_Click">
+                                <TextBlock x:Name="TxtKernelBadge" Text="权限: 检测中" FontSize="11" Foreground="#4A5568"/>
                             </Border>
                         </WrapPanel>
                     </StackPanel>

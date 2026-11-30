@@ -37,6 +37,8 @@ pub struct TaskSummary {
     pub backend_mode: String,
     #[serde(default)]
     pub native_volume_active: bool,
+    #[serde(default)]
+    pub takeover_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_drive: Option<String>,
 }
@@ -60,9 +62,21 @@ pub struct ManagedTask {
     native_paused: bool,
     #[cfg(windows)]
     pub winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle>,
+    #[cfg(windows)]
+    pub volume_takeover: Option<crate::volume_takeover::VolumeTakeoverGuard>,
 }
 
 impl ManagedTask {
+    #[cfg(windows)]
+    pub fn is_kernel_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn is_winfsp_takeover_active(&self) -> bool {
+        self.volume_takeover.is_some() && self.winfsp_mount.is_some()
+    }
+
     #[cfg(windows)]
     fn start_native(&mut self) -> Result<(), String> {
         self.native = None;
@@ -95,6 +109,11 @@ impl ManagedTask {
     }
 
     fn summary(&self) -> TaskSummary {
+        #[cfg(windows)]
+        let takeover_active = self.is_winfsp_takeover_active();
+        #[cfg(not(windows))]
+        let takeover_active = false;
+
         #[allow(unused_mut)]
         let mut summary = TaskSummary {
             config: self.engine.config(),
@@ -102,6 +121,7 @@ impl ManagedTask {
             history: self.history.iter().cloned().collect(),
             backend_mode: self.backend_mode.clone(),
             native_volume_active: false,
+            takeover_active,
             mounted_drive: self.mounted_drive.clone(),
         };
         #[cfg(windows)]
@@ -172,6 +192,15 @@ impl AppState {
         };
         if state.store_path().exists() {
             state.load_from_disk();
+        }
+        #[cfg(windows)]
+        {
+            let active_drives = state.active_takeover_drives();
+            let restored =
+                crate::volume_takeover::restore_orphan_records(&state.data_dir, &active_drives);
+            for drv in restored {
+                println!("[TurboCache Service] 启动自愈：已自动还原残留原盘符 {}", drv);
+            }
         }
         state
     }
@@ -247,6 +276,12 @@ impl AppState {
             }) {
                 return Err(format!("{letter}: 已配置原盘缓存任务"));
             }
+            #[cfg(windows)]
+            crate::volume_takeover::validate_takeover_hard_rules(
+                volume_letter,
+                &self.data_dir,
+                cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
+            )?;
         }
         if cfg.id.trim().is_empty() {
             let tasks = self.tasks.lock().unwrap();
@@ -269,16 +304,66 @@ impl AppState {
     fn create_task_internal(&self, mut cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
         cfg.validate()?;
         let volume_task = matches!(cfg.target, TargetBackendConfig::WindowsVolume { .. });
-        if volume_task {
-            cfg.block_size = turbocache_core::BlockSize::Kb4;
-            cfg.l2_gather_interval = turbocache_core::GatherInterval::Instant;
-        }
-        let binding = self.check_l2_binding(&mut cfg, None, volume_task);
+        let binding = self.check_l2_binding(&mut cfg, None, volume_task && persist);
         if !volume_task {
             binding.as_ref().map_err(Clone::clone)?;
         }
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
+        }
+
+        // 方案 1：WindowsVolume 优先通过 WinFsp 原盘符无缝接管（免签名、保留原路径如 F:\，完整支持 L1+L2/延迟写）
+        #[cfg(windows)]
+        if let TargetBackendConfig::WindowsVolume { ref volume_letter } = cfg.target {
+            if let Ok(()) = binding {
+                match start_winfsp_takeover(&self.data_dir, &cfg, volume_letter) {
+                    Ok((engine, handle, guard, backend_mode, mounted)) => {
+                        let task = ManagedTask {
+                            engine,
+                            history: VecDeque::with_capacity(60),
+                            last_read_bytes: 0,
+                            last_write_bytes: 0,
+                            backend_mode,
+                            mounted_drive: Some(mounted),
+                            native: None,
+                            native_paused: false,
+                            winfsp_mount: Some(handle),
+                            volume_takeover: Some(guard),
+                        };
+                        let summary = task.summary();
+                        self.tasks.lock().unwrap().insert(cfg.id.clone(), task);
+                        if persist {
+                            self.save_to_disk();
+                        }
+                        return Ok(summary);
+                    }
+                    Err(takeover_err) => {
+                        // 保存任务为“待接管”状态（例如尚未以管理员权限启动，提权重启后将自动接管）
+                        let engine = Arc::new(
+                            CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume))
+                                .map_err(|e| format!("初始化任务失败: {}", e))?,
+                        );
+                        let task = ManagedTask {
+                            engine,
+                            history: VecDeque::with_capacity(60),
+                            last_read_bytes: 0,
+                            last_write_bytes: 0,
+                            backend_mode: format!("{volume_letter} 原盘待接管：{takeover_err}"),
+                            mounted_drive: None,
+                            native: None,
+                            native_paused: false,
+                            winfsp_mount: None,
+                            volume_takeover: None,
+                        };
+                        let summary = task.summary();
+                        self.tasks.lock().unwrap().insert(cfg.id.clone(), task);
+                        if persist {
+                            self.save_to_disk();
+                        }
+                        return Ok(summary);
+                    }
+                }
+            }
         }
 
         #[cfg(windows)]
@@ -338,7 +423,10 @@ impl AppState {
             TargetBackendConfig::WindowsVolume { volume_letter } => {
                 (
                     Arc::new(InactiveVolume),
-                    format!("{volume_letter} 原盘缓存尚未接管"),
+                    match &binding {
+                        Ok(()) => format!("{volume_letter} 原盘待接管"),
+                        Err(err) => format!("{volume_letter} 原盘待接管：{err}"),
+                    },
                 )
             }
         };
@@ -373,28 +461,22 @@ impl AppState {
             }
         }
 
-        #[allow(unused_mut)]
-        let mut task = ManagedTask {
-                engine,
-                history: VecDeque::with_capacity(60),
-                last_read_bytes: 0,
-                last_write_bytes: 0,
-                backend_mode,
-                mounted_drive,
-                #[cfg(windows)]
-                native: None,
-                #[cfg(windows)]
-                native_paused: false,
-                #[cfg(windows)]
-                winfsp_mount,
+        let task = ManagedTask {
+            engine,
+            history: VecDeque::with_capacity(60),
+            last_read_bytes: 0,
+            last_write_bytes: 0,
+            backend_mode,
+            mounted_drive,
+            #[cfg(windows)]
+            native: None,
+            #[cfg(windows)]
+            native_paused: false,
+            #[cfg(windows)]
+            winfsp_mount,
+            #[cfg(windows)]
+            volume_takeover: None,
         };
-        #[cfg(windows)]
-        if volume_task {
-            match binding {
-                Ok(()) => { let _ = task.start_native(); }
-                Err(err) => task.backend_mode = format!("原盘未接管：{err}"),
-            }
-        }
         let summary = task.summary();
         self.tasks.lock().unwrap().insert(cfg.id.clone(), task);
 
@@ -411,6 +493,83 @@ impl AppState {
             .values()
             .filter_map(|t| t.mounted_drive.clone())
             .collect()
+    }
+
+    #[cfg(windows)]
+    pub fn active_takeover_drives(&self) -> Vec<String> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|t| t.volume_takeover.as_ref().map(|g| g.record().drive_letter.clone()))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub fn active_takeover_records(&self) -> Vec<crate::volume_takeover::TakeoverRecord> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|t| t.volume_takeover.as_ref().map(|g| g.record().clone()))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub fn retry_volume_takeover(&self, id: &str) -> Result<TaskSummary, String> {
+        let _change = self.config_change.lock().unwrap();
+        let mut cfg = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
+            if task.is_winfsp_takeover_active() {
+                task.engine.resume();
+                return Ok(task.summary());
+            }
+            task.engine.config()
+        };
+        let TargetBackendConfig::WindowsVolume { ref volume_letter } = cfg.target else {
+            return Err("该任务不是原盘符接管任务".into());
+        };
+        let vol_letter = volume_letter.clone();
+        let old_cfg = cfg.clone();
+        self.check_l2_binding(&mut cfg, Some(&old_cfg), true)?;
+        crate::volume_takeover::validate_takeover_hard_rules(
+            &vol_letter,
+            &self.data_dir,
+            cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
+        )?;
+
+        // 先释放占位 InactiveVolume 引擎，避免占用 L2 句柄
+        if let Some(task) = self.tasks.lock().unwrap().get(id) {
+            let _ = task.engine.shutdown();
+        }
+
+        let result = start_winfsp_takeover(&self.data_dir, &cfg, &vol_letter);
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
+        match result {
+            Ok((new_engine, handle, guard, mode, mounted)) => {
+                task.engine = new_engine;
+                task.winfsp_mount = Some(handle);
+                task.volume_takeover = Some(guard);
+                task.backend_mode = mode;
+                task.mounted_drive = Some(mounted);
+                task.last_read_bytes = 0;
+                task.last_write_bytes = 0;
+                task.history.clear();
+                Ok(task.summary())
+            }
+            Err(err) => {
+                task.backend_mode = format!("{vol_letter} 原盘待接管：{err}");
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn restore_orphan_takeovers(&self) -> Vec<String> {
+        let active = self.active_takeover_drives();
+        crate::volume_takeover::restore_orphan_records(&self.data_dir, &active)
     }
 
     pub fn list_tasks(&self) -> Vec<TaskSummary> {
@@ -436,11 +595,18 @@ impl AppState {
         let Some(mut task) = tasks.remove(id) else {
             return Err(format!("任务 {} 不存在", id));
         };
+        // 严格按顺序安全卸载：1. 卸载 WinFsp 停写 → 2. 刷盘并释放缓存 → 3. 还原物理盘原盘符
         #[cfg(windows)]
         if let Some(ref mut mount) = task.winfsp_mount {
             mount.unmount_now();
         }
         let res = task.engine.remove_cache().map_err(|e| e.to_string());
+        #[cfg(windows)]
+        if let Some(ref mut guard) = task.volume_takeover {
+            if let Err(err) = guard.restore_now() {
+                eprintln!("[TurboCache] 删除任务时还原原盘符警告: {err}");
+            }
+        }
         drop(task);
         drop(tasks);
         self.save_to_disk();
@@ -454,16 +620,20 @@ impl AppState {
         let old = engine.config();
         cfg.id = old.id.clone();
         cfg.target = old.target.clone();
-        if matches!(cfg.target, TargetBackendConfig::WindowsVolume { .. }) {
-            cfg.block_size = turbocache_core::BlockSize::Kb4;
-            cfg.l2_gather_interval = turbocache_core::GatherInterval::Instant;
+        #[cfg(windows)]
+        if let TargetBackendConfig::WindowsVolume { ref volume_letter } = cfg.target {
+            crate::volume_takeover::validate_takeover_hard_rules(
+                volume_letter,
+                &self.data_dir,
+                cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
+            )?;
         }
         self.check_l2_binding(&mut cfg, Some(&old), true)?;
         engine.update_config(cfg).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         if matches!(old.target, TargetBackendConfig::WindowsVolume { .. }) {
             if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
-                if !task.native_paused {
+                if task.is_kernel_native() && !task.native_paused {
                     let _ = task.start_native();
                 }
             }
@@ -885,10 +1055,72 @@ impl AppState {
                 mount.unmount_now();
             }
             let _ = task.engine.shutdown();
+            #[cfg(windows)]
+            if let Some(ref mut guard) = task.volume_takeover {
+                if let Err(err) = guard.restore_now() {
+                    eprintln!("[TurboCache] 退出时还原原盘符警告: {err}");
+                }
+            }
         }
         drop(g);
         self.save_to_disk();
     }
+}
+
+#[cfg(windows)]
+fn start_winfsp_takeover(
+    data_dir: &Path,
+    cfg: &CacheTaskConfig,
+    volume_letter: &str,
+) -> Result<
+    (
+        Arc<CacheEngine>,
+        crate::winfsp_fs::WinFspMountHandle,
+        crate::volume_takeover::VolumeTakeoverGuard,
+        String,
+        String,
+    ),
+    String,
+> {
+    let l2_path = cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled);
+    let mut guard =
+        crate::volume_takeover::VolumeTakeoverGuard::acquire(data_dir, &cfg.id, volume_letter, l2_path)?;
+    let rec = guard.record().clone();
+    let source_root = guard.source_root_path();
+    let slot_table = data_dir.join(format!("file_slots_{}.json", cfg.id));
+    let vfs = Arc::new(crate::winfsp_fs::VirtualFileSpaceBackend::new(
+        source_root.clone(),
+        slot_table,
+    ));
+
+    let engine = match CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>) {
+        Ok(e) => Arc::new(e),
+        Err(err) => {
+            let _ = guard.restore_now();
+            return Err(format!("启动缓存引擎失败: {err}"));
+        }
+    };
+
+    let handle = match crate::winfsp_fs::WinFspMountHandle::mount_with_options(
+        source_root,
+        rec.drive_letter.clone(),
+        rec.volume_label.clone(),
+        vfs,
+        Arc::clone(&engine),
+        false,
+        Some(rec.volume_serial),
+        Some(&rec.fs_name),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = engine.shutdown();
+            let _ = guard.restore_now();
+            return Err(err);
+        }
+    };
+
+    let mode = format!("原盘接管 {} (WinFsp 实时加速)", rec.drive_letter);
+    Ok((engine, handle, guard, mode, rec.drive_letter))
 }
 
 #[cfg(windows)]

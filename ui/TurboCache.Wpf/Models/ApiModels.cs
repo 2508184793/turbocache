@@ -17,6 +17,7 @@ namespace TurboCache.Wpf.Models
                 switch (drive_type)
                 {
                     case "Fixed": return "本地硬盘";
+                    case "Takeover": return "本地硬盘 · 原盘加速中";
                     case "Removable": return "可移动磁盘";
                     case "RAMDisk": return "内存盘";
                     case "Network": return "网络磁盘";
@@ -45,6 +46,7 @@ namespace TurboCache.Wpf.Models
         public bool winfsp_installed { get; set; }
         public string winfsp_dll_path { get; set; }
         public bool kernel_driver_loaded { get; set; }
+        public bool is_admin { get; set; }
     }
 
     public class DeferWriteConfig
@@ -138,9 +140,14 @@ namespace TurboCache.Wpf.Models
         public List<ThroughputSample> history { get; set; } = new List<ThroughputSample>();
         public string backend_mode { get; set; }
         public bool native_volume_active { get; set; }
+        public bool takeover_active { get; set; }
         public string mounted_drive { get; set; }
 
-        public string TitleText => IsWholeVolume || string.IsNullOrEmpty(mounted_drive)
+        public bool IsWholeVolumeActive => takeover_active || native_volume_active;
+
+        public string TitleText => takeover_active && !string.IsNullOrEmpty(mounted_drive)
+            ? $"[{mounted_drive} 原盘] {config?.name ?? "(未命名任务)"}"
+            : IsWholeVolume || string.IsNullOrEmpty(mounted_drive)
             ? (config?.name ?? "(未命名任务)")
             : $"[{mounted_drive}] {config?.name ?? "(未命名任务)"}";
         public string SubText =>
@@ -148,7 +155,9 @@ namespace TurboCache.Wpf.Models
         public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
         public bool IsWholeVolume => config?.target?.ContainsKey("WindowsVolume") == true;
         public string StatusBadge => IsWholeVolume
-            ? (native_volume_active ? "原盘 L2 运行中" : (metrics?.paused == true ? "已暂停" : "原盘未接管"))
+            ? (takeover_active
+                ? (metrics?.paused == true ? "已暂停" : $"原盘加速 {mounted_drive}")
+                : (native_volume_active ? "原盘 L2 运行中" : (metrics?.paused == true ? "已暂停" : "原盘待接管")))
             : !IsImageTask && string.IsNullOrEmpty(mounted_drive)
             ? "未挂载"
             : (metrics?.paused == true ? "已暂停" : (IsImageTask ? "镜像测试" : $"已挂载 {mounted_drive}"));

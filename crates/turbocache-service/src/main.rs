@@ -1,10 +1,12 @@
 mod api;
 mod benchmark;
 mod kernel_volume;
+mod log_util;
 #[cfg(windows)]
 mod native_l2;
 mod state;
 mod sysinfo;
+mod volume_takeover;
 mod winfsp_bridge;
 mod winfsp_fs;
 
@@ -12,10 +14,45 @@ use state::AppState;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use sysinfo::CpuIdleMonitor;
+
+#[cfg(windows)]
+static CTRL_SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+#[cfg(windows)]
+static CTRL_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn install_console_ctrl_handler(shutdown_flag: Arc<AtomicBool>) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+        if let Some(flag) = CTRL_SHUTDOWN_FLAG.get() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        // 等待主线程安全刷盘并还原所有被接管的原盘符（最多等待 4 秒）
+        for _ in 0..80 {
+            if CTRL_SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        1
+    }
+
+    let _ = CTRL_SHUTDOWN_FLAG.set(shutdown_flag);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+}
 
 fn main() {
     let mut port: u16 = 17890;
@@ -51,6 +88,14 @@ fn main() {
     let listener = TcpListener::bind(&addr).expect("无法监听 TurboCache 服务端口");
     let _ = listener.set_nonblocking(true);
 
+    log_util::init_log_file(&data_dir);
+    log_util::log_info(&format!(
+        "服务监听 http://{} | data_dir={} | is_admin={}",
+        addr,
+        data_dir.display(),
+        volume_takeover::is_elevated()
+    ));
+
     #[cfg(windows)]
     {
         if winfsp_fs::try_init_winfsp() {
@@ -60,6 +105,8 @@ fn main() {
 
     let state = Arc::new(AppState::init(data_dir.clone()));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    install_console_ctrl_handler(Arc::clone(&shutdown_flag));
 
     // 启动 1 秒周期监控采样线程（CPU 忙闲检测 + 实时吞吐曲线记录）
     {
@@ -104,6 +151,8 @@ fn main() {
 
     thread::sleep(Duration::from_millis(120));
     state.shutdown_all();
+    #[cfg(windows)]
+    CTRL_SHUTDOWN_DONE.store(true, Ordering::SeqCst);
     println!("[TurboCache Service] 已安全刷盘并退出。");
 }
 

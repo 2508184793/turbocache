@@ -12,6 +12,7 @@ namespace TurboCache.Wpf.Windows
     public partial class TaskWizardWindow : Window
     {
         private readonly ApiClient _api;
+        private readonly SystemInfo _sysInfo;
         private readonly CacheTaskConfig _editing;
         private readonly bool _initialized;
         public CacheTaskConfig ResultConfig { get; private set; }
@@ -20,24 +21,42 @@ namespace TurboCache.Wpf.Windows
         {
             InitializeComponent();
             _api = api;
+            _sysInfo = sysInfo;
             _editing = editing;
 
-            // 填充本机 Windows 逻辑卷列表（整盘点选）
+            var sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+            int firstSelectable = -1;
+
+            // 填充本机 Windows 逻辑卷列表（整盘原位接管，系统盘与网络盘标记不可选）
             if (sysInfo?.volumes != null && sysInfo.volumes.Count > 0)
             {
                 foreach (var vol in sysInfo.volumes)
                 {
-                    CmbVolumePicker.Items.Add(new ComboBoxItem
+                    bool isSys = string.Equals(vol.letter, sysDrive, StringComparison.OrdinalIgnoreCase);
+                    bool isNet = string.Equals(vol.drive_type, "Network", StringComparison.OrdinalIgnoreCase);
+                    bool canPick = !isSys && !isNet;
+                    string label = isSys
+                        ? $"{vol.DisplayLabel} [系统盘不可接管]"
+                        : isNet
+                        ? $"{vol.DisplayLabel} [请选文件夹模式]"
+                        : vol.DisplayLabel;
+                    var item = new ComboBoxItem
                     {
-                        Content = vol.DisplayLabel,
-                        Tag = vol.letter
-                    });
+                        Content = label,
+                        Tag = vol.letter,
+                        IsEnabled = canPick || _editing != null
+                    };
+                    CmbVolumePicker.Items.Add(item);
+                    if (canPick && firstSelectable < 0)
+                    {
+                        firstSelectable = CmbVolumePicker.Items.Count - 1;
+                    }
                 }
-                CmbVolumePicker.SelectedIndex = CmbVolumePicker.Items.Count > 1 ? 1 : 0; // 默认选非系统盘如 D:
+                CmbVolumePicker.SelectedIndex = firstSelectable >= 0 ? firstSelectable : 0;
             }
             else
             {
-                CmbVolumePicker.Items.Add(new ComboBoxItem { Content = "D: (本地硬盘)", Tag = "D:" });
+                CmbVolumePicker.Items.Add(new ComboBoxItem { Content = "F: (本地硬盘)", Tag = "F:" });
                 CmbVolumePicker.SelectedIndex = 0;
             }
 
@@ -161,20 +180,13 @@ namespace TurboCache.Wpf.Windows
 
         private void UpdateCacheOptions()
         {
-            var native = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "WindowsVolume";
-            TxtL1Mb.IsEnabled = CmbStrategy.IsEnabled = CmbBlockSize.IsEnabled = ChkL2Enabled.IsEnabled = !native;
-            if (native)
-            {
-                if (TxtL1Mb.Text != "0") TxtL1Mb.Text = "0";
-                if (ChkL2Enabled.IsChecked != true) ChkL2Enabled.IsChecked = true;
-                if ((CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() != "ReadOnly")
-                    SelectByTag(CmbStrategy, "ReadOnly");
-                SelectByTag(CmbBlockSize, "Kb4");
-                SelectByTag(CmbGather, "Instant");
-            }
+            TxtL1Mb.IsEnabled = true;
+            CmbStrategy.IsEnabled = true;
+            CmbBlockSize.IsEnabled = true;
+            ChkL2Enabled.IsEnabled = true;
             var useL2 = ChkL2Enabled.IsChecked == true;
             CmbL2Volume.IsEnabled = useL2;
-            CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2 && !native;
+            CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
             TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
                 ? $"存储容量上限 {SelectedL2.size_mb} MB"
@@ -202,7 +214,14 @@ namespace TurboCache.Wpf.Windows
                 PanelPathPicker.Visibility = Visibility.Collapsed;
                 LblMountPoint.Visibility = Visibility.Collapsed;
                 CmbMountPoint.Visibility = Visibility.Collapsed;
-                TxtTargetHint.Text = "继续访问原盘符（如 F:），无需挂载新盘。需要兼容的卷过滤驱动、管理员权限和位于另一块物理磁盘的 L2 存储。";
+                if (_sysInfo != null && !_sysInfo.is_admin)
+                {
+                    TxtTargetHint.Text = "免内核签名直接接管原盘符（如 F:），所有游戏/软件保持原路径访问。提示：原盘符接管需管理员权限，点击「保存并启动」后将自动提示提权重启并生效（L2 须位于其他分区）。";
+                }
+                else
+                {
+                    TxtTargetHint.Text = "免内核签名直接接管原盘符（如 F:），所有游戏/软件/快捷方式保持原路径访问并享受 L1+L2 加速；退出软件或删除任务时自动无损还原原盘符（L2 须位于其他分区）。";
+                }
             }
             else if (btype == "DirectoryProxy")
             {
@@ -341,7 +360,13 @@ namespace TurboCache.Wpf.Windows
                 }
                 else if (btype == "WindowsVolume")
                 {
-                    var volLetter = (CmbVolumePicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "D:";
+                    var selectedVolItem = CmbVolumePicker.SelectedItem as ComboBoxItem;
+                    if (selectedVolItem == null || !selectedVolItem.IsEnabled)
+                    {
+                        MessageBox.Show("请选择一个非系统盘的本地硬盘分区（如机械硬盘数据/游戏盘）。", "无法接管该分区", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    var volLetter = selectedVolItem.Tag?.ToString() ?? "F:";
                     targetObj = new Dictionary<string, object>
                     {
                         ["WindowsVolume"] = new Dictionary<string, object>

@@ -54,11 +54,35 @@ namespace TurboCache.Wpf.Windows
                 _trayIcon?.ShowBalloonTip(1500, "TurboCache", "已将所有缓存任务脏数据安全刷回磁盘。", Forms.ToolTipIcon.Info);
             };
 
+            var itemLogs = new Forms.ToolStripMenuItem("打开诊断日志 (service.log)");
+            itemLogs.Click += (_, __) =>
+            {
+                try
+                {
+                    var logPath = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "TurboCache", "service.log");
+                    if (System.IO.File.Exists(logPath))
+                    {
+                        System.Diagnostics.Process.Start("notepad.exe", logPath);
+                    }
+                    else
+                    {
+                        MessageBox.Show($"暂无日志文件：\n{logPath}", "诊断日志", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(ex.Message, "打开日志失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+            };
+
             var itemExit = new Forms.ToolStripMenuItem("退出 TurboCache（安全刷盘）");
             itemExit.Click += async (_, __) => await ExitApplicationSafelyAsync();
 
             menu.Items.Add(itemOpen);
             menu.Items.Add(itemFlush);
+            menu.Items.Add(itemLogs);
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add(itemExit);
 
@@ -128,6 +152,17 @@ namespace TurboCache.Wpf.Windows
             }
         }
 
+        public void ShutdownServiceBlocking()
+        {
+            try
+            {
+                _forceExit = true;
+                _timer.Stop();
+                _api.ShutdownServiceAsync().Wait(2500);
+            }
+            catch { }
+        }
+
         private async Task ExitApplicationSafelyAsync()
         {
             _forceExit = true;
@@ -140,6 +175,75 @@ namespace TurboCache.Wpf.Windows
                 _trayIcon = null;
             }
             Dispatcher.Invoke(() => Application.Current.Shutdown());
+        }
+
+        private async Task RestartAsAdministratorAsync()
+        {
+            try
+            {
+                _timer.Stop();
+                TxtStatus.Text = "正在安全停止当前后台服务并申请管理员权限重启...";
+                await _api.ShutdownServiceAsync();
+                for (int i = 0; i < 20; i++)
+                {
+                    await Task.Delay(100);
+                    if (!await _api.CheckHealthAsync()) break;
+                }
+
+                var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    MessageBox.Show("无法定位当前程序路径，请手动右键以管理员身份运行 TurboCache.exe。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    _timer.Start();
+                    return;
+                }
+
+                App.ReleaseSingleInstanceMutex();
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = "--elevated-restart",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                System.Diagnostics.Process.Start(psi);
+
+                _forceExit = true;
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Visible = false;
+                    _trayIcon.Dispose();
+                    _trayIcon = null;
+                }
+                Dispatcher.Invoke(() => Application.Current.Shutdown());
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                // 用户在 UAC 窗口点击了“否”
+                TxtStatus.Text = "已取消管理员提权，正在重新连接后台服务...";
+                await _api.EnsureServiceRunningAsync();
+                _timer.Start();
+                await RefreshAllAsync();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"提权重启失败：{ex.Message}\n可手动右键 TurboCache.exe 选择「以管理员身份运行」。", "提权失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                await _api.EnsureServiceRunningAsync();
+                _timer.Start();
+            }
+        }
+
+        private async void BadgeAdmin_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            if (_sysInfo == null || _sysInfo.is_admin) return;
+            if (MessageBox.Show(
+                "以管理员身份重启 TurboCache 后，即可直接原位接管机械硬盘原盘符（如 F:），无需修改任何软件或游戏路径。\n\n是否立即以管理员身份重启？",
+                "开启原盘符接管权限",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question) == MessageBoxResult.Yes)
+            {
+                await RestartAsAdministratorAsync();
+            }
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -203,17 +307,21 @@ namespace TurboCache.Wpf.Windows
                 TxtWinFspBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
             }
 
-            if (_sysInfo.kernel_driver_loaded)
+            if (_sysInfo.is_admin)
             {
                 BadgeKernel.Background = new SolidColorBrush(Color.FromRgb(230, 244, 234));
-                TxtKernelBadge.Text = "内核驱动: 已加载";
+                BadgeKernel.Cursor = System.Windows.Input.Cursors.Arrow;
+                BadgeKernel.ToolTip = "已获得管理员权限，支持免签名 WinFsp 原盘符无缝接管";
+                TxtKernelBadge.Text = "原盘接管: 管理员已就绪";
                 TxtKernelBadge.Foreground = new SolidColorBrush(Color.FromRgb(16, 137, 62));
             }
             else
             {
-                BadgeKernel.Background = new SolidColorBrush(Color.FromRgb(238, 242, 247));
-                TxtKernelBadge.Text = "内核驱动: 未加载(用户态模式)";
-                TxtKernelBadge.Foreground = new SolidColorBrush(Color.FromRgb(74, 85, 104));
+                BadgeKernel.Background = new SolidColorBrush(Color.FromRgb(254, 243, 199));
+                BadgeKernel.Cursor = System.Windows.Input.Cursors.Hand;
+                BadgeKernel.ToolTip = "点击以管理员身份重启，开启原盘符无缝接管（如直接加速 F:）";
+                TxtKernelBadge.Text = "点此提权 (开启原盘接管)";
+                TxtKernelBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
             }
 
             LstVolumes.ItemsSource = _sysInfo.volumes;
@@ -240,7 +348,7 @@ namespace TurboCache.Wpf.Windows
         {
             var t = CurrentTask;
             bool hasTask = t != null;
-            bool cacheAvailable = hasTask && !t.IsWholeVolume;
+            bool cacheAvailable = hasTask && (!t.IsWholeVolume || t.takeover_active);
             BtnEditTask.IsEnabled = hasTask;
             BtnPauseResume.IsEnabled = hasTask;
             BtnFlush.IsEnabled = cacheAvailable;
@@ -268,11 +376,20 @@ namespace TurboCache.Wpf.Windows
 
             var m = t.metrics;
             var c = t.config;
-            BtnPauseResume.Content = m.paused ? "恢复缓存"
-                : (t.IsWholeVolume && !t.native_volume_active ? "重试接管" : "暂停缓存");
-            if (!t.IsWholeVolume && !string.IsNullOrEmpty(t.mounted_drive))
+            if (t.IsWholeVolume && !t.IsWholeVolumeActive)
             {
-                BtnOpenDrive.Content = $"打开 {t.mounted_drive} 加速盘";
+                BtnPauseResume.Content = _sysInfo?.is_admin == true ? "重试接管" : "提权接管";
+            }
+            else
+            {
+                BtnPauseResume.Content = m.paused ? "恢复缓存" : "暂停缓存";
+            }
+
+            if ((!t.IsWholeVolume || t.takeover_active) && !string.IsNullOrEmpty(t.mounted_drive))
+            {
+                BtnOpenDrive.Content = t.takeover_active
+                    ? $"打开 {t.mounted_drive} 原盘"
+                    : $"打开 {t.mounted_drive} 加速盘";
                 BtnOpenDrive.Visibility = Visibility.Visible;
             }
             else
@@ -287,11 +404,11 @@ namespace TurboCache.Wpf.Windows
             KpiL1Usage.Text = m.l1_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
             KpiDirtySub.Text = $"延迟写脏数据: {FmtMb(m.l1_dirty_bytes)} ({m.l1_dirty_blocks} 块)";
 
-            KpiL2Usage.Text = t.IsWholeVolume && !t.native_volume_active ? "未运行"
+            KpiL2Usage.Text = t.IsWholeVolume && !t.IsWholeVolumeActive ? "待接管"
                 : (m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB");
-            KpiL2Sub.Text = t.IsWholeVolume
+            KpiL2Sub.Text = t.IsWholeVolume && !t.takeover_active
                 ? (t.native_volume_active ? "从原盘符读取 · 写入直通"
-                    : (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB" : "需要配置 L2 存储"))
+                    : (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB（待接管原盘）" : "仅 L1 模式（待接管原盘）"))
                 : $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}";
 
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
@@ -340,6 +457,18 @@ namespace TurboCache.Wpf.Windows
                         ? created.backend_mode
                         : $"已创建缓存任务: {created.config.name}";
                     await RefreshAllAsync();
+
+                    if (created.IsWholeVolume && !created.IsWholeVolumeActive && _sysInfo?.is_admin != true)
+                    {
+                        if (MessageBox.Show(
+                            "缓存任务已保存！\n接管原盘符（保持原路径如 F:\\ 访问）需要管理员权限。\n\n是否立即以管理员身份重启 TurboCache 并自动完成原盘接管？",
+                            "需要管理员权限",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question) == MessageBoxResult.Yes)
+                        {
+                            await RestartAsAdministratorAsync();
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -373,12 +502,28 @@ namespace TurboCache.Wpf.Windows
         {
             var task = CurrentTask;
             if (task == null) return;
-            bool pause = task.IsWholeVolume ? task.native_volume_active : !task.metrics.paused;
+
+            if (task.IsWholeVolume && !task.IsWholeVolumeActive && _sysInfo?.is_admin != true)
+            {
+                if (MessageBox.Show(
+                    "原盘符无缝接管需要管理员权限。\n是否立即以管理员身份重启 TurboCache 并自动接管该原盘？",
+                    "需要管理员权限",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question) == MessageBoxResult.Yes)
+                {
+                    await RestartAsAdministratorAsync();
+                }
+                return;
+            }
+
+            bool pause = task.IsWholeVolume
+                ? (task.takeover_active ? !task.metrics.paused : task.native_volume_active)
+                : !task.metrics.paused;
             try
             {
                 await _api.TaskActionAsync(task.config.id, pause ? "pause" : "resume");
-                TxtStatus.Text = task.IsWholeVolume
-                    ? (pause ? "已暂停原盘 L2" : "原盘 L2 已接管")
+                TxtStatus.Text = task.IsWholeVolume && !task.takeover_active
+                    ? (pause ? "已暂停原盘 L2" : "原盘已成功接管并开始加速")
                     : (pause ? "已安全刷盘并暂停缓存" : "已恢复缓存加速");
                 await RefreshAllAsync();
             }
@@ -437,14 +582,17 @@ namespace TurboCache.Wpf.Windows
         private async void BtnDelete_Click(object sender, RoutedEventArgs e)
         {
             if (CurrentTask == null) return;
-            if (MessageBox.Show($"确定安全刷盘并删除任务「{CurrentTask.config.name}」？", "确认删除",
+            string confirmMsg = CurrentTask.takeover_active
+                ? $"确定安全刷盘并删除任务「{CurrentTask.config.name}」？\n\n删除后将自动卸载加速层并无损还原原盘符 {CurrentTask.mounted_drive}。"
+                : $"确定安全刷盘并删除任务「{CurrentTask.config.name}」？";
+            if (MessageBox.Show(confirmMsg, "确认删除",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
 
             try
             {
                 await _api.DeleteTaskAsync(CurrentTask.config.id);
                 _selectedTaskId = null;
-                TxtStatus.Text = "已删除缓存任务";
+                TxtStatus.Text = "已删除缓存任务并安全还原磁盘状态";
                 await RefreshAllAsync();
             }
             catch (Exception ex)

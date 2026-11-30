@@ -11,10 +11,31 @@ namespace TurboCache.Wpf
         private static EventWaitHandle _showEvent;
         private bool _showingError;
 
+        public static void ReleaseSingleInstanceMutex()
+        {
+            try { _showEvent?.Dispose(); _showEvent = null; } catch { }
+            try { _singleMutex?.ReleaseMutex(); } catch { }
+            try { _singleMutex?.Dispose(); _singleMutex = null; } catch { }
+        }
+
         protected override void OnStartup(StartupEventArgs e)
         {
-            bool createdNew;
-            _singleMutex = new Mutex(true, "Local\\TurboCache_SingleInstance_Mutex", out createdNew);
+            bool createdNew = false;
+            for (int attempt = 0; attempt < 25; attempt++)
+            {
+                _singleMutex = new Mutex(true, "Local\\TurboCache_SingleInstance_Mutex", out createdNew);
+                if (createdNew) break;
+                _singleMutex.Dispose();
+                _singleMutex = null;
+                if (e.Args != null && Array.Exists(e.Args, a => a == "--elevated-restart"))
+                {
+                    Thread.Sleep(100);
+                }
+                else
+                {
+                    break;
+                }
+            }
             if (!createdNew)
             {
                 // 已有实例在托盘或后台运行：发信号直接唤起原窗口
@@ -29,6 +50,18 @@ namespace TurboCache.Wpf
                 Shutdown();
                 return;
             }
+
+            SessionEnding += (s, ev) =>
+            {
+                try
+                {
+                    if (MainWindow is Windows.MainWindow mw)
+                    {
+                        mw.ShutdownServiceBlocking();
+                    }
+                }
+                catch { }
+            };
 
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
             var listenThread = new Thread(() =>

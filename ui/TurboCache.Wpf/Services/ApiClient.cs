@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -38,12 +39,58 @@ namespace TurboCache.Wpf.Services
             }
         }
 
+        public static bool IsCurrentProcessAdmin()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>
         /// 若后台 Rust 引擎服务未运行，优先从内嵌资源自动释放并静默启动 turbocache-service.exe（支持单文件双击运行）
         /// </summary>
         public async Task<bool> EnsureServiceRunningAsync()
         {
-            if (await CheckHealthAsync()) return true;
+            if (await CheckHealthAsync())
+            {
+                // 若当前 UI 已提权为管理员，但后台仍是旧的普通权限服务，则平滑重启后台服务以继承管理员权限
+                if (IsCurrentProcessAdmin())
+                {
+                    try
+                    {
+                        var info = await GetSystemInfoAsync();
+                        if (info != null && !info.is_admin)
+                        {
+                            await ShutdownServiceAsync();
+                            for (int i = 0; i < 20; i++)
+                            {
+                                await Task.Delay(120);
+                                if (!await CheckHealthAsync()) break;
+                            }
+                        }
+                        else
+                        {
+                            return true;
+                        }
+                    }
+                    catch
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    return true;
+                }
+            }
 
             var exeDir = AppDomain.CurrentDomain.BaseDirectory;
             var extractDir = Path.Combine(

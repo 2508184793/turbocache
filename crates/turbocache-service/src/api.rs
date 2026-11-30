@@ -105,11 +105,32 @@ fn route(
     if method == "GET" && path == "/api/health" {
         return (200, json!({ "ok": true, "service": "TurboCache", "version": env!("CARGO_PKG_VERSION") }));
     }
+    if method == "GET" && path == "/api/logs" {
+        return (
+            200,
+            json!({
+                "path": crate::log_util::log_file_path(),
+                "logs": crate::log_util::read_recent_logs(200)
+            }),
+        );
+    }
     if method == "GET" && path == "/api/system" {
         let cpu = *state.last_cpu_busy.lock().unwrap();
         let mounted = state.mounted_drives();
+        #[cfg(windows)]
+        let info = collect_system_info(cpu, &mounted, &state.active_takeover_records());
+        #[cfg(not(windows))]
         let info = collect_system_info(cpu, &mounted);
         return (200, serde_json::to_value(info).unwrap_or_default());
+    }
+    if method == "POST" && path == "/api/volumes/restore" {
+        #[cfg(windows)]
+        {
+            let restored = state.restore_orphan_takeovers();
+            return (200, json!({ "ok": true, "restored": restored }));
+        }
+        #[cfg(not(windows))]
+        return (200, json!({ "ok": true, "restored": [] }));
     }
     if let ("GET", Some(drive)) = (method, path.strip_prefix("/api/driver/volumes/")) {
         let Some(letter) = crate::kernel_volume::normalize_letter(drive) else {
@@ -125,6 +146,9 @@ fn route(
     if method == "GET" && path == "/api/winfsp/verify" {
         let cpu = *state.last_cpu_busy.lock().unwrap();
         let mounted = state.mounted_drives();
+        #[cfg(windows)]
+        let info = collect_system_info(cpu, &mounted, &state.active_takeover_records());
+        #[cfg(not(windows))]
         let info = collect_system_info(cpu, &mounted);
         if let Some(dll) = info.winfsp_dll_path {
             match verify_winfsp_dll_loadable(&dll) {
@@ -242,19 +266,44 @@ fn route(
         let id = segs[0];
         let action = segs.get(1).copied();
 
+        #[cfg(windows)]
         if method == "POST"
             && matches!(action, Some("pause" | "resume" | "flush" | "clear" | "reset"))
-            && state.tasks.lock().unwrap().get(id).is_some_and(|task| {
-                matches!(task.engine.config().target, TargetBackendConfig::WindowsVolume { .. })
-            })
         {
-            #[cfg(windows)]
-            return match state.control_native(id, action.unwrap()) {
-                Ok(()) => (200, json!({ "ok": true })),
-                Err(error) => (400, json!({ "error": error })),
+            let (is_kernel_native, is_pending_takeover) = {
+                let tasks = state.tasks.lock().unwrap();
+                match tasks.get(id) {
+                    Some(task) => {
+                        let is_vol = matches!(
+                            task.engine.config().target,
+                            TargetBackendConfig::WindowsVolume { .. }
+                        );
+                        (
+                            task.is_kernel_native(),
+                            is_vol && !task.is_kernel_native() && !task.is_winfsp_takeover_active(),
+                        )
+                    }
+                    None => (false, false),
+                }
             };
-            #[cfg(not(windows))]
-            return (400, json!({ "error": "原盘缓存需要 Windows 卷过滤驱动" }));
+            if is_kernel_native {
+                return match state.control_native(id, action.unwrap()) {
+                    Ok(()) => (200, json!({ "ok": true })),
+                    Err(error) => (400, json!({ "error": error })),
+                };
+            }
+            if is_pending_takeover {
+                if action == Some("resume") {
+                    return match state.retry_volume_takeover(id) {
+                        Ok(summary) => (200, serde_json::to_value(summary).unwrap_or_default()),
+                        Err(error) => (400, json!({ "error": error })),
+                    };
+                }
+                return (
+                    400,
+                    json!({ "error": "原盘尚未接管，请先以管理员身份点击「重试接管」" }),
+                );
+            }
         }
 
         match (method, action) {

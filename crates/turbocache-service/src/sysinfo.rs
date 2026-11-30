@@ -20,6 +20,7 @@ pub struct SystemInfo {
     pub winfsp_installed: bool,
     pub winfsp_dll_path: Option<String>,
     pub kernel_driver_loaded: bool,
+    pub is_admin: bool,
 }
 
 #[cfg(windows)]
@@ -267,19 +268,36 @@ pub fn kernel_driver_loaded() -> bool {
     { false }
 }
 
-pub fn collect_system_info(cpu_busy_percent: f64, skip_drives: &[String]) -> SystemInfo {
+pub fn collect_system_info(
+    cpu_busy_percent: f64,
+    skip_drives: &[String],
+    #[cfg(windows)] takeover_records: &[crate::volume_takeover::TakeoverRecord],
+) -> SystemInfo {
     #[cfg(windows)]
     let (total_ram, avail_ram, ram_load) = win32::query_memory();
     #[cfg(not(windows))]
     let (total_ram, avail_ram, ram_load) = (16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, 50);
 
     #[cfg(windows)]
-    let volumes = win32::query_volumes(skip_drives);
+    let mut volumes = win32::query_volumes(skip_drives);
     #[cfg(not(windows))]
     let volumes = {
         let _ = skip_drives;
         Vec::new()
     };
+
+    #[cfg(windows)]
+    {
+        for rec in takeover_records {
+            if !volumes
+                .iter()
+                .any(|v| v.letter.eq_ignore_ascii_case(&rec.drive_letter))
+            {
+                volumes.push(crate::volume_takeover::query_taken_over_volume_info(rec));
+            }
+        }
+        volumes.sort_by(|a, b| a.letter.cmp(&b.letter));
+    }
 
     let (winfsp_installed, winfsp_dll_path) = detect_winfsp();
 
@@ -293,5 +311,6 @@ pub fn collect_system_info(cpu_busy_percent: f64, skip_drives: &[String]) -> Sys
         winfsp_installed,
         winfsp_dll_path,
         kernel_driver_loaded: kernel_driver_loaded(),
+        is_admin: crate::volume_takeover::is_elevated(),
     }
 }
