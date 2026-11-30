@@ -338,7 +338,7 @@ namespace TurboCache.Wpf.Windows
                         {
                             ["path"] = TxtTargetPath.Text.Trim(),
                             ["size_mb"] = 64,
-                            ["simulated_hdd_latency_us"] = 200
+                            ["simulated_hdd_latency_us"] = 0
                         }
                     };
                 }

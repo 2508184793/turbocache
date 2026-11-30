@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="L2 存储管理"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="740" Height="460" MinWidth="660" MinHeight="360"
+        Width="780" Height="480" MinWidth="680" MinHeight="380"
         WindowStartupLocation="CenterOwner"
         Background="#F3F6FA">
     <Grid Margin="14">
@@ -13,46 +13,68 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+        <Border x:Name="CardForm" Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
             <StackPanel>
-                <TextBlock Text="在 SSD 上创建缓存文件，再到任务配置中选择该存储。每个文件同一时间分配给一个任务。"
-                           TextWrapping="Wrap" Margin="0,0,0,10"/>
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="82"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="106"/>
-                    <ColumnDefinition Width="85"/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="32"/>
-                    <RowDefinition Height="32"/>
-                </Grid.RowDefinitions>
-                <TextBlock Grid.Column="0" Text="名称" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtL2Name" Grid.Column="1" Text="L2 缓存" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
-                <TextBlock Grid.Column="2" Text="容量 (MB)" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtL2Size" Grid.Column="3" Text="256" VerticalContentAlignment="Center" Margin="0,2"/>
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="缓存文件" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtL2Path" Grid.Row="1" Grid.Column="1" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
-                <Button Grid.Row="1" Grid.Column="2" Content="选择文件夹…" Style="{StaticResource ToolbarBtn}" Margin="0,2,8,2" Click="BtnBrowseL2_Click"/>
-                <Button x:Name="BtnCreate" Grid.Row="1" Grid.Column="3" Content="创建" Style="{StaticResource PrimaryBtn}" Margin="0,2" Click="BtnCreate_Click"/>
-            </Grid>
+                <DockPanel Margin="0,0,0,10" LastChildFill="True">
+                    <Button x:Name="BtnCancelEdit" DockPanel.Dock="Right" Content="取消编辑" Style="{StaticResource ToolbarBtn}"
+                            Padding="10,2" Margin="8,0,0,0" Visibility="Collapsed" Click="BtnCancelEdit_Click"/>
+                    <TextBlock x:Name="TxtFormHint"
+                               Text="在 SSD 上创建缓存文件，再到任务配置中选择该存储。右键下方列表项可直接编辑名称、调整容量、清空缓存或解绑任务。"
+                               TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4A5568"/>
+                </DockPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="82"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="106"/>
+                        <ColumnDefinition Width="95"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="32"/>
+                        <RowDefinition Height="32"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Column="0" Text="名称" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TxtL2Name" Grid.Column="1" Text="L2 缓存" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
+                    <TextBlock Grid.Column="2" Text="容量 (MB)" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TxtL2Size" Grid.Column="3" Text="256" VerticalContentAlignment="Center" Margin="0,2"/>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="缓存文件" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TxtL2Path" Grid.Row="1" Grid.Column="1" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
+                    <Button x:Name="BtnBrowseL2" Grid.Row="1" Grid.Column="2" Content="选择文件夹…" Style="{StaticResource ToolbarBtn}" Margin="0,2,8,2" Click="BtnBrowseL2_Click"/>
+                    <Button x:Name="BtnCreate" Grid.Row="1" Grid.Column="3" Content="创建" Style="{StaticResource PrimaryBtn}" Margin="0,2" Click="BtnCreate_Click"/>
+                </Grid>
             </StackPanel>
         </Border>
 
         <Border Grid.Row="1" Style="{StaticResource CardBorder}">
             <DataGrid x:Name="GridL2" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
-                      BorderThickness="0" Background="White" RowHeight="28">
+                      SelectionMode="Single" BorderThickness="0" Background="White" RowHeight="28"
+                      PreviewMouseRightButtonDown="GridL2_PreviewMouseRightButtonDown"
+                      MouseDoubleClick="GridL2_MouseDoubleClick"
+                      ContextMenuOpening="GridL2_ContextMenuOpening">
+                <DataGrid.ContextMenu>
+                    <ContextMenu x:Name="CtxL2Menu">
+                        <MenuItem x:Name="MenuEditL2" Header="编辑名称 / 调整容量" FontWeight="SemiBold" Click="MenuEditL2_Click"/>
+                        <MenuItem x:Name="MenuClearL2" Header="清空缓存数据（格式化 L2）" Click="MenuClearL2_Click"/>
+                        <MenuItem x:Name="MenuUnbindL2" Header="解除任务绑定" Click="MenuUnbindL2_Click"/>
+                        <Separator/>
+                        <MenuItem x:Name="MenuOpenFolder" Header="在资源管理器中显示文件" Click="MenuOpenFolder_Click"/>
+                        <MenuItem x:Name="MenuCopyPath" Header="复制存储路径" Click="MenuCopyPath_Click"/>
+                        <Separator/>
+                        <MenuItem x:Name="MenuDeleteL2" Header="删除此 L2 存储" Foreground="#C42B1C" Click="BtnDelete_Click"/>
+                    </ContextMenu>
+                </DataGrid.ContextMenu>
                 <DataGrid.Columns>
-                    <DataGridTextColumn Header="名称" Binding="{Binding name}" Width="140"/>
-                    <DataGridTextColumn Header="容量 (MB)" Binding="{Binding size_mb}" Width="90"/>
-                    <DataGridTextColumn Header="存储路径" Binding="{Binding path}" Width="*"/>
-                    <DataGridTextColumn Header="状态" Binding="{Binding StatusLabel}" Width="150"/>
+                    <DataGridTextColumn Header="名称" Binding="{Binding name, Mode=OneWay}" Width="140"/>
+                    <DataGridTextColumn Header="容量 (MB)" Binding="{Binding size_mb, Mode=OneWay}" Width="90"/>
+                    <DataGridTextColumn Header="存储路径" Binding="{Binding path, Mode=OneWay}" Width="*"/>
+                    <DataGridTextColumn Header="状态" Binding="{Binding StatusLabel, Mode=OneWay}" Width="185"/>
                 </DataGrid.Columns>
             </DataGrid>
         </Border>
 
         <DockPanel Grid.Row="2" Margin="0,10,0,0" LastChildFill="False">
+            <Button Content="编辑所选" Style="{StaticResource ToolbarBtn}" Click="MenuEditL2_Click"/>
+            <Button Content="清空缓存" Style="{StaticResource ToolbarBtn}" Click="MenuClearL2_Click"/>
             <Button Content="删除所选存储" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentRedBrush}" Click="BtnDelete_Click"/>
             <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
         </DockPanel>

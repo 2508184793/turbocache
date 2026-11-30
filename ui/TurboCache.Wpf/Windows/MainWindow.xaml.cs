@@ -248,7 +248,21 @@ namespace TurboCache.Wpf.Windows
             BtnDelete.IsEnabled = hasTask;
             BtnWorkload.IsEnabled = hasTask;
 
-            if (!hasTask) return;
+            if (!hasTask)
+            {
+                TxtSelectedTaskHeader.Text = "尚未创建缓存任务 — 点击左上角「+ 新建缓存任务」添加加速目标";
+                KpiHitRate.Text = "0.00%";
+                KpiHitSub.Text = "L1: 0.0 MB | L2: 0.0 MB";
+                KpiL1Usage.Text = "0.0 / 0.0 MB";
+                KpiDirtySub.Text = "延迟写脏数据: 0.00 MB";
+                KpiL2Usage.Text = "0.0 / 0.0 MB";
+                KpiL2Sub.Text = "待收集队列: 0 块";
+                KpiWriteReduce.Text = "0.00%";
+                KpiWriteSub.Text = "重复写修剪: 0.00 MB";
+                LiveChart.SetSamples(null);
+                GridStats.ItemsSource = null;
+                return;
+            }
 
             var m = t.metrics;
             var c = t.config;

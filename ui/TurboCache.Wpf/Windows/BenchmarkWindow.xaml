@@ -15,25 +15,23 @@
 
         <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="模拟 HDD 寻道延迟(μs)：" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtLatency" Width="64" Text="250" VerticalContentAlignment="Center" Margin="4,0,14,0"/>
-                <TextBlock Text="数据量(MB)：" VerticalAlignment="Center"/>
-                <TextBox x:Name="TxtSizeMb" Width="56" Text="16" VerticalContentAlignment="Center" Margin="4,0,14,0"/>
+                <TextBlock Text="测试数据量(MB)：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtSizeMb" Width="64" Text="16" VerticalContentAlignment="Center" Margin="4,0,16,0"/>
                 <TextBlock Text="延迟写模式：" VerticalAlignment="Center"/>
-                <ComboBox x:Name="CmbMode" Width="120" SelectedIndex="1" Margin="4,0,14,0">
+                <ComboBox x:Name="CmbMode" Width="130" SelectedIndex="1" Margin="4,0,16,0">
                     <ComboBoxItem Content="Native"/>
                     <ComboBoxItem Content="Intelligent"/>
                     <ComboBoxItem Content="IdleFlush"/>
                     <ComboBoxItem Content="Buffer"/>
                     <ComboBoxItem Content="Average"/>
                 </ComboBox>
-                <Button x:Name="BtnRun" Content="开始对比跑分" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnRun_Click"/>
+                <Button x:Name="BtnRun" Content="开始真实磁盘对比跑分" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnRun_Click"/>
             </StackPanel>
         </Border>
 
         <Border Grid.Row="1" Style="{StaticResource CardBorder}">
             <DockPanel>
-                <TextBlock x:Name="TxtSummary" DockPanel.Dock="Top" Text="点击“开始对比跑分”，实测顺序读/写与随机 4K 读/写加速倍率（设为 0 μs 可测本机物理盘直通）"
+                <TextBlock x:Name="TxtSummary" DockPanel.Dock="Top" Text="点击“开始真实磁盘对比跑分”，直接对比本机真实物理盘直通读写与 TurboCache L1/L2 缓存加速倍率（无人工延迟）。"
                            FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10"/>
                 <DataGrid x:Name="GridBench" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                           BorderThickness="0" Background="White" RowHeight="34" FontSize="13">

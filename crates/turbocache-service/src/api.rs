@@ -19,6 +19,12 @@ struct CreateL2Req {
 }
 
 #[derive(Deserialize)]
+struct UpdateL2Req {
+    name: String,
+    size_mb: u64,
+}
+
+#[derive(Deserialize)]
 struct WorkloadReq {
     ops: Option<usize>,
 }
@@ -157,6 +163,35 @@ fn route(
             Ok(()) => (200, json!({ "ok": true })),
             Err(e) => (400, json!({ "error": e })),
         };
+    }
+    if let Some(rest) = path.strip_prefix("/api/l2/") {
+        let segs: Vec<&str> = rest.split('/').collect();
+        let id = segs[0];
+        let action = segs.get(1).copied();
+        match (method, action) {
+            ("PUT", None) => {
+                return match serde_json::from_str::<UpdateL2Req>(body) {
+                    Ok(req) => match state.update_l2_storage(id, req.name, req.size_mb) {
+                        Ok(vol) => (200, serde_json::to_value(vol).unwrap_or_default()),
+                        Err(e) => (400, json!({ "error": e })),
+                    },
+                    Err(e) => (400, json!({ "error": format!("无效参数: {}", e) })),
+                };
+            }
+            ("POST", Some("clear")) => {
+                return match state.clear_l2_storage(id) {
+                    Ok(()) => (200, json!({ "ok": true })),
+                    Err(e) => (400, json!({ "error": e })),
+                };
+            }
+            ("POST", Some("unbind")) => {
+                return match state.unbind_l2_storage(id) {
+                    Ok(tid) => (200, json!({ "ok": true, "task_id": tid })),
+                    Err(e) => (400, json!({ "error": e })),
+                };
+            }
+            _ => {}
+        }
     }
 
     // 4. 独立对比基准跑分

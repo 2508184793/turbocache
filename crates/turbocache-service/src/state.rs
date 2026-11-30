@@ -4,8 +4,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use turbocache_core::{
-    BlockBackend, BlockSize, CacheEngine, CacheStrategy, CacheTaskConfig, DeferWriteConfig,
-    DeferWriteMode, FileBlockBackend, GatherInterval, MetricsSnapshot, PrefetchConfig,
+    BlockBackend, CacheEngine, CacheTaskConfig, FileBlockBackend, MetricsSnapshot,
     TargetBackendConfig,
 };
 
@@ -69,9 +68,7 @@ impl AppState {
             last_cpu_busy: Mutex::new(5.0),
             config_change: Mutex::new(()),
         };
-        if !state.store_path().exists() {
-            state.ensure_default_demo_task();
-        } else {
+        if state.store_path().exists() {
             state.load_from_disk();
         }
         state
@@ -137,55 +134,6 @@ impl AppState {
         });
     }
 
-    /// 首次启动自动创建一个可直接体验的示例缓存任务（含 L1 内存 + L2 SSD 缓存 + 延迟写入）
-    fn ensure_default_demo_task(&self) {
-        if !self.tasks.lock().unwrap().is_empty() {
-            return;
-        }
-        let default_l2_path = self.data_dir.join("l2_pool_default.tcl2");
-        let default_img_path = self.data_dir.join("demo_hdd_volume.img");
-        let default_snap_path = self.data_dir.join("prefetch_demo.json");
-
-        let l2_enabled = self
-            .create_l2_storage("示例 L2 存储".into(), default_l2_path.clone(), 128)
-            .is_ok();
-
-        let demo_cfg = CacheTaskConfig {
-            id: "task-1".into(),
-            name: "机械盘 D: 模拟加速任务 (L1+L2)".into(),
-            target: TargetBackendConfig::FileImage {
-                path: default_img_path,
-                size_mb: 64,
-                simulated_hdd_latency_us: 200,
-            },
-            block_size: BlockSize::Kb16,
-            strategy: CacheStrategy::ReadWrite,
-            l1_size_mb: 64,
-            l1_read_ratio_percent: None,
-            l2_enabled,
-            l2_storage_path: l2_enabled.then_some(default_l2_path),
-            l2_size_mb: if l2_enabled { 128 } else { 0 },
-            l2_read_ratio_percent: 100,
-            l2_gather_interval: GatherInterval::Fast,
-            l2_trim_enabled: true,
-            defer_write: DeferWriteConfig {
-                enabled: true,
-                latency_secs: 10,
-                mode: DeferWriteMode::Intelligent,
-                ignore_busy: false,
-                free_cache_on_written: false,
-                flush_on_sleep: true,
-                skip_flush_on_shutdown: false,
-            },
-            prefetch: PrefetchConfig {
-                prefetch_last_cache: true,
-                lock_cache_content: false,
-                snapshot_path: Some(default_snap_path),
-            },
-        };
-        let _ = self.create_task_internal(demo_cfg, true);
-    }
-
     pub fn create_task(&self, mut cfg: CacheTaskConfig) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
         if cfg.id.trim().is_empty() {
@@ -217,9 +165,9 @@ impl AppState {
             TargetBackendConfig::FileImage {
                 path,
                 size_mb,
-                simulated_hdd_latency_us,
+                ..
             } => {
-                let b = FileBlockBackend::open_or_create(path, *size_mb, *simulated_hdd_latency_us)
+                let b = FileBlockBackend::open_or_create(path, *size_mb, 0)
                     .map_err(|e| format!("打开块镜像失败: {}", e))?;
                 (Arc::new(b), "FileImage (用户态块加速引擎)".into())
             }
@@ -238,7 +186,7 @@ impl AppState {
                 let backing = self
                     .data_dir
                     .join(format!("vol_shadow_{}.img", volume_letter.replace(':', "")));
-                let b = FileBlockBackend::open_or_create(&backing, 64, 150)
+                let b = FileBlockBackend::open_or_create(&backing, 64, 0)
                     .map_err(|e| format!("初始化卷缓存代理失败: {}", e))?;
                 (
                     Arc::new(b),
@@ -498,6 +446,164 @@ impl AppState {
         Ok(())
     }
 
+    /// 修改 L2 存储名称与容量（无需删除重建，已分配给任务时也会自动安全同步生效）
+    pub fn update_l2_storage(
+        &self,
+        id: &str,
+        name: String,
+        size_mb: u64,
+    ) -> Result<L2StorageVolume, String> {
+        let _change = self.config_change.lock().unwrap();
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("请输入 L2 存储名称".into());
+        }
+        if size_mb < 16 {
+            return Err("L2 二级缓存卷至少需要 16 MB".into());
+        }
+        let new_bytes = size_mb.checked_mul(1_048_576).ok_or("L2 容量超出支持范围")?;
+
+        let (path, old_size_mb) = {
+            let g = self.l2_storages.lock().unwrap();
+            let vol = g
+                .iter()
+                .find(|x| x.id == id)
+                .ok_or_else(|| format!("L2 存储卷 {} 不存在", id))?;
+            (vol.path.clone(), vol.size_mb)
+        };
+
+        let owner_id = self.l2_owner(&path, None);
+
+        if size_mb != old_size_mb {
+            if size_mb > old_size_mb {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("打开 L2 存储文件失败: {e}"))?;
+                file.set_len(new_bytes)
+                    .map_err(|e| format!("扩容 L2 文件失败: {e}"))?;
+            }
+
+            if let Some(ref tid) = owner_id {
+                let engine = self
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .get(tid)
+                    .map(|t| Arc::clone(&t.engine));
+                if let Some(eng) = engine {
+                    let mut cfg = eng.config();
+                    // 若原先使用满容或超出新容量，则同步更新为新容量
+                    if cfg.l2_size_mb == old_size_mb || cfg.l2_size_mb > size_mb {
+                        cfg.l2_size_mb = size_mb;
+                        eng.update_config(cfg).map_err(|e| e.to_string())?;
+                    }
+                }
+            } else {
+                // 未绑定任务时清理旧索引，确保新容量生效
+                let mut idx = path.as_os_str().to_os_string();
+                idx.push(".idx.json");
+                let _ = std::fs::remove_file(Path::new(&idx));
+            }
+
+            if size_mb < old_size_mb {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("打开 L2 存储文件失败: {e}"))?;
+                file.set_len(new_bytes)
+                    .map_err(|e| format!("调整 L2 文件容量失败: {e}"))?;
+            }
+        }
+
+        let updated = {
+            let mut g = self.l2_storages.lock().unwrap();
+            let vol = g
+                .iter_mut()
+                .find(|x| x.id == id)
+                .ok_or_else(|| format!("L2 存储卷 {} 不存在", id))?;
+            vol.name = name;
+            vol.size_mb = size_mb;
+            let mut out = vol.clone();
+            out.used_by_task_id = owner_id;
+            out
+        };
+
+        self.save_to_disk();
+        Ok(updated)
+    }
+
+    /// 清空 L2 存储缓存内容（保留存储卷与绑定关系）
+    pub fn clear_l2_storage(&self, id: &str) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
+        let path = {
+            let g = self.l2_storages.lock().unwrap();
+            g.iter()
+                .find(|x| x.id == id)
+                .map(|x| x.path.clone())
+                .ok_or_else(|| format!("L2 存储卷 {} 不存在", id))?
+        };
+
+        if let Some(tid) = self.l2_owner(&path, None) {
+            let engine = self
+                .tasks
+                .lock()
+                .unwrap()
+                .get(&tid)
+                .map(|t| Arc::clone(&t.engine));
+            if let Some(eng) = engine {
+                eng.clear_cache().map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
+
+        let mut idx = path.as_os_str().to_os_string();
+        idx.push(".idx.json");
+        let _ = std::fs::remove_file(Path::new(&idx));
+        Ok(())
+    }
+
+    /// 一键解除 L2 存储与当前任务的绑定（要求任务已启用 L1，否则提示用户）
+    pub fn unbind_l2_storage(&self, id: &str) -> Result<String, String> {
+        let _change = self.config_change.lock().unwrap();
+        let path = {
+            let g = self.l2_storages.lock().unwrap();
+            g.iter()
+                .find(|x| x.id == id)
+                .map(|x| x.path.clone())
+                .ok_or_else(|| format!("L2 存储卷 {} 不存在", id))?
+        };
+
+        let Some(tid) = self.l2_owner(&path, None) else {
+            return Err("该 L2 存储当前未绑定任何任务".into());
+        };
+
+        let engine = self
+            .tasks
+            .lock()
+            .unwrap()
+            .get(&tid)
+            .map(|t| Arc::clone(&t.engine))
+            .ok_or_else(|| format!("关联任务 {tid} 不存在"))?;
+
+        let mut cfg = engine.config();
+        if cfg.l1_size_mb == 0 {
+            return Err(format!(
+                "任务「{}」未开启 L1 内存缓存（纯 L2 模式），无法直接解绑。请先编辑该任务开启 L1，或删除该任务。",
+                cfg.name
+            ));
+        }
+
+        cfg.l2_enabled = false;
+        cfg.l2_storage_path = None;
+        cfg.l2_size_mb = 0;
+        engine.update_config(cfg).map_err(|e| e.to_string())?;
+        self.save_to_disk();
+        Ok(tid)
+    }
+
     /// 每秒采样一次吞吐量曲线并同步系统忙闲状态到所有任务引擎
     pub fn tick_sample(&self, cpu_busy: f64) {
         *self.last_cpu_busy.lock().unwrap() = cpu_busy;
@@ -556,14 +662,62 @@ pub fn now_unix_secs() -> u64 {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use turbocache_core::{
+        BlockSize, CacheStrategy, DeferWriteConfig, DeferWriteMode, GatherInterval, PrefetchConfig,
+    };
 
     #[test]
     fn l2_only_binding_can_be_changed_and_restored() {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("turbocache-l2-{unique}"));
         let state = AppState::init(dir.clone());
-        let demo = state.list_tasks().pop().unwrap().config;
-        let original = state.list_l2_storages().pop().unwrap();
+        assert!(state.list_tasks().is_empty());
+
+        let orig_path = dir.join("orig.tcl2");
+        let original = state
+            .create_l2_storage("Initial SSD".into(), orig_path.clone(), 16)
+            .unwrap();
+        let demo = state
+            .create_task(CacheTaskConfig {
+                id: "task-test".into(),
+                name: "Test L2 Task".into(),
+                target: TargetBackendConfig::FileImage {
+                    path: dir.join("disk.img"),
+                    size_mb: 16,
+                    simulated_hdd_latency_us: 0,
+                },
+                block_size: BlockSize::Kb16,
+                strategy: CacheStrategy::ReadWrite,
+                l1_size_mb: 16,
+                l1_read_ratio_percent: None,
+                l2_enabled: true,
+                l2_storage_path: Some(orig_path),
+                l2_size_mb: 16,
+                l2_read_ratio_percent: 100,
+                l2_gather_interval: GatherInterval::Fast,
+                l2_trim_enabled: true,
+                defer_write: DeferWriteConfig {
+                    enabled: true,
+                    latency_secs: 10,
+                    mode: DeferWriteMode::Intelligent,
+                    ignore_busy: false,
+                    free_cache_on_written: false,
+                    flush_on_sleep: true,
+                    skip_flush_on_shutdown: false,
+                },
+                prefetch: PrefetchConfig {
+                    prefetch_last_cache: true,
+                    lock_cache_content: false,
+                    snapshot_path: None,
+                },
+            })
+            .unwrap()
+            .config;
+        let original = state
+            .list_l2_storages()
+            .into_iter()
+            .find(|s| s.id == original.id)
+            .unwrap();
         assert_eq!(original.used_by_task_id.as_deref(), Some(demo.id.as_str()));
         assert!(state.delete_l2_storage(&original.id).is_err());
 

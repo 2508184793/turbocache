@@ -8,7 +8,8 @@ use turbocache_core::{
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BenchmarkRequest {
-    /// 模拟机械硬盘单次 I/O 延迟（微秒），默认 350us（模拟真实 HDD 随机寻道/旋转延迟；设为 0 则测本机真实 SSD/HDD）
+    /// 保留字段以兼容旧版 API（已移除人工延迟，恒按真实磁盘 0 延迟执行）
+    #[allow(dead_code)]
     pub simulated_hdd_latency_us: Option<u64>,
     /// 测试数据总量（MB），默认 32MB
     pub data_size_mb: Option<u64>,
@@ -40,7 +41,7 @@ pub struct BenchmarkReport {
 
 pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport, String> {
     let start_all = Instant::now();
-    let latency_us = req.simulated_hdd_latency_us.unwrap_or(250);
+    let latency_us = 0u64;
     let data_size_mb = req.data_size_mb.unwrap_or(16).clamp(4, 128);
     let block_kb = req.block_size_kb.unwrap_or(16);
     let block_size = BlockSize::from_kb(block_kb).unwrap_or(BlockSize::Kb16);

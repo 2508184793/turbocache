@@ -2,11 +2,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
 
 /// 可插拔的底层块存储接口
-/// 支持：真实文件/磁盘镜像、慢速机械硬盘延迟模拟、以及未来桥接物理卷/WinFsp
+/// 支持：真实文件/磁盘镜像、以及未来桥接物理卷/WinFsp
 pub trait BlockBackend: Send + Sync {
     fn total_bytes(&self) -> u64;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
@@ -17,11 +15,10 @@ pub trait BlockBackend: Send + Sync {
     }
 }
 
-/// 基于真实文件的块设备后端（可选模拟机械硬盘寻道延迟用于效果演示/基准对比）
+/// 基于真实文件的块设备后端（纯真实磁盘直通读写，不加任何人工延迟）
 pub struct FileBlockBackend {
     path: PathBuf,
     size_bytes: u64,
-    simulated_latency_us: u64,
     file: Mutex<File>,
 }
 
@@ -29,7 +26,7 @@ impl FileBlockBackend {
     pub fn open_or_create(
         path: impl AsRef<Path>,
         size_mb: u64,
-        simulated_latency_us: u64,
+        _simulated_latency_us: u64,
     ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -55,19 +52,12 @@ impl FileBlockBackend {
         Ok(Self {
             path,
             size_bytes: final_size,
-            simulated_latency_us,
             file: Mutex::new(file),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    fn maybe_sleep(&self) {
-        if self.simulated_latency_us > 0 {
-            thread::sleep(Duration::from_micros(self.simulated_latency_us));
-        }
     }
 }
 
@@ -77,7 +67,6 @@ impl BlockBackend for FileBlockBackend {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.maybe_sleep();
         let mut f = self.file.lock().unwrap();
         f.seek(SeekFrom::Start(offset))?;
         let mut read_total = 0;
@@ -94,7 +83,6 @@ impl BlockBackend for FileBlockBackend {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.maybe_sleep();
         let mut f = self.file.lock().unwrap();
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;

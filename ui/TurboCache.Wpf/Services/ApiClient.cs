@@ -172,6 +172,26 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Delete, $"/api/l2/{id}", null);
         }
 
+        public async Task<L2StorageVolume> UpdateL2StorageAsync(string id, string name, long sizeMb)
+        {
+            var raw = await SendJsonAsync(HttpMethod.Put, $"/api/l2/{id}", new
+            {
+                name,
+                size_mb = sizeMb
+            });
+            return _json.Deserialize<L2StorageVolume>(raw);
+        }
+
+        public async Task ClearL2StorageAsync(string id)
+        {
+            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/clear", null);
+        }
+
+        public async Task UnbindL2StorageAsync(string id)
+        {
+            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/unbind", null);
+        }
+
         public async Task ShutdownServiceAsync()
         {
             try
