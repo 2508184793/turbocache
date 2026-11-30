@@ -1,0 +1,68 @@
+name: Build and Release TurboCache
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Rust Core, Service & CLI (Release)
+        shell: pwsh
+        run: |
+          cargo build --release
+          cargo test -p turbocache-core
+
+      - name: Build Single-File WPF Desktop App (TurboCache.exe)
+        shell: pwsh
+        run: |
+          msbuild ui/TurboCache.Wpf/TurboCache.Wpf.csproj /p:Configuration=Release /v:minimal
+
+      - name: Stage Release Assets & SHA256 Checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item ui/TurboCache.Wpf/bin/Release/TurboCache.exe release-assets/TurboCache.exe -Force
+          Copy-Item target/release/turbocache.exe release-assets/turbocache-cli.exe -Force
+          Get-FileHash release-assets/TurboCache.exe, release-assets/turbocache-cli.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -Path release-assets/SHA256SUMS.txt -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TurboCache ${{ github.ref_name }}
+          body: |
+            ## TurboCache ${{ github.ref_name }}
+
+            Windows 硬盘多级缓存加速工具（Rust 核心引擎 + C# WPF 原生桌面端，开箱即用单文件版）。
+
+            ### 下载说明
+            - **`TurboCache.exe`**：单文件独立桌面版（已内嵌 Rust 缓存加速引擎与图标），下载后直接双击运行即可；点击右上角 `×` 自动最小化到右下角系统托盘。
+            - **`turbocache-cli.exe`**：命令行管理工具（支持 `sys` / `ls` / `status` / `flush` / `bench` 等命令）。
+
+            ### 核心功能
+            - **L1 内存 + L2 SSD 两级缓存**：支持独立读写比例、4KB ～ 512KB 块粒度、L2 持久化与 TRIM 回收
+            - **自适应 LRU + LFU（SLRU + 频率衰减）**：抗大文件顺序读写冲刷热数据
+            - **5 种延迟写入（Defer-Write）模式**：`Native` / `Intelligent` / `IdleFlush` / `Buffer` / `Average`，支持重复写合并与连续块顺序聚合刷盘
+            - **预取与实时监控**：开机热点预取、近 60 秒读写吞吐与命中率实时曲线、直通对比跑分工具
+            - **可视化目标选择器**：支持点选本机硬盘分区、浏览文件夹或块镜像文件，以及系统托盘常驻与安全刷盘退出
+          files: |
+            release-assets/TurboCache.exe
+            release-assets/turbocache-cli.exe
+            release-assets/SHA256SUMS.txt
