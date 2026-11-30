@@ -137,16 +137,21 @@ namespace TurboCache.Wpf.Models
         public MetricsSnapshot metrics { get; set; }
         public List<ThroughputSample> history { get; set; } = new List<ThroughputSample>();
         public string backend_mode { get; set; }
+        public bool native_volume_active { get; set; }
         public string mounted_drive { get; set; }
 
-        public string TitleText => string.IsNullOrEmpty(mounted_drive)
+        public string TitleText => IsWholeVolume || string.IsNullOrEmpty(mounted_drive)
             ? (config?.name ?? "(未命名任务)")
             : $"[{mounted_drive}] {config?.name ?? "(未命名任务)"}";
         public string SubText =>
             $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
-        public string StatusBadge => metrics?.paused == true
-            ? "已暂停"
-            : (!string.IsNullOrEmpty(mounted_drive) ? $"已挂载 {mounted_drive}" : "加速中");
+        public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
+        public bool IsWholeVolume => config?.target?.ContainsKey("WindowsVolume") == true;
+        public string StatusBadge => IsWholeVolume
+            ? (native_volume_active ? "原盘 L2 运行中" : (metrics?.paused == true ? "已暂停" : "原盘未接管"))
+            : !IsImageTask && string.IsNullOrEmpty(mounted_drive)
+            ? "未挂载"
+            : (metrics?.paused == true ? "已暂停" : (IsImageTask ? "镜像测试" : $"已挂载 {mounted_drive}"));
     }
 
     public class TaskListResponse

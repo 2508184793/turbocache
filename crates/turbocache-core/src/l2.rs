@@ -151,6 +151,21 @@ impl L2SsdCache {
         self.trim_enabled = trim_enabled;
     }
 
+    pub fn contains_block(&self, block_id: u64) -> bool {
+        self.block_to_slot.contains_key(&block_id)
+    }
+
+    pub fn should_gather_now(&self, system_idle: bool) -> bool {
+        if self.gather_queue.is_empty() {
+            return false;
+        }
+        if self.gather_interval.ignore_busy() || system_idle {
+            return true;
+        }
+        let interval_ms = self.gather_interval.as_millis();
+        self.last_gather_flush.elapsed().as_millis() >= interval_ms as u128
+    }
+
     /// 从 L2 读取缓存块
     pub fn read_block(&mut self, block_id: u64) -> io::Result<Option<Vec<u8>>> {
         let Some(&slot) = self.block_to_slot.get(&block_id) else {
@@ -164,9 +179,25 @@ impl L2SsdCache {
         Ok(Some(buf))
     }
 
-    /// 将块加入 Gather 队列等待异步落入 L2
+    /// 零分配从 L2 直读指定块区间（纯 L2 模式下大幅减少堆分配开销）
+    pub fn read_block_slice(&mut self, block_id: u64, in_block_off: usize, dst: &mut [u8]) -> io::Result<bool> {
+        let Some(&slot) = self.block_to_slot.get(&block_id) else {
+            return Ok(false);
+        };
+        let offset = (slot as u64) * (self.block_size as u64) + in_block_off as u64;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(dst)?;
+        self.evictor.touch(block_id);
+        Ok(true)
+    }
+
+    /// 将块加入 Gather 队列等待异步落入 L2（扩容至最高 128 MB 缓冲，防止大文件/大模型高速读丢块）
     pub fn enqueue_gather(&mut self, block_id: u64, data: Vec<u8>) {
-        let max_pending = self.max_slots.min(2048).min((16 * 1024 * 1024) / self.block_size);
+        let max_pending = self
+            .max_slots
+            .min(8192)
+            .min((128 * 1024 * 1024) / self.block_size)
+            .max(1);
         if self.gather_queue.len() >= max_pending {
             self.gather_queue.pop_front();
         }
@@ -190,7 +221,7 @@ impl L2SsdCache {
     }
 
     /// 执行一次 Gather 收集（受 GatherInterval 和系统忙闲状态控制）
-    /// 返回本次写入 L2 的字节数
+    /// 对连续 L2 槽位合并为单次大块顺序写（最高 2MB/次），跑满 SSD 顺序写入带宽！
     pub fn process_gather(&mut self, system_idle: bool, force: bool, max_batch: usize) -> io::Result<u64> {
         if self.gather_queue.is_empty() {
             return Ok(0);
@@ -206,17 +237,69 @@ impl L2SsdCache {
             }
         }
 
-        let mut written = 0u64;
         let count = self.gather_queue.len().min(max_batch);
+        let mut staged: Vec<(usize, u64, Vec<u8>)> = Vec::with_capacity(count);
         for _ in 0..count {
             let Some((block_id, data)) = self.gather_queue.pop_front() else {
                 break;
             };
-            self.write_block_now(block_id, &data)?;
-            written += data.len() as u64;
+            if let Some(slot) = self.allocate_slot_for(block_id) {
+                staged.push((slot, block_id, data));
+            }
         }
+
+        // 按槽位号升序排列并合并连续槽位，把 16KB 随机小写入聚合成 1~2MB 连续大写入！
+        staged.sort_unstable_by_key(|(slot, _, _)| *slot);
+
+        let mut written = 0u64;
+        let mut i = 0usize;
+        while i < staged.len() {
+            let start_slot = staged[i].0;
+            let mut merged = staged[i].2.clone();
+            let mut j = i + 1;
+            while j < staged.len()
+                && staged[j].0 == staged[j - 1].0 + 1
+                && merged.len() < 2 * 1024 * 1024
+            {
+                merged.extend_from_slice(&staged[j].2);
+                j += 1;
+            }
+
+            let offset = (start_slot as u64) * (self.block_size as u64);
+            if let Err(err) = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.write_all(&merged)) {
+                for k in i..j {
+                    self.remove_slot(staged[k].1, staged[k].0);
+                }
+                return Err(err);
+            }
+            for k in i..j {
+                self.evictor.touch(staged[k].1);
+            }
+            written += merged.len() as u64;
+            i = j;
+        }
+
         self.last_gather_flush = now;
         Ok(written)
+    }
+
+    fn allocate_slot_for(&mut self, block_id: u64) -> Option<usize> {
+        if let Some(&existing_slot) = self.block_to_slot.get(&block_id) {
+            Some(existing_slot)
+        } else if let Some(free) = self.free_slots.pop_front() {
+            self.block_to_slot.insert(block_id, free);
+            self.slot_to_block[free] = Some(block_id);
+            self.evictor.insert(block_id, false);
+            Some(free)
+        } else if let Some(victim_bid) = self.evictor.select_victim(false, |_| true) {
+            let victim_slot = self.block_to_slot.remove(&victim_bid).unwrap_or(0);
+            self.block_to_slot.insert(block_id, victim_slot);
+            self.slot_to_block[victim_slot] = Some(block_id);
+            self.evictor.insert(block_id, false);
+            Some(victim_slot)
+        } else {
+            None
+        }
     }
 
     /// 直接写入 L2（用于 Instant 模式或测试）

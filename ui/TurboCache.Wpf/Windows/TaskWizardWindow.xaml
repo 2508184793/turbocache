@@ -34,8 +34,8 @@
                             <TextBox x:Name="TxtName" Grid.Row="0" Grid.Column="1" VerticalContentAlignment="Center" Margin="0,3"/>
 
                             <TextBlock Grid.Row="1" Grid.Column="0" Text="加速目标类型：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbBackendType" Grid.Row="1" Grid.Column="1" Margin="0,3" SelectedIndex="0" SelectionChanged="CmbBackendType_SelectionChanged">
-                                <ComboBoxItem Content="整块硬盘分区（选择 C: / D: 等逻辑卷，需内核驱动接管物理盘）" Tag="WindowsVolume"/>
+                            <ComboBox x:Name="CmbBackendType" Grid.Row="1" Grid.Column="1" Margin="0,3" SelectedIndex="1" SelectionChanged="CmbBackendType_SelectionChanged">
+                                <ComboBoxItem Content="原盘符整盘 L2（需要卷过滤驱动）" Tag="WindowsVolume"/>
                                 <ComboBoxItem Content="指定文件夹加速（点击选择本地/NAS文件夹，WinFsp 挂载独立加速盘）" Tag="DirectoryProxy"/>
                                 <ComboBoxItem Content="虚拟块镜像文件（.img，免驱动立即可实测读写加速）" Tag="FileImage"/>
                             </ComboBox>
@@ -64,8 +64,7 @@
                                 <ComboBoxItem Content="M:" Tag="M:"/>
                             </ComboBox>
 
-                            <TextBlock x:Name="TxtTargetHint" Grid.Row="4" Grid.Column="1" FontSize="11" Foreground="#5A6B82" TextWrapping="Wrap" Margin="0,4,0,0"
-                                       Text="提示：选择整块硬盘分区后，当前用户态环境下将先运行安全仿真代理；安装 kernel-driver 内核驱动后自动原地加速真实物理卷。"/>
+                            <TextBlock x:Name="TxtTargetHint" Grid.Row="4" Grid.Column="1" FontSize="11" Foreground="#5A6B82" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         </Grid>
                     </StackPanel>
                 </Border>

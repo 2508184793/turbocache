@@ -8,57 +8,69 @@
 #include <winioctl.h>
 #endif
 
-#define TC_DEVICE_NAME          L"\\Device\\TurboCacheCtrl"
-#define TC_DOS_DEVICE_NAME      L"\\DosDevices\\TurboCacheCtrl"
-#define TC_USER_SYMLINK         L"\\\\.\\TurboCacheCtrl"
+#define FILE_DEVICE_TURBOCACHE  0x8099u
+#define TC_PROTOCOL_VERSION     1u
+#define TC_CAP_VOLUME_STATS     0x1u
+#define TC_CAP_RAM_READ_CACHE   0x2u
+#define TC_CAP_SSD_BROKER       0x4u
 
-#define FILE_DEVICE_TURBOCACHE  0x8099
+/* Send these requests to the volume handle (for example \\.\F:). */
+#define IOCTL_TC_QUERY_VOLUME CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_TC_SET_READ_CACHE CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_TC_BROKER_ATTACH CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x807, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_TC_BROKER_POLL CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x808, METHOD_OUT_DIRECT, FILE_WRITE_ACCESS)
+#define IOCTL_TC_BROKER_REPLY CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x809, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_TC_BROKER_DETACH CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x80A, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
-#define IOCTL_TC_CONFIGURE_VOL  CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_TC_FLUSH_VOL      CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_TC_GET_STATS      CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_TC_SET_PAUSE      CTL_CODE(FILE_DEVICE_TURBOCACHE, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+typedef struct _TC_READ_CACHE_CONFIG {
+    ULONG Version;
+    ULONG BlockBytes;
+    UINT64 CapacityBytes; /* Zero disables and discards the cache. */
+} TC_READ_CACHE_CONFIG, *PTC_READ_CACHE_CONFIG;
 
-typedef enum _TC_CACHE_STRATEGY {
-    TcStrategyReadWrite = 0,
-    TcStrategyReadOnly  = 1,
-    TcStrategyWriteOnly = 2
-} TC_CACHE_STRATEGY;
+typedef struct _TC_VOLUME_INFO {
+    ULONG Version;
+    ULONG StructBytes;
+    ULONG Capabilities;
+    ULONG BlockBytes;
+    UINT64 CapacityBytes;
+    UINT64 UsedBytes;
+    UINT64 ReadBytes;
+    UINT64 HitBytes;
+    UINT64 WriteBytes;
+    UINT64 L2FillBytes;
+    UINT64 L2HitBytes;
+    UINT64 L2LookupTimeouts;
+    UINT64 Generation;
+    UINT64 ReadOps;
+    UINT64 WriteOps;
+    UINT64 L2HitOps;
+} TC_VOLUME_INFO, *PTC_VOLUME_INFO;
 
-typedef enum _TC_DEFER_WRITE_MODE {
-    TcDeferNative      = 0,
-    TcDeferIntelligent = 1,
-    TcDeferIdleFlush   = 2,
-    TcDeferBuffer      = 3,
-    TcDeferAverage     = 4
-} TC_DEFER_WRITE_MODE;
+#define TC_BROKER_MAX_BYTES (256u * 1024u)
+#define TC_BROKER_NONE 0u
+#define TC_BROKER_FILL 1u
+#define TC_BROKER_LOOKUP 2u
+#define TC_BROKER_OK 1u
 
-typedef struct _TC_VOLUME_CONFIG {
-    WCHAR               VolumeLetter;        // 例如 L'D'
-    ULONG               BlockSizeBytes;      // 4096 .. 524288
-    ULONG               L1SizeMb;            // 非分页池 L1 缓存大小
-    TC_CACHE_STRATEGY   Strategy;
-    BOOLEAN             DeferWriteEnabled;
-    ULONG               DeferLatencySecs;
-    TC_DEFER_WRITE_MODE DeferMode;
-    BOOLEAN             FreeCacheOnWritten;
-    BOOLEAN             TrimEnabled;
-} TC_VOLUME_CONFIG, *PTC_VOLUME_CONFIG;
+typedef struct _TC_BROKER_SESSION {
+    ULONG Version;
+    ULONG Reserved;
+    UINT64 Session;
+} TC_BROKER_SESSION, *PTC_BROKER_SESSION;
 
-typedef struct _TC_VOLUME_STATS {
-    WCHAR   VolumeLetter;
-    BOOLEAN Paused;
-    UINT64  TotalReadBytes;
-    UINT64  CachedReadBytes;
-    UINT64  TotalWriteBytes;
-    UINT64  DeferredWriteBytes;
-    UINT64  FlushedWriteBytes;
-    UINT64  TrimmedWriteBytes;
-    UINT64  L1UsedBytes;
-    UINT64  L1DirtyBytes;
-} TC_VOLUME_STATS, *PTC_VOLUME_STATS;
+typedef struct _TC_BROKER_HEADER {
+    ULONG Version;
+    ULONG Kind;
+    UINT64 Session;
+    UINT64 Ticket;
+    UINT64 Generation;
+    UINT64 Offset;
+    ULONG Length;
+    ULONG Result;
+} TC_BROKER_HEADER, *PTC_BROKER_HEADER;
 
-typedef struct _TC_PAUSE_REQUEST {
-    WCHAR   VolumeLetter;
-    BOOLEAN Pause;
-} TC_PAUSE_REQUEST, *PTC_PAUSE_REQUEST;
+typedef struct _TC_BROKER_PACKET {
+    TC_BROKER_HEADER Header;
+    UCHAR Data[TC_BROKER_MAX_BYTES];
+} TC_BROKER_PACKET, *PTC_BROKER_PACKET;

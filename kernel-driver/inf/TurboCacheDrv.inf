@@ -18,19 +18,14 @@ TurboCacheDrv.sys = 1
 
 [DefaultInstall.NTamd64]
 CopyFiles = @TurboCacheDrv.sys
-AddReg    = TurboCache_AddReg
 
 [DefaultInstall.NTamd64.Services]
 AddService = TurboCacheDrv,,TurboCache_Service_Inst
 
-[TurboCache_AddReg]
-; 注册为 Volume 类的 UpperFilters（与 PrimoCache rxfcv.sys 相同的内核拦截位置）
-HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00010008, TurboCacheDrv
-
 [TurboCache_Service_Inst]
 DisplayName    = %ServiceDesc%
 ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
-StartType      = 0 ; SERVICE_BOOT_START
+StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\TurboCacheDrv.sys
 

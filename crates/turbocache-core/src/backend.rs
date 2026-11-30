@@ -6,6 +6,9 @@ use std::sync::Mutex;
 /// 可插拔的底层块存储接口
 /// 支持：真实文件/磁盘镜像、以及未来桥接物理卷/WinFsp
 pub trait BlockBackend: Send + Sync {
+    fn is_available(&self) -> bool {
+        true
+    }
     fn total_bytes(&self) -> u64;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;

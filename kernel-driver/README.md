@@ -1,36 +1,28 @@
-# TurboCache Windows 内核卷过滤驱动（KMDF / WDF）开发与测试指南
+# TurboCache 原盘符缓存驱动
 
-本目录提供与 **PrimoCache（`rxfcv.sys`）同层级架构** 的 Windows 内核态 **Volume Upper Filter Driver** C 语言源码骨架，用于原地透明拦截 Windows 逻辑卷（如 `D:`、`E:`）的块级读写与 TRIM I/O。
+此目录包含 x64 KMDF 卷过滤驱动原型。实验 SSD L2 使用现有原盘符，由内核按卷拦截读请求，在用户态将被读取的完整块存入另一块物理盘上的 `.tcl2` 文件。命中时，驱动校验请求编号、代次和返回长度后使用缓存数据。写入和存储控制请求直通原盘并使缓存失效。缓存默认关闭。
 
-> **安全警示**：存储卷过滤驱动运行在 Ring 0（`SERVICE_BOOT_START`），任何未验证的代码错误都可能导致系统蓝屏（BSOD）或文件系统数据损坏。**请务必先在 VMware / Hyper-V 虚拟机中开启快照后再安装测试，切勿直接在主力物理机加载未完整压测的驱动！**
+后台服务失联、数据未命中或回复超时，读请求会转发到原卷。当前原型等待回复的上限为 30 毫秒，按卷只允许一个待回复的命中查询和一个待读取的填充消息，每条消息最多 256 KiB。后端以 4 KiB 完整块填充缓存。每次进程重启使用新的缓存文件。
 
----
+## 构建
 
-## 目录结构
+将 WDK x64 解包到独立目录后，把其 `c` 子目录传给 `-KitRoot`，把 MSVC 的 `bin/Hostx64/x64` 传给 `-CompilerBin`。如需补充 SDK 头文件，`-SdkInclude` 接受 SDK 的版本化 Include 目录。
 
-| 文件 | 说明 |
-| --- | --- |
-| `include/turbocache_ioctl.h` | 用户态服务与内核驱动共享的 IOCTL 控制码与结构体（`\\.\TurboCacheCtrl`） |
-| `src/driver.c` | `DriverEntry`、`EvtDeviceAdd`（`WdfFdoInitSetFilter`）、控制设备创建、电源退出 `D0Exit` 安全刷盘 |
-| `src/filter.c` | 拦截 `EvtIoRead` / `EvtIoWrite` / `IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES (TRIM)` |
-| `src/cache_core.c` | 内核非分页池 L1 块表、自旋锁保护、重复写合并统计与定时刷盘钩子 |
-| `inf/TurboCacheDrv.inf` | `Volume` 类（`{71A27CDD-812A-11D0-BEC7-08002BE2092F}`）UpperFilters 注册 INF |
+```powershell
+.\kernel-driver\build-prototype.ps1 -KitRoot 'D:\wdk\c' -CompilerBin 'D:\msvc\bin\Hostx64\x64' -SdkInclude 'D:\sdk\Include\10.0.26100.0'
+```
 
----
+脚本在 `target/windows-driver` 生成未签名的 `TurboCacheDrv.sys`。现有 INF 不写入卷类的全局过滤器配置，正常桌面安装包不包含该原型。运行验证需要在可回滚的 Windows 测试机上将过滤器绑定到独立测试卷，验证原盘符读取、写入后重读、休眠恢复和卸载。
 
-## 后续 WDK 编译与虚拟机测试步骤
+## 隔离环境联调
 
-1. **安装 Windows Driver Kit (WDK)**
-   - 在 Visual Studio Installer 中勾选「使用 C++ 的桌面开发」与对应版本的「Spectre 缓解库」。
-   - 下载并安装与本机 Windows SDK（当前已检测到 `10.0.22621.0`）匹配的 **WDK 10.0.22621** 及 Visual Studio WDK 扩展。
-2. **创建 KMDF 驱动工程编译**
-   - 在 VS2022 中新建 `Kernel Mode Driver (KMDF)` 项目，加入 `src/*.c` 与 `include/turbocache_ioctl.h`。
-   - 选择 `Release | x64` 编译生成 `TurboCacheDrv.sys` 并自动生成测试签名。
-3. **在虚拟机中启用测试签名并安装**
-   ```cmd
-   bcdedit /set testsigning on
-   :: 重启虚拟机后，右键 TurboCacheDrv.inf 选择“安装”，或以管理员执行：
-   pnputil /add-driver TurboCacheDrv.inf /install
-   ```
-4. **与上层控制端联动**
-   - `turbocache-service` 启动时会自动检测 `\\.\TurboCacheCtrl`，一旦检测到驱动已加载，WPF 界面左上角的「内核驱动」状态徽章将自动变为绿色「已加载」。
+过滤器已挂接到独立测试卷后，可以以管理员身份启动桌面端，选择「原盘符整盘 L2」，绑定另一块物理磁盘上的已登记 L2 存储。原盘任务保持用户原来的盘符。桌面端会显示接管状态、实际卷读取量、L2 填充和命中量。后台重启或清空缓存时会重新开始采集，避免复用过滤器离线期间留下的旧数据。
+
+过滤器已挂接到独立测试卷后，可以运行实验后台。下例的 `F:` 是测试源卷，`S:` 是另一块磁盘，缓存路径必须是新文件。
+
+```powershell
+cargo build --release --locked -p turbocache-service
+.\target\release\turbocache-service.exe --native-l2-broker F: 'S:\tc-probe.tcl2' 128
+```
+
+正常启动的后台提供只读诊断接口 `GET /api/driver/volumes/F`，包括 `l2_fill_bytes`、`l2_hit_bytes` 和 `l2_lookup_timeouts`。验收时需要区分 Windows 自身的文件缓存命中与到达卷过滤器的读取。现阶段已通过用户态磁盘文件测试和驱动消息模型测试，真实挂卷还需验证。

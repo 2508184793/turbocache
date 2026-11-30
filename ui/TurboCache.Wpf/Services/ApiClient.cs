@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -59,6 +61,15 @@ namespace TurboCache.Wpf.Services
                     {
                         Directory.CreateDirectory(extractDir);
                         bool needWrite = !File.Exists(extractedExe) || new FileInfo(extractedExe).Length != stream.Length;
+                        if (!needWrite)
+                        {
+                            using (var sha = SHA256.Create())
+                            using (var cached = File.OpenRead(extractedExe))
+                            {
+                                needWrite = !sha.ComputeHash(cached).SequenceEqual(sha.ComputeHash(stream));
+                                stream.Position = 0;
+                            }
+                        }
                         if (needWrite)
                         {
                             using (var fs = File.Create(extractedExe))

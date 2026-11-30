@@ -26,7 +26,7 @@ pub struct SystemInfo {
 mod win32 {
     use super::VolumeInfo;
     use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -72,16 +72,26 @@ mod win32 {
             lpKernelTime: *mut FILETIME,
             lpUserTime: *mut FILETIME,
         ) -> i32;
-        fn CreateFileW(
-            lpFileName: *const u16,
-            dwDesiredAccess: u32,
-            dwShareMode: u32,
-            lpSecurityAttributes: *const std::ffi::c_void,
-            dwCreationDisposition: u32,
-            dwFlagsAndAttributes: u32,
-            hTemplateFile: *mut std::ffi::c_void,
-        ) -> isize;
-        fn CloseHandle(hObject: isize) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
+        fn OpenServiceW(manager: isize, name: *const u16, access: u32) -> isize;
+        fn QueryServiceStatus(service: isize, status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(service: isize) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
     }
 
     pub fn query_memory() -> (u64, u64, u32) {
@@ -104,7 +114,7 @@ mod win32 {
         (0, 0, 0)
     }
 
-    pub fn query_volumes() -> Vec<VolumeInfo> {
+    pub fn query_volumes(skip_drives: &[String]) -> Vec<VolumeInfo> {
         let mut buf = vec![0u16; 512];
         let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
         let mut result = Vec::new();
@@ -123,6 +133,17 @@ mod win32 {
                 break;
             }
             let slice = &buf[start..end];
+            let letter = OsString::from_wide(slice)
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_string();
+
+            // 跳过本服务自己挂载的 WinFsp 盘符，杜绝每秒轮询自重入阻塞！
+            if skip_drives.iter().any(|d| d.eq_ignore_ascii_case(&letter)) {
+                start = end + 1;
+                continue;
+            }
+
             let mut wide_z = slice.to_vec();
             wide_z.push(0);
 
@@ -148,11 +169,6 @@ mod win32 {
                     &mut total_free,
                 );
             }
-
-            let letter = OsString::from_wide(slice)
-                .to_string_lossy()
-                .trim_end_matches('\\')
-                .to_string();
 
             if dtype == 2 || dtype == 3 || dtype == 4 || dtype == 6 {
                 result.push(VolumeInfo {
@@ -180,29 +196,25 @@ mod win32 {
     }
 
     pub fn check_kernel_driver_loaded() -> bool {
-        let wide: Vec<u16> = std::ffi::OsStr::new(r"\\.\TurboCacheCtrl")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        const OPEN_EXISTING: u32 = 3;
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                0,
-                3,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle != -1 && handle != 0 {
-            unsafe {
-                CloseHandle(handle);
+        const SC_MANAGER_CONNECT: u32 = 1;
+        const SERVICE_QUERY_STATUS: u32 = 4;
+        const SERVICE_RUNNING: u32 = 4;
+        let name: Vec<u16> = "TurboCacheDrv\0".encode_utf16().collect();
+        // Service status and attachment to any particular volume are independent.
+        unsafe {
+            let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+            if manager == 0 {
+                return false;
             }
-            true
-        } else {
-            false
+            let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+            CloseServiceHandle(manager);
+            if service == 0 {
+                return false;
+            }
+            let mut status = ServiceStatus::default();
+            let queried = QueryServiceStatus(service, &mut status);
+            CloseServiceHandle(service);
+            queried != 0 && status.current_state == SERVICE_RUNNING
         }
     }
 }
@@ -248,21 +260,26 @@ impl CpuIdleMonitor {
     }
 }
 
-pub fn collect_system_info(cpu_busy_percent: f64) -> SystemInfo {
+pub fn kernel_driver_loaded() -> bool {
+    #[cfg(windows)]
+    { win32::check_kernel_driver_loaded() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+pub fn collect_system_info(cpu_busy_percent: f64, skip_drives: &[String]) -> SystemInfo {
     #[cfg(windows)]
     let (total_ram, avail_ram, ram_load) = win32::query_memory();
     #[cfg(not(windows))]
     let (total_ram, avail_ram, ram_load) = (16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, 50);
 
     #[cfg(windows)]
-    let volumes = win32::query_volumes();
+    let volumes = win32::query_volumes(skip_drives);
     #[cfg(not(windows))]
-    let volumes = Vec::new();
-
-    #[cfg(windows)]
-    let kernel_driver_loaded = win32::check_kernel_driver_loaded();
-    #[cfg(not(windows))]
-    let kernel_driver_loaded = false;
+    let volumes = {
+        let _ = skip_drives;
+        Vec::new()
+    };
 
     let (winfsp_installed, winfsp_dll_path) = detect_winfsp();
 
@@ -275,6 +292,6 @@ pub fn collect_system_info(cpu_busy_percent: f64) -> SystemInfo {
         volumes,
         winfsp_installed,
         winfsp_dll_path,
-        kernel_driver_loaded,
+        kernel_driver_loaded: kernel_driver_loaded(),
     }
 }

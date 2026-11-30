@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use turbocache_core::{
@@ -34,6 +35,8 @@ pub struct TaskSummary {
     pub metrics: MetricsSnapshot,
     pub history: Vec<ThroughputSample>,
     pub backend_mode: String,
+    #[serde(default)]
+    pub native_volume_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_drive: Option<String>,
 }
@@ -52,7 +55,77 @@ pub struct ManagedTask {
     pub backend_mode: String,
     pub mounted_drive: Option<String>,
     #[cfg(windows)]
+    native: Option<crate::native_l2::NativeTask>,
+    #[cfg(windows)]
+    native_paused: bool,
+    #[cfg(windows)]
     pub winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle>,
+}
+
+impl ManagedTask {
+    #[cfg(windows)]
+    fn start_native(&mut self) -> Result<(), String> {
+        self.native = None;
+        let cfg = self.engine.config();
+        let TargetBackendConfig::WindowsVolume { volume_letter } = &cfg.target else {
+            return Err("该任务不是原盘缓存".into());
+        };
+        let result = (|| {
+            if !cfg.l2_enabled || cfg.l1_size_mb != 0 ||
+                cfg.strategy != turbocache_core::CacheStrategy::ReadOnly
+            {
+                return Err("请选择纯 L2 读取缓存，L1 设为 0".into());
+            }
+            let letter = crate::kernel_volume::normalize_letter(volume_letter)
+                .ok_or("无效的源盘符")?;
+            let path = cfg.l2_storage_path.as_deref().ok_or("请选择 L2 存储")?;
+            crate::native_l2::NativeTask::start(letter, path, cfg.l2_size_mb)
+                .map_err(|err| err.to_string())
+        })();
+        self.backend_mode = match &result {
+            Ok(_) => format!("{volume_letter} 原盘 L2 读取缓存"),
+            Err(err) => format!("{volume_letter} 原盘未接管：{err}"),
+        };
+        self.native = Some(result?);
+        self.native_paused = false;
+        self.last_read_bytes = 0;
+        self.last_write_bytes = 0;
+        self.history.clear();
+        Ok(())
+    }
+
+    fn summary(&self) -> TaskSummary {
+        #[allow(unused_mut)]
+        let mut summary = TaskSummary {
+            config: self.engine.config(),
+            metrics: self.engine.metrics_snapshot(),
+            history: self.history.iter().cloned().collect(),
+            backend_mode: self.backend_mode.clone(),
+            native_volume_active: false,
+            mounted_drive: self.mounted_drive.clone(),
+        };
+        #[cfg(windows)]
+        if let Some(native) = &self.native {
+            match native.status() {
+                Ok(metrics) => {
+                    summary.metrics = metrics;
+                    summary.native_volume_active = true;
+                }
+                Err(err) => summary.backend_mode = format!("原盘 L2 已断开：{err}"),
+            }
+        } else if self.native_paused {
+            summary.metrics.paused = true;
+        }
+        summary
+    }
+
+    fn current_metrics(&self) -> MetricsSnapshot {
+        #[cfg(windows)]
+        if let Some(metrics) = self.native.as_ref().and_then(|native| native.status().ok()) {
+            return metrics;
+        }
+        self.engine.metrics_snapshot()
+    }
 }
 
 pub struct AppState {
@@ -61,6 +134,30 @@ pub struct AppState {
     pub l2_storages: Mutex<Vec<L2StorageVolume>>,
     pub last_cpu_busy: Mutex<f64>,
     config_change: Mutex<()>,
+}
+
+struct InactiveVolume;
+
+impl BlockBackend for InactiveVolume {
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn total_bytes(&self) -> u64 {
+        0
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl AppState {
@@ -141,6 +238,16 @@ impl AppState {
 
     pub fn create_task(&self, mut cfg: CacheTaskConfig) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
+        if let TargetBackendConfig::WindowsVolume { volume_letter } = &mut cfg.target {
+            let letter = crate::kernel_volume::normalize_letter(volume_letter).ok_or("无效的源盘符")?;
+            *volume_letter = format!("{letter}:");
+            if self.tasks.lock().unwrap().values().any(|task| {
+                matches!(task.engine.config().target, TargetBackendConfig::WindowsVolume { volume_letter: existing }
+                    if crate::kernel_volume::normalize_letter(&existing) == Some(letter))
+            }) {
+                return Err(format!("{letter}: 已配置原盘缓存任务"));
+            }
+        }
         if cfg.id.trim().is_empty() {
             let tasks = self.tasks.lock().unwrap();
             let base = format!("task-{}", now_unix_secs());
@@ -161,13 +268,21 @@ impl AppState {
 
     fn create_task_internal(&self, mut cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
         cfg.validate()?;
-        self.check_l2_binding(&mut cfg, None, false)?;
+        let volume_task = matches!(cfg.target, TargetBackendConfig::WindowsVolume { .. });
+        if volume_task {
+            cfg.block_size = turbocache_core::BlockSize::Kb4;
+            cfg.l2_gather_interval = turbocache_core::GatherInterval::Instant;
+        }
+        let binding = self.check_l2_binding(&mut cfg, None, volume_task);
+        if !volume_task {
+            binding.as_ref().map_err(Clone::clone)?;
+        }
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
         }
 
         #[cfg(windows)]
-        let mut dir_proxy_mount_spec: Option<(
+        let mut mount_spec: Option<(
             PathBuf,
             String,
             String,
@@ -207,7 +322,7 @@ impl AppState {
                         .filter(|s| !s.is_empty())
                         .map(|s| format!("{} (TurboCache)", s))
                         .unwrap_or_else(|| "TurboCache".into());
-                    dir_proxy_mount_spec = Some((source_dir.clone(), mp, label, Arc::clone(&vfs)));
+                    mount_spec = Some((source_dir.clone(), mp, label, Arc::clone(&vfs)));
                     (vfs as Arc<dyn BlockBackend>, format!("DirectoryProxy ({})", source_dir.display()))
                 }
                 #[cfg(not(windows))]
@@ -221,14 +336,9 @@ impl AppState {
                 }
             }
             TargetBackendConfig::WindowsVolume { volume_letter } => {
-                let backing = self
-                    .data_dir
-                    .join(format!("vol_shadow_{}.img", volume_letter.replace(':', "")));
-                let b = FileBlockBackend::open_or_create(&backing, 64, 0)
-                    .map_err(|e| format!("初始化卷缓存代理失败: {}", e))?;
                 (
-                    Arc::new(b),
-                    format!("WindowsVolume {} (待内核驱动接管/当前为仿真代理)", volume_letter),
+                    Arc::new(InactiveVolume),
+                    format!("{volume_letter} 原盘缓存尚未接管"),
                 )
             }
         };
@@ -242,7 +352,7 @@ impl AppState {
         let mut winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle> = None;
 
         #[cfg(windows)]
-        if let Some((source_dir, mp, label, vfs)) = dir_proxy_mount_spec {
+        if let Some((source_dir, mp, label, vfs)) = mount_spec {
             match crate::winfsp_fs::WinFspMountHandle::mount(
                 source_dir.clone(),
                 mp.clone(),
@@ -258,22 +368,13 @@ impl AppState {
                 }
                 Err(err) => {
                     eprintln!("[TurboCache] WinFsp 挂载 {} 失败: {}", mp, err);
-                    backend_mode = format!("DirectoryProxy ({} | 未挂载: {})", source_dir.display(), err);
+                    backend_mode = format!("{} | 未挂载：{}", source_dir.display(), err);
                 }
             }
         }
 
-        let summary = TaskSummary {
-            config: engine.config(),
-            metrics: engine.metrics_snapshot(),
-            history: Vec::new(),
-            backend_mode: backend_mode.clone(),
-            mounted_drive: mounted_drive.clone(),
-        };
-
-        self.tasks.lock().unwrap().insert(
-            cfg.id.clone(),
-            ManagedTask {
+        #[allow(unused_mut)]
+        let mut task = ManagedTask {
                 engine,
                 history: VecDeque::with_capacity(60),
                 last_read_bytes: 0,
@@ -281,14 +382,35 @@ impl AppState {
                 backend_mode,
                 mounted_drive,
                 #[cfg(windows)]
+                native: None,
+                #[cfg(windows)]
+                native_paused: false,
+                #[cfg(windows)]
                 winfsp_mount,
-            },
-        );
+        };
+        #[cfg(windows)]
+        if volume_task {
+            match binding {
+                Ok(()) => { let _ = task.start_native(); }
+                Err(err) => task.backend_mode = format!("原盘未接管：{err}"),
+            }
+        }
+        let summary = task.summary();
+        self.tasks.lock().unwrap().insert(cfg.id.clone(), task);
 
         if persist {
             self.save_to_disk();
         }
         Ok(summary)
+    }
+
+    pub fn mounted_drives(&self) -> Vec<String> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|t| t.mounted_drive.clone())
+            .collect()
     }
 
     pub fn list_tasks(&self) -> Vec<TaskSummary> {
@@ -297,13 +419,7 @@ impl AppState {
             .lock()
             .unwrap()
             .values()
-            .map(|t| TaskSummary {
-                config: t.engine.config(),
-                metrics: t.engine.metrics_snapshot(),
-                history: t.history.iter().cloned().collect(),
-                backend_mode: t.backend_mode.clone(),
-                mounted_drive: t.mounted_drive.clone(),
-            })
+            .map(ManagedTask::summary)
             .collect();
         items.sort_by(|a, b| a.config.id.cmp(&b.config.id));
         items
@@ -311,13 +427,7 @@ impl AppState {
 
     pub fn get_task_summary(&self, id: &str) -> Option<TaskSummary> {
         let g = self.tasks.lock().unwrap();
-        g.get(id).map(|t| TaskSummary {
-            config: t.engine.config(),
-            metrics: t.engine.metrics_snapshot(),
-            history: t.history.iter().cloned().collect(),
-            backend_mode: t.backend_mode.clone(),
-            mounted_drive: t.mounted_drive.clone(),
-        })
+        g.get(id).map(ManagedTask::summary)
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
@@ -344,10 +454,47 @@ impl AppState {
         let old = engine.config();
         cfg.id = old.id.clone();
         cfg.target = old.target.clone();
+        if matches!(cfg.target, TargetBackendConfig::WindowsVolume { .. }) {
+            cfg.block_size = turbocache_core::BlockSize::Kb4;
+            cfg.l2_gather_interval = turbocache_core::GatherInterval::Instant;
+        }
         self.check_l2_binding(&mut cfg, Some(&old), true)?;
         engine.update_config(cfg).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if matches!(old.target, TargetBackendConfig::WindowsVolume { .. }) {
+            if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
+                if !task.native_paused {
+                    let _ = task.start_native();
+                }
+            }
+        }
         self.save_to_disk();
         Ok(engine.config())
+    }
+
+    #[cfg(windows)]
+    pub fn control_native(&self, id: &str, action: &str) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
+        if matches!(action, "resume" | "clear") {
+            let saved = self.tasks.lock().unwrap().get(id)
+                .ok_or("任务不存在")?.engine.config();
+            let mut cfg = saved.clone();
+            self.check_l2_binding(&mut cfg, Some(&saved), true)?;
+        }
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks.get_mut(id).ok_or("任务不存在")?;
+        match action {
+            "pause" if task.native.is_some() => {
+                task.native = None;
+                task.native_paused = true;
+                task.backend_mode = "原盘 L2 已暂停".into();
+                Ok(())
+            }
+            "resume" => task.start_native(),
+            "clear" if task.summary().native_volume_active => task.start_native(),
+            "flush" => Err("原盘 L2 仅读取，写入直接由 Windows 处理".into()),
+            _ => Err("原盘 L2 当前无法执行此操作".into()),
+        }
     }
 
     fn check_l2_binding(
@@ -401,9 +548,11 @@ impl AppState {
     pub fn simulate_workload(&self, id: &str, ops: usize) -> Result<MetricsSnapshot, String> {
         let engine = {
             let g = self.tasks.lock().unwrap();
-            g.get(id)
-                .map(|t| Arc::clone(&t.engine))
-                .ok_or_else(|| format!("任务 {} 不存在", id))?
+            let task = g.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            if !matches!(task.engine.config().target, TargetBackendConfig::FileImage { .. }) {
+                return Err("演示负载只用于测试镜像。请通过加速盘读取真实文件".into());
+            }
+            Arc::clone(&task.engine)
         };
         let ops = ops.clamp(10, 5000);
         let max_bytes = engine.total_bytes();
@@ -552,6 +701,12 @@ impl AppState {
         let owner_id = self.l2_owner(&path, None);
 
         if size_mb != old_size_mb {
+            #[cfg(windows)]
+            if owner_id.as_ref().is_some_and(|id| {
+                self.tasks.lock().unwrap().get(id).is_some_and(|task| task.native.is_some())
+            }) {
+                return Err("请先暂停原盘 L2 任务，再调整存储容量".into());
+            }
             if size_mb > old_size_mb {
                 let file = OpenOptions::new()
                     .read(true)
@@ -624,6 +779,15 @@ impl AppState {
         };
 
         if let Some(tid) = self.l2_owner(&path, None) {
+            #[cfg(windows)]
+            {
+                let mut tasks = self.tasks.lock().unwrap();
+                if let Some(task) = tasks.get_mut(&tid) {
+                    if task.summary().native_volume_active {
+                        return task.start_native();
+                    }
+                }
+            }
             let engine = self
                 .tasks
                 .lock()
@@ -690,7 +854,7 @@ impl AppState {
         let mut g = self.tasks.lock().unwrap();
         for task in g.values_mut() {
             task.engine.set_system_idle(idle);
-            let snap = task.engine.metrics_snapshot();
+            let snap = task.current_metrics();
             let d_read = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
             let d_write = snap.total_write_bytes.saturating_sub(task.last_write_bytes);
             task.last_read_bytes = snap.total_read_bytes;
@@ -714,6 +878,8 @@ impl AppState {
         let _change = self.config_change.lock().unwrap();
         let mut g = self.tasks.lock().unwrap();
         for task in g.values_mut() {
+            #[cfg(windows)]
+            { task.native = None; }
             #[cfg(windows)]
             if let Some(ref mut mount) = task.winfsp_mount {
                 mount.unmount_now();

@@ -1,220 +1,160 @@
-#include "../include/turbocache_ioctl.h"
+#ifndef TC_CACHE_HOST_TEST
+#include "filter.h"
+#endif
 
-#define TC_HASH_BUCKETS 1024
-#define TC_POOL_TAG     'ChCT'
+#define TC_POOL_TAG 'ChCT'
+#define TC_MAX_RAM_BYTES (16u * 1024u * 1024u)
 
-typedef struct _TC_CACHE_ENTRY {
-    LIST_ENTRY  HashLink;
-    LIST_ENTRY  LruLink;
-    UINT64      BlockId;
-    BOOLEAN     Dirty;
-    LARGE_INTEGER FirstDirtyTick;
-    PUCHAR      Data;
-} TC_CACHE_ENTRY, *PTC_CACHE_ENTRY;
+typedef struct _TC_CACHE_SLOT {
+    UINT64 Block;
+    UINT64 Generation;
+} TC_CACHE_SLOT;
 
-typedef struct _TC_L1_TABLE {
-    ULONG       BlockSize;
-    ULONG       MaxBlocks;
-    ULONG       CurrentBlocks;
-    LIST_ENTRY  Buckets[TC_HASH_BUCKETS];
-    LIST_ENTRY  LruList;
-} TC_L1_TABLE, *PTC_L1_TABLE;
+struct _TC_CACHE {
+    ULONG BlockBytes;
+    ULONG SlotCount;
+    ULONG UsedSlots;
+    UINT64 Generation;
+    TC_CACHE_SLOT *Slots;
+    PUCHAR Data;
+};
 
-typedef struct _TC_FILTER_CONTEXT {
-    WDFDEVICE       Device;
-    WDFIOTARGET     LowerTarget;
-    WDFSPINLOCK     CacheLock;
-    WDFTIMER        DeferFlushTimer;
-    BOOLEAN         Enabled;
-    BOOLEAN         Paused;
-    TC_VOLUME_CONFIG Config;
-    TC_VOLUME_STATS  Stats;
-    PTC_L1_TABLE    L1TableHandle;
-} TC_FILTER_CONTEXT, *PTC_FILTER_CONTEXT;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TC_FILTER_CONTEXT, TcGetFilterContext)
-
-NTSTATUS TcCacheInit(_Inout_ PTC_FILTER_CONTEXT Ctx)
+NTSTATUS TcAllocateCache(const TC_READ_CACHE_CONFIG *Config, PTC_CACHE *Result)
 {
-    PTC_L1_TABLE tbl = (PTC_L1_TABLE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(TC_L1_TABLE), TC_POOL_TAG);
-    if (!tbl) {
+    PTC_CACHE cache;
+
+    *Result = NULL;
+    if (Config->Version != TC_PROTOCOL_VERSION) {
+        return STATUS_REVISION_MISMATCH;
+    }
+    if (Config->CapacityBytes == 0) {
+        return STATUS_SUCCESS;
+    }
+    if (Config->BlockBytes < 512 || Config->BlockBytes > 65536 ||
+        (Config->BlockBytes & (Config->BlockBytes - 1)) != 0 ||
+        Config->CapacityBytes > TC_MAX_RAM_BYTES ||
+        Config->CapacityBytes % Config->BlockBytes != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    cache = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cache), TC_POOL_TAG);
+    if (!cache) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    tbl->BlockSize = Ctx->Config.BlockSizeBytes ? Ctx->Config.BlockSizeBytes : (16 * 1024);
-    tbl->MaxBlocks = 1024; // 由 IOCTL_TC_CONFIGURE_VOL 按配置动态调整
-    tbl->CurrentBlocks = 0;
-    InitializeListHead(&tbl->LruList);
-    for (ULONG i = 0; i < TC_HASH_BUCKETS; i++) {
-        InitializeListHead(&tbl->Buckets[i]);
+    cache->BlockBytes = Config->BlockBytes;
+    cache->SlotCount = (ULONG)(Config->CapacityBytes / Config->BlockBytes);
+    cache->Generation = 1;
+    cache->Slots = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*cache->Slots) * cache->SlotCount, TC_POOL_TAG);
+    cache->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Config->CapacityBytes, TC_POOL_TAG);
+    if (!cache->Slots || !cache->Data) {
+        TcFreeCache(cache);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    Ctx->L1TableHandle = tbl;
+    *Result = cache;
     return STATUS_SUCCESS;
 }
 
-VOID TcCacheDestroy(_Inout_ PTC_FILTER_CONTEXT Ctx)
+VOID TcFreeCache(PTC_CACHE Cache)
 {
-    PTC_L1_TABLE tbl = Ctx->L1TableHandle;
-    if (!tbl) return;
-
-    WdfSpinLockAcquire(Ctx->CacheLock);
-    while (!IsListEmpty(&tbl->LruList)) {
-        PLIST_ENTRY le = RemoveHeadList(&tbl->LruList);
-        PTC_CACHE_ENTRY entry = CONTAINING_RECORD(le, TC_CACHE_ENTRY, LruLink);
-        RemoveEntryList(&entry->HashLink);
-        if (entry->Data) {
-            ExFreePoolWithTag(entry->Data, TC_POOL_TAG);
-        }
-        ExFreePoolWithTag(entry, TC_POOL_TAG);
-    }
-    Ctx->L1TableHandle = NULL;
-    WdfSpinLockRelease(Ctx->CacheLock);
-
-    ExFreePoolWithTag(tbl, TC_POOL_TAG);
-}
-
-static PTC_CACHE_ENTRY TcLookupLocked(_In_ PTC_L1_TABLE Tbl, UINT64 BlockId)
-{
-    ULONG bucket = (ULONG)(BlockId % TC_HASH_BUCKETS);
-    for (PLIST_ENTRY cur = Tbl->Buckets[bucket].Flink; cur != &Tbl->Buckets[bucket]; cur = cur->Flink) {
-        PTC_CACHE_ENTRY e = CONTAINING_RECORD(cur, TC_CACHE_ENTRY, HashLink);
-        if (e->BlockId == BlockId) {
-            return e;
-        }
-    }
-    return NULL;
-}
-
-BOOLEAN TcCacheTryRead(_Inout_ PTC_FILTER_CONTEXT Ctx, UINT64 Offset, PVOID Buffer, SIZE_T Length)
-{
-    PTC_L1_TABLE tbl = Ctx->L1TableHandle;
-    if (!tbl) return FALSE;
-
-    // 骨架版本先处理单块对齐/块内读命中，跨块读回退下层或按块切分
-    UINT64 blockId = Offset / tbl->BlockSize;
-    SIZE_T inOff = (SIZE_T)(Offset % tbl->BlockSize);
-    if (inOff + Length > tbl->BlockSize) {
-        return FALSE;
-    }
-
-    BOOLEAN hit = FALSE;
-    WdfSpinLockAcquire(Ctx->CacheLock);
-    PTC_CACHE_ENTRY e = TcLookupLocked(tbl, blockId);
-    if (e && e->Data) {
-        RtlCopyMemory(Buffer, e->Data + inOff, Length);
-        RemoveEntryList(&e->LruLink);
-        InsertHeadList(&tbl->LruList, &e->LruLink);
-        hit = TRUE;
-    }
-    WdfSpinLockRelease(Ctx->CacheLock);
-    return hit;
-}
-
-VOID TcCacheOnReadComplete(_Inout_ PTC_FILTER_CONTEXT Ctx, UINT64 Offset, PVOID Buffer, SIZE_T Length)
-{
-    PTC_L1_TABLE tbl = Ctx->L1TableHandle;
-    if (!tbl || (Offset % tbl->BlockSize) != 0 || Length != tbl->BlockSize) {
+    if (!Cache) {
         return;
     }
-
-    UINT64 blockId = Offset / tbl->BlockSize;
-    PUCHAR copy = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, tbl->BlockSize, TC_POOL_TAG);
-    if (!copy) return;
-    RtlCopyMemory(copy, Buffer, tbl->BlockSize);
-
-    WdfSpinLockAcquire(Ctx->CacheLock);
-    PTC_CACHE_ENTRY existing = TcLookupLocked(tbl, blockId);
-    if (existing) {
-        if (!existing->Dirty) {
-            RtlCopyMemory(existing->Data, copy, tbl->BlockSize);
-        }
-        ExFreePoolWithTag(copy, TC_POOL_TAG);
-    } else if (tbl->CurrentBlocks < tbl->MaxBlocks) {
-        PTC_CACHE_ENTRY entry = (PTC_CACHE_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(TC_CACHE_ENTRY), TC_POOL_TAG);
-        if (entry) {
-            entry->BlockId = blockId;
-            entry->Dirty = FALSE;
-            entry->Data = copy;
-            ULONG bucket = (ULONG)(blockId % TC_HASH_BUCKETS);
-            InsertHeadList(&tbl->Buckets[bucket], &entry->HashLink);
-            InsertHeadList(&tbl->LruList, &entry->LruLink);
-            tbl->CurrentBlocks++;
-            Ctx->Stats.L1UsedBytes = (UINT64)tbl->CurrentBlocks * tbl->BlockSize;
-        } else {
-            ExFreePoolWithTag(copy, TC_POOL_TAG);
-        }
-    } else {
-        ExFreePoolWithTag(copy, TC_POOL_TAG);
+    if (Cache->Data) {
+        ExFreePoolWithTag(Cache->Data, TC_POOL_TAG);
     }
-    WdfSpinLockRelease(Ctx->CacheLock);
+    if (Cache->Slots) {
+        ExFreePoolWithTag(Cache->Slots, TC_POOL_TAG);
+    }
+    ExFreePoolWithTag(Cache, TC_POOL_TAG);
 }
 
-BOOLEAN TcCacheTryDeferWrite(_Inout_ PTC_FILTER_CONTEXT Ctx, UINT64 Offset, PVOID Buffer, SIZE_T Length)
+static ULONG TcSlot(PTC_CACHE Cache, UINT64 Block)
 {
-    PTC_L1_TABLE tbl = Ctx->L1TableHandle;
-    if (!tbl || (Offset % tbl->BlockSize) != 0 || Length != tbl->BlockSize) {
+    return (ULONG)(Block % Cache->SlotCount);
+}
+
+static PUCHAR TcSlotData(PTC_CACHE Cache, ULONG Index)
+{
+    return Cache->Data + (SIZE_T)Index * Cache->BlockBytes;
+}
+
+/* Callers hold the volume lock. A hit requires every requested block. */
+BOOLEAN TcCacheRead(PTC_CACHE Cache, UINT64 Offset, PVOID Buffer, SIZE_T Length)
+{
+    UINT64 first, last;
+    SIZE_T remaining;
+    PUCHAR out = Buffer;
+
+    if (!Cache || Length == 0 || Length > 65536 || Offset > MAXUINT64 - Length) {
         return FALSE;
     }
 
-    UINT64 blockId = Offset / tbl->BlockSize;
-    BOOLEAN accepted = FALSE;
-
-    WdfSpinLockAcquire(Ctx->CacheLock);
-    PTC_CACHE_ENTRY e = TcLookupLocked(tbl, blockId);
-    if (e && e->Data) {
-        if (e->Dirty) {
-            // 重复写合并（Trimmed Write）
-            Ctx->Stats.TrimmedWriteBytes += Length;
-        } else {
-            KeQuerySystemTimePrecise(&e->FirstDirtyTick);
-            e->Dirty = TRUE;
-            Ctx->Stats.L1DirtyBytes += tbl->BlockSize;
-        }
-        RtlCopyMemory(e->Data, Buffer, tbl->BlockSize);
-        accepted = TRUE;
-    }
-    WdfSpinLockRelease(Ctx->CacheLock);
-    return accepted;
-}
-
-VOID TcCacheInvalidateRange(_Inout_ PTC_FILTER_CONTEXT Ctx, UINT64 Offset, UINT64 Length)
-{
-    PTC_L1_TABLE tbl = Ctx->L1TableHandle;
-    if (!tbl || Length == 0) return;
-
-    UINT64 startBlk = Offset / tbl->BlockSize;
-    UINT64 endBlk = (Offset + Length + tbl->BlockSize - 1) / tbl->BlockSize;
-
-    WdfSpinLockAcquire(Ctx->CacheLock);
-    for (UINT64 b = startBlk; b < endBlk; b++) {
-        PTC_CACHE_ENTRY e = TcLookupLocked(tbl, b);
-        if (e) {
-            RemoveEntryList(&e->HashLink);
-            RemoveEntryList(&e->LruLink);
-            if (e->Dirty && Ctx->Stats.L1DirtyBytes >= tbl->BlockSize) {
-                Ctx->Stats.L1DirtyBytes -= tbl->BlockSize;
-            }
-            if (e->Data) ExFreePoolWithTag(e->Data, TC_POOL_TAG);
-            ExFreePoolWithTag(e, TC_POOL_TAG);
-            tbl->CurrentBlocks--;
+    first = Offset / Cache->BlockBytes;
+    last = (Offset + Length - 1) / Cache->BlockBytes;
+    for (UINT64 block = first; block <= last; ++block) {
+        TC_CACHE_SLOT *slot = &Cache->Slots[TcSlot(Cache, block)];
+        if (slot->Generation != Cache->Generation || slot->Block != block) {
+            return FALSE;
         }
     }
-    Ctx->Stats.L1UsedBytes = (UINT64)tbl->CurrentBlocks * tbl->BlockSize;
-    WdfSpinLockRelease(Ctx->CacheLock);
+
+    remaining = Length;
+    for (UINT64 block = first; block <= last; ++block) {
+        ULONG within = (ULONG)(Offset % Cache->BlockBytes);
+        SIZE_T copied = min(remaining, Cache->BlockBytes - within);
+        RtlCopyMemory(out, TcSlotData(Cache, TcSlot(Cache, block)) + within, copied);
+        out += copied;
+        remaining -= copied;
+        Offset += copied;
+    }
+    return TRUE;
 }
 
-NTSTATUS TcCacheFlushAll(_Inout_ PTC_FILTER_CONTEXT Ctx)
+VOID TcCacheFill(PTC_CACHE Cache, UINT64 Offset, const VOID *Buffer, SIZE_T Length)
 {
-    // 生产实现：在 PASSIVE_LEVEL 工作线程中遍历脏块链表，按 BlockId 升序聚合后
-    // 通过 WdfIoTargetSendWriteSynchronously 写回 Ctx->LowerTarget 并清除 Dirty 标志。
-    UNREFERENCED_PARAMETER(Ctx);
-    return STATUS_SUCCESS;
+    ULONG blockBytes;
+    SIZE_T skip;
+    const UCHAR *in = Buffer;
+
+    if (!Cache || Length == 0 || Length > 65536 || Offset > MAXUINT64 - Length) {
+        return;
+    }
+    blockBytes = Cache->BlockBytes;
+    skip = (blockBytes - (SIZE_T)(Offset % blockBytes)) % blockBytes;
+    if (skip >= Length) {
+        return;
+    }
+    for (SIZE_T pos = skip; Length - pos >= blockBytes; pos += blockBytes) {
+        UINT64 block = (Offset + pos) / blockBytes;
+        ULONG index = TcSlot(Cache, block);
+        TC_CACHE_SLOT *slot = &Cache->Slots[index];
+        if (slot->Generation != Cache->Generation) {
+            ++Cache->UsedSlots;
+        }
+        RtlCopyMemory(TcSlotData(Cache, index), in + pos, blockBytes);
+        slot->Block = block;
+        slot->Generation = Cache->Generation;
+    }
 }
 
-VOID TcEvtDeferFlushTimer(_In_ WDFTIMER Timer)
+VOID TcCacheInvalidate(PTC_CACHE Cache)
 {
-    WDFDEVICE dev = (WDFDEVICE)WdfTimerGetParentObject(Timer);
-    PTC_FILTER_CONTEXT ctx = TcGetFilterContext(dev);
-    if (ctx && ctx->Enabled && !ctx->Paused && ctx->Stats.L1DirtyBytes > 0) {
-        // 生产实现：将到期脏块投递至 WDFWORKITEM（PASSIVE_LEVEL）执行异步顺序落盘
+    if (!Cache) {
+        return;
+    }
+    if (++Cache->Generation == 0) {
+        RtlZeroMemory(Cache->Slots, sizeof(*Cache->Slots) * Cache->SlotCount);
+        Cache->Generation = 1;
+    }
+    Cache->UsedSlots = 0;
+}
+
+VOID TcCacheDescribe(PTC_CACHE Cache, PTC_VOLUME_INFO Info)
+{
+    if (Cache) {
+        Info->BlockBytes = Cache->BlockBytes;
+        Info->CapacityBytes = (UINT64)Cache->BlockBytes * Cache->SlotCount;
+        Info->UsedBytes = (UINT64)Cache->BlockBytes * Cache->UsedSlots;
     }
 }

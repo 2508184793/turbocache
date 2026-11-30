@@ -1,5 +1,8 @@
 mod api;
 mod benchmark;
+mod kernel_volume;
+#[cfg(windows)]
+mod native_l2;
 mod state;
 mod sysinfo;
 mod winfsp_bridge;
@@ -19,6 +22,14 @@ fn main() {
     let mut data_dir = default_data_dir();
 
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|arg| arg == "--native-l2-broker") {
+        if let Err(error) = native_l2::run(&args[2..]) {
+            eprintln!("无法运行原盘 L2：{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {

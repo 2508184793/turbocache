@@ -178,7 +178,7 @@ pub enum TargetBackendConfig {
         source_dir: PathBuf,
         mount_point: Option<String>,
     },
-    /// Windows 物理卷（供内核卷过滤驱动使用，如 "D:"）
+    /// 原盘符上的 Windows 分区，由整盘过滤后端接管。
     WindowsVolume {
         volume_letter: String,
     },
@@ -257,6 +257,7 @@ impl CacheTaskConfig {
             self.defer_write.enabled = false;
         }
     }
+
 
     pub fn l1_block_capacity(&self) -> usize {
         if self.l1_size_mb == 0 {

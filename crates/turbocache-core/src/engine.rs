@@ -44,8 +44,9 @@ impl CacheEngine {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         config.normalize();
 
+        let available = backend.is_available();
         let block_size = config.block_size.bytes();
-        let l1_blocks = config.l1_block_capacity();
+        let l1_blocks = if available { config.l1_block_capacity() } else { 0 };
         let l1 = L1RamCache::new(
             block_size,
             l1_blocks,
@@ -53,7 +54,7 @@ impl CacheEngine {
             config.prefetch.lock_cache_content,
         );
 
-        let l2 = Self::open_l2(&config)?;
+        let l2 = if available { Self::open_l2(&config)? } else { None };
 
         let engine = Self {
             backend,
@@ -72,11 +73,12 @@ impl CacheEngine {
         };
 
         // 如果启用了 Prefetch Last Cache，立即预热上次热点块
-        if config.prefetch.prefetch_last_cache {
-            let _ = engine.run_prefetch();
+        if available {
+            if config.prefetch.prefetch_last_cache {
+                let _ = engine.run_prefetch();
+            }
+            engine.start_background_worker();
         }
-
-        engine.start_background_worker();
         Ok(engine)
     }
 
@@ -106,12 +108,16 @@ impl CacheEngine {
         new_cfg
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        new_cfg.normalize();
         let _op = self.operation.lock().unwrap();
         self.flush_all_locked()?;
         let mut guard = self.inner.lock().unwrap();
         new_cfg.id = guard.config.id.clone();
         new_cfg.target = guard.config.target.clone();
+        new_cfg.normalize();
+        if !self.backend.is_available() {
+            guard.config = new_cfg;
+            return Ok(());
+        }
         let old = &guard.config;
         let block_size_changed = old.block_size != new_cfg.block_size;
         let replace_l1 = block_size_changed
@@ -198,60 +204,100 @@ impl CacheEngine {
                 continue;
             }
 
-            // 2. 查 L2 SSD 缓存
-            let hit_l2_block = if allow_read_cache {
-                let mut g = self.inner.lock().unwrap();
-                if let Some(ref mut l2) = g.l2 {
-                    l2.read_block(block_id)?
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(block_data) = hit_l2_block {
-                buf[pos..pos + chunk_len]
-                    .copy_from_slice(&block_data[in_block_off..in_block_off + chunk_len]);
-                self.metrics
-                    .cached_read_bytes
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                self.metrics
-                    .l2_read_bytes
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                self.metrics.read_hits.fetch_add(1, Ordering::Relaxed);
-
-                // 提升热块回 L1
-                let mut g = self.inner.lock().unwrap();
-                let _ = g.l1.insert_clean(block_id, block_data);
-                pos += chunk_len;
-                continue;
-            }
-
-            // 3. 缓存未命中 -> 读取物理后端
-            let mut full_block = vec![0u8; block_size];
-            self.backend
-                .read_at(block_id * block_size as u64, &mut full_block)?;
-            buf[pos..pos + chunk_len]
-                .copy_from_slice(&full_block[in_block_off..in_block_off + chunk_len]);
-
+            // 2. 查 L2 SSD 缓存（纯 L2 模式下零分配直读，大幅提升顺序读带宽）
             if allow_read_cache {
                 let mut g = self.inner.lock().unwrap();
                 let l1_enabled = g.l1.is_enabled();
-                let evicted = g.l1.insert_clean(block_id, full_block.clone());
                 if let Some(ref mut l2) = g.l2 {
-                    // L1 未启用时直接收集到 L2；或将 L1 淘汰块/新读块加入 L2 Gather 队列
                     if !l1_enabled {
-                        l2.enqueue_gather(block_id, full_block);
-                    } else if let Some((ev_bid, ev_data)) = evicted {
-                        l2.enqueue_gather(ev_bid, ev_data);
-                    } else {
-                        l2.enqueue_gather(block_id, full_block);
+                        if l2.read_block_slice(block_id, in_block_off, &mut buf[pos..pos + chunk_len])? {
+                            drop(g);
+                            self.metrics
+                                .cached_read_bytes
+                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                            self.metrics
+                                .l2_read_bytes
+                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                            self.metrics.read_hits.fetch_add(1, Ordering::Relaxed);
+                            pos += chunk_len;
+                            continue;
+                        }
+                    } else if let Some(block_data) = l2.read_block(block_id)? {
+                        buf[pos..pos + chunk_len]
+                            .copy_from_slice(&block_data[in_block_off..in_block_off + chunk_len]);
+                        let _ = g.l1.insert_clean(block_id, block_data);
+                        drop(g);
+                        self.metrics
+                            .cached_read_bytes
+                            .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        self.metrics
+                            .l2_read_bytes
+                            .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        self.metrics.read_hits.fetch_add(1, Ordering::Relaxed);
+                        pos += chunk_len;
+                        continue;
                     }
                 }
             }
 
-            pos += chunk_len;
+            // 3. 缓存未命中 -> 扫描后续连续未命中块（最多 64 块 / 1MB），合并成单次大 I/O 顺序读取物理盘/NAS！
+            let mut batch_blocks = 1usize;
+            {
+                let g = self.inner.lock().unwrap();
+                let mut probe_pos = pos + chunk_len;
+                let mut next_bid = block_id + 1;
+                while probe_pos < buf.len() && batch_blocks < 64 {
+                    let probe_off = offset + probe_pos as u64;
+                    let bid = probe_off / block_size as u64;
+                    if bid != next_bid {
+                        break;
+                    }
+                    let in_l1 = g.l1.contains(bid);
+                    let in_l2 = allow_read_cache && g.l2.as_ref().is_some_and(|l2| l2.contains_block(bid));
+                    if in_l1 || in_l2 {
+                        break;
+                    }
+                    let step = block_size.min(buf.len() - probe_pos);
+                    probe_pos += step;
+                    batch_blocks += 1;
+                    next_bid += 1;
+                }
+            }
+
+            let mut big_buf = vec![0u8; batch_blocks * block_size];
+            self.backend
+                .read_at(block_id * block_size as u64, &mut big_buf)?;
+
+            for bi in 0..batch_blocks {
+                let cur_bid = block_id + bi as u64;
+                let slice_start = bi * block_size;
+                let block_slice = &big_buf[slice_start..slice_start + block_size];
+                let cur_in_off = if bi == 0 { in_block_off } else { 0 };
+                let cur_chunk = (block_size - cur_in_off).min(buf.len() - pos);
+                buf[pos..pos + cur_chunk]
+                    .copy_from_slice(&block_slice[cur_in_off..cur_in_off + cur_chunk]);
+                pos += cur_chunk;
+
+                if allow_read_cache {
+                    let full_block = block_slice.to_vec();
+                    let mut g = self.inner.lock().unwrap();
+                    let l1_enabled = g.l1.is_enabled();
+                    let evicted = if l1_enabled {
+                        g.l1.insert_clean(cur_bid, full_block.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut l2) = g.l2 {
+                        if !l1_enabled {
+                            l2.enqueue_gather(cur_bid, full_block);
+                        } else if let Some((ev_bid, ev_data)) = evicted {
+                            l2.enqueue_gather(ev_bid, ev_data);
+                        } else {
+                            l2.enqueue_gather(cur_bid, full_block);
+                        }
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -512,6 +558,9 @@ impl CacheEngine {
     }
 
     fn check_running(&self) -> io::Result<()> {
+        if !self.backend.is_available() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "原盘缓存尚未接管"));
+        }
         if self.shutdown_flag.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "缓存任务已关闭"));
         }
@@ -701,8 +750,12 @@ impl CacheEngine {
         let shutdown = Arc::clone(&self.shutdown_flag);
 
         let handle = thread::spawn(move || {
+            let mut rapid_gather = false;
             while !shutdown.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(250));
+                if !rapid_gather {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                rapid_gather = false;
                 let _op = operation.lock().unwrap();
                 if shutdown.load(Ordering::Relaxed) {
                     break;
@@ -774,16 +827,19 @@ impl CacheEngine {
                     }
                 }
 
-                // 2. 处理 L2 Gather 收集队列
+                // 2. 处理 L2 Gather 收集队列（单批最高 1024 块，连续合并大写入，队列仍有数据时无休眠全速刷盘）
                 {
                     let mut g = inner.lock().unwrap();
                     if let Some(ref mut l2) = g.l2 {
-                        if let Ok(written) = l2.process_gather(idle, false, 64) {
+                        if let Ok(written) = l2.process_gather(idle, false, 1024) {
                             if written > 0 {
                                 metrics
                                     .l2_written_bytes
                                     .fetch_add(written, Ordering::Relaxed);
                             }
+                        }
+                        if l2.should_gather_now(idle) {
+                            rapid_gather = true;
                         }
                     }
                 }

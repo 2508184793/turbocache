@@ -78,6 +78,10 @@ impl L1RamCache {
         self.dirty_set.len() as f64 / write_limit as f64
     }
 
+    pub fn contains(&self, block_id: u64) -> bool {
+        self.blocks.contains_key(&block_id)
+    }
+
     pub fn get(&mut self, block_id: u64) -> Option<&[u8]> {
         if self.blocks.contains_key(&block_id) {
             self.evictor.touch(block_id);

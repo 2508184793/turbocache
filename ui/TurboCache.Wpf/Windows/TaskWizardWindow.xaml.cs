@@ -161,8 +161,20 @@ namespace TurboCache.Wpf.Windows
 
         private void UpdateCacheOptions()
         {
+            var native = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "WindowsVolume";
+            TxtL1Mb.IsEnabled = CmbStrategy.IsEnabled = CmbBlockSize.IsEnabled = ChkL2Enabled.IsEnabled = !native;
+            if (native)
+            {
+                if (TxtL1Mb.Text != "0") TxtL1Mb.Text = "0";
+                if (ChkL2Enabled.IsChecked != true) ChkL2Enabled.IsChecked = true;
+                if ((CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() != "ReadOnly")
+                    SelectByTag(CmbStrategy, "ReadOnly");
+                SelectByTag(CmbBlockSize, "Kb4");
+                SelectByTag(CmbGather, "Instant");
+            }
             var useL2 = ChkL2Enabled.IsChecked == true;
-            CmbL2Volume.IsEnabled = CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
+            CmbL2Volume.IsEnabled = useL2;
+            CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2 && !native;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
             TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
                 ? $"存储容量上限 {SelectedL2.size_mb} MB"
@@ -177,6 +189,7 @@ namespace TurboCache.Wpf.Windows
         {
             if (!_initialized) return;
             UpdateTargetUiByMode();
+            UpdateCacheOptions();
         }
 
         private void UpdateTargetUiByMode()
@@ -189,7 +202,7 @@ namespace TurboCache.Wpf.Windows
                 PanelPathPicker.Visibility = Visibility.Collapsed;
                 LblMountPoint.Visibility = Visibility.Collapsed;
                 CmbMountPoint.Visibility = Visibility.Collapsed;
-                TxtTargetHint.Text = "点选整块本地硬盘分区（如 D:）。当前用户态下自动启用安全仿真代理；后续安装 kernel-driver 驱动后自动接管物理卷。";
+                TxtTargetHint.Text = "继续访问原盘符（如 F:），无需挂载新盘。需要兼容的卷过滤驱动、管理员权限和位于另一块物理磁盘的 L2 存储。";
             }
             else if (btype == "DirectoryProxy")
             {

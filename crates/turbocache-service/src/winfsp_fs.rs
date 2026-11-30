@@ -30,6 +30,7 @@ mod imp {
     const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
     const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
     const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101u32 as i32;
+    const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2u32 as i32;
 
     // -------------------------------------------------------------------------
     // WinFsp 2.1 官方 C ABI 结构体（带编译期字节长度静态断言，零外部依赖）
@@ -560,8 +561,10 @@ mod imp {
     struct FsState {
         source_dir: PathBuf,
         volume_label: String,
+        read_only: bool,
         backend: Arc<VirtualFileSpaceBackend>,
         engine: Arc<CacheEngine>,
+        cached_space: Mutex<Option<(std::time::Instant, u64, u64)>>,
     }
 
     struct OpenHandle {
@@ -653,8 +656,24 @@ mod imp {
         vol_info: *mut FspVolumeInfo,
     ) -> i32 {
         let st = fs_state(fs);
-        let (total, free) = query_path_free_space(&st.source_dir)
-            .unwrap_or((512 * 1024 * 1024 * 1024, 256 * 1024 * 1024 * 1024));
+        let (total, free) = {
+            let mut cache = st.cached_space.lock().unwrap();
+            if let Some((ts, t, f)) = *cache {
+                if ts.elapsed().as_secs() < 30 {
+                    (t, f)
+                } else {
+                    let (nt, nf) = query_path_free_space(&st.source_dir)
+                        .unwrap_or((t, f));
+                    *cache = Some((std::time::Instant::now(), nt, nf));
+                    (nt, nf)
+                }
+            } else {
+                let (nt, nf) = query_path_free_space(&st.source_dir)
+                    .unwrap_or((512 * 1024 * 1024 * 1024, 256 * 1024 * 1024 * 1024));
+                *cache = Some((std::time::Instant::now(), nt, nf));
+                (nt, nf)
+            }
+        };
         let out = &mut *vol_info;
         out.total_size = total;
         out.free_size = free;
@@ -706,6 +725,9 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let st = fs_state(fs);
+        if st.read_only && create_options & FILE_DELETE_ON_CLOSE != 0 {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let name = wide_to_string(file_name);
         let (rel_lower, full_path) = resolve_paths(st, &name);
         let meta = match fs::metadata(&full_path) {
@@ -749,6 +771,9 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let st = fs_state(fs);
+        if st.read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let name = wide_to_string(file_name);
         let (rel_lower, full_path) = resolve_paths(st, &name);
         if full_path.exists() {
@@ -879,6 +904,9 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let st = fs_state(fs);
+        if st.read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let h = &*(ctx as *const OpenHandle);
         if h.is_dir {
             return STATUS_INVALID_DEVICE_REQUEST;
@@ -969,6 +997,9 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let st = fs_state(fs);
+        if st.read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let h = &*(ctx as *const OpenHandle);
         if h.is_dir {
             return STATUS_INVALID_DEVICE_REQUEST;
@@ -1021,6 +1052,9 @@ mod imp {
         _chtime: u64,
         file_info: *mut FspFileInfo,
     ) -> i32 {
+        if fs_state(fs).read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         if !file_info.is_null() {
             cb_get_file_info(fs, ctx, file_info)
         } else {
@@ -1029,10 +1063,13 @@ mod imp {
     }
 
     unsafe extern "system" fn cb_can_delete(
-        _fs: *mut FspFileSystemHead,
+        fs: *mut FspFileSystemHead,
         ctx: *mut c_void,
         _file_name: *mut u16,
     ) -> i32 {
+        if fs_state(fs).read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let h = &*(ctx as *const OpenHandle);
         if h.is_dir {
             if let Ok(mut rd) = fs::read_dir(&h.full_path) {
@@ -1051,6 +1088,9 @@ mod imp {
         flags: u32,
     ) {
         let st = fs_state(fs);
+        if st.read_only {
+            return;
+        }
         let h = &*(ctx as *const OpenHandle);
         if (flags & FSP_CLEANUP_DELETE) != 0 || h.delete_on_close.load(Ordering::Relaxed) {
             drop(h.write_handle.lock().unwrap().take());
@@ -1077,6 +1117,9 @@ mod imp {
         replace_if_exists: u8,
     ) -> i32 {
         let st = fs_state(fs);
+        if st.read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let h = &*(ctx as *const OpenHandle);
         let new_name = wide_to_string(new_file_name);
         let (new_rel, new_full) = resolve_paths(st, &new_name);
@@ -1231,7 +1274,8 @@ mod imp {
             // bit 9: ReadOnlyVolume
             // bit 10: PostCleanupWhenModifiedOnly
             // bit 12: AlwaysUseDoubleBuffering
-            let mut flags: u32 = (1 << 1) | (1 << 2) | (1 << 10) | (1 << 12);
+            // bit 16: UmFileContextIsUserContext2 (必须置 1！每个 Open 独立句柄，避免多开同一文件时重复 Close 触发堆损坏)
+            let mut flags: u32 = (1 << 1) | (1 << 2) | (1 << 10) | (1 << 12) | (1 << 16);
             if read_only_volume {
                 flags |= 1 << 9;
             }
@@ -1253,8 +1297,10 @@ mod imp {
             let state_box = Box::new(FsState {
                 source_dir,
                 volume_label,
+                read_only: read_only_volume,
                 backend: Arc::clone(&backend),
                 engine,
+                cached_space: Mutex::new(None),
             });
             let state_ptr = Box::into_raw(state_box);
             unsafe {

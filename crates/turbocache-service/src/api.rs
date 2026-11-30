@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use turbocache_core::CacheTaskConfig;
+use turbocache_core::{CacheTaskConfig, TargetBackendConfig};
 
 #[derive(Deserialize)]
 struct CreateL2Req {
@@ -107,12 +107,25 @@ fn route(
     }
     if method == "GET" && path == "/api/system" {
         let cpu = *state.last_cpu_busy.lock().unwrap();
-        let info = collect_system_info(cpu);
+        let mounted = state.mounted_drives();
+        let info = collect_system_info(cpu, &mounted);
         return (200, serde_json::to_value(info).unwrap_or_default());
+    }
+    if let ("GET", Some(drive)) = (method, path.strip_prefix("/api/driver/volumes/")) {
+        let Some(letter) = crate::kernel_volume::normalize_letter(drive) else {
+            return (400, json!({ "error": "请输入单个盘符，例如 F" }));
+        };
+        return match crate::kernel_volume::query(letter) {
+            Ok(stats) => (200, json!({ "volume": format!("{letter}:"), "stats": stats })),
+            Err(err) => (404, json!({
+                "error": format!("无法读取 {letter}: 的卷过滤驱动统计：{err}")
+            })),
+        };
     }
     if method == "GET" && path == "/api/winfsp/verify" {
         let cpu = *state.last_cpu_busy.lock().unwrap();
-        let info = collect_system_info(cpu);
+        let mounted = state.mounted_drives();
+        let info = collect_system_info(cpu, &mounted);
         if let Some(dll) = info.winfsp_dll_path {
             match verify_winfsp_dll_loadable(&dll) {
                 Ok(msg) => return (200, json!({ "ok": true, "dll": dll, "message": msg })),
@@ -228,6 +241,21 @@ fn route(
         let segs: Vec<&str> = rest.split('/').collect();
         let id = segs[0];
         let action = segs.get(1).copied();
+
+        if method == "POST"
+            && matches!(action, Some("pause" | "resume" | "flush" | "clear" | "reset"))
+            && state.tasks.lock().unwrap().get(id).is_some_and(|task| {
+                matches!(task.engine.config().target, TargetBackendConfig::WindowsVolume { .. })
+            })
+        {
+            #[cfg(windows)]
+            return match state.control_native(id, action.unwrap()) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(error) => (400, json!({ "error": error })),
+            };
+            #[cfg(not(windows))]
+            return (400, json!({ "error": "原盘缓存需要 Windows 卷过滤驱动" }));
+        }
 
         match (method, action) {
             ("GET", None) => match state.get_task_summary(id) {

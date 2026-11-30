@@ -240,13 +240,14 @@ namespace TurboCache.Wpf.Windows
         {
             var t = CurrentTask;
             bool hasTask = t != null;
+            bool cacheAvailable = hasTask && !t.IsWholeVolume;
             BtnEditTask.IsEnabled = hasTask;
             BtnPauseResume.IsEnabled = hasTask;
-            BtnFlush.IsEnabled = hasTask;
-            BtnClear.IsEnabled = hasTask;
-            BtnReset.IsEnabled = hasTask;
+            BtnFlush.IsEnabled = cacheAvailable;
+            BtnClear.IsEnabled = cacheAvailable || t?.native_volume_active == true;
+            BtnReset.IsEnabled = cacheAvailable;
             BtnDelete.IsEnabled = hasTask;
-            BtnWorkload.IsEnabled = hasTask;
+            BtnWorkload.IsEnabled = t?.IsImageTask == true;
 
             if (!hasTask)
             {
@@ -267,8 +268,9 @@ namespace TurboCache.Wpf.Windows
 
             var m = t.metrics;
             var c = t.config;
-            BtnPauseResume.Content = m.paused ? "恢复缓存" : "暂停缓存";
-            if (!string.IsNullOrEmpty(t.mounted_drive))
+            BtnPauseResume.Content = m.paused ? "恢复缓存"
+                : (t.IsWholeVolume && !t.native_volume_active ? "重试接管" : "暂停缓存");
+            if (!t.IsWholeVolume && !string.IsNullOrEmpty(t.mounted_drive))
             {
                 BtnOpenDrive.Content = $"打开 {t.mounted_drive} 加速盘";
                 BtnOpenDrive.Visibility = Visibility.Visible;
@@ -285,8 +287,12 @@ namespace TurboCache.Wpf.Windows
             KpiL1Usage.Text = m.l1_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
             KpiDirtySub.Text = $"延迟写脏数据: {FmtMb(m.l1_dirty_bytes)} ({m.l1_dirty_blocks} 块)";
 
-            KpiL2Usage.Text = m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB";
-            KpiL2Sub.Text = $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}";
+            KpiL2Usage.Text = t.IsWholeVolume && !t.native_volume_active ? "未运行"
+                : (m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB");
+            KpiL2Sub.Text = t.IsWholeVolume
+                ? (t.native_volume_active ? "从原盘符读取 · 写入直通"
+                    : (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB" : "需要配置 L2 存储"))
+                : $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}";
 
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
             KpiWriteSub.Text = $"重复写修剪: {FmtMb(m.trimmed_write_bytes)}";
@@ -295,7 +301,8 @@ namespace TurboCache.Wpf.Windows
 
             var rows = new List<StatRow>
             {
-                new StatRow { MetricName = "任务状态 / 策略", MetricValue = $"{(m.paused ? "已暂停" : "加速运行中")} | {c.strategy}", Description = "支持读写缓存 / 仅读 / 仅写" },
+                new StatRow { MetricName = "任务状态 / 策略", MetricValue = $"{t.StatusBadge} | {c.strategy}", Description = t.IsWholeVolume
+                    ? t.backend_mode : "文件夹任务通过加速盘访问" },
                 new StatRow { MetricName = "块大小 (Block Size)", MetricValue = c.block_size, Description = "4KB ~ 512KB 可配置缓存粒度" },
                 new StatRow { MetricName = "总读取 (Total Read)", MetricValue = $"{FmtMb(m.total_read_bytes)} ({m.read_ops} ops)", Description = "应用层发出的全部读取请求" },
                 new StatRow { MetricName = "缓存命中读取 (Cached Read)", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "由 L1 内存或 L2 SSD 直接返回的读取量" },
@@ -329,7 +336,9 @@ namespace TurboCache.Wpf.Windows
                 {
                     var created = await _api.CreateTaskAsync(win.ResultConfig);
                     _selectedTaskId = created.config.id;
-                    TxtStatus.Text = $"已创建缓存任务: {created.config.name}";
+                    TxtStatus.Text = created.IsWholeVolume
+                        ? created.backend_mode
+                        : $"已创建缓存任务: {created.config.name}";
                     await RefreshAllAsync();
                 }
             }
@@ -362,16 +371,20 @@ namespace TurboCache.Wpf.Windows
 
         private async void BtnPauseResume_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentTask == null) return;
-            string action = CurrentTask.metrics.paused ? "resume" : "pause";
+            var task = CurrentTask;
+            if (task == null) return;
+            bool pause = task.IsWholeVolume ? task.native_volume_active : !task.metrics.paused;
             try
             {
-                await _api.TaskActionAsync(CurrentTask.config.id, action);
-                TxtStatus.Text = action == "pause" ? "已安全刷盘并暂停缓存" : "已恢复缓存加速";
+                await _api.TaskActionAsync(task.config.id, pause ? "pause" : "resume");
+                TxtStatus.Text = task.IsWholeVolume
+                    ? (pause ? "已暂停原盘 L2" : "原盘 L2 已接管")
+                    : (pause ? "已安全刷盘并暂停缓存" : "已恢复缓存加速");
                 await RefreshAllAsync();
             }
             catch (Exception ex)
             {
+                if (task.IsWholeVolume) await RefreshAllAsync();
                 MessageBox.Show(ex.Message, "操作失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
