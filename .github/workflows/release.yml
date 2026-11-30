@@ -43,6 +43,20 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
             Set-Content -Path release-assets/SHA256SUMS.txt -Encoding UTF8
 
+      - name: Cleanup Legacy Broken Releases (v0.1.x / untagged)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $repo = "${{ github.repository }}"
+          $releases = gh api "repos/$repo/releases" --paginate | ConvertFrom-Json
+          foreach ($rel in $releases) {
+            if ($rel.tag_name -in @('v0.1.0', 'v0.1.1', 'v0.1.2') -or $rel.tag_name -like 'untagged-*' -or [string]::IsNullOrEmpty($rel.tag_name)) {
+              Write-Host "Deleting obsolete release id=$($rel.id) tag=$($rel.tag_name)"
+              gh api -X DELETE "repos/$repo/releases/$($rel.id)"
+            }
+          }
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -55,13 +69,14 @@ jobs:
             ### 下载说明
             - **`TurboCache.exe`**：单文件独立桌面版（已内嵌 Rust 缓存加速引擎与图标），下载后直接双击运行即可；点击右上角 `×` 自动最小化到右下角系统托盘。
             - **`turbocache-cli.exe`**：命令行管理工具（支持 `sys` / `ls` / `status` / `flush` / `bench` 等命令）。
+            - **前提依赖**：如需使用「原盘符整盘加速」或「指定文件夹 / NAS 共享目录加速」，请先安装微软签名的 [WinFsp](https://winfsp.dev/rel/)（`winget install WinFsp.WinFsp`）。
 
-            ### 核心功能
-            - **L1 内存 + L2 SSD 两级缓存**：支持独立读写比例、4KB ～ 512KB 块粒度、L2 持久化与 TRIM 回收
-            - **自适应 LRU + LFU（SLRU + 频率衰减）**：抗大文件顺序读写冲刷热数据
-            - **5 种延迟写入（Defer-Write）模式**：`Native` / `Intelligent` / `IdleFlush` / `Buffer` / `Average`，支持重复写合并与连续块顺序聚合刷盘
-            - **预取与实时监控**：开机热点预取、近 60 秒读写吞吐与命中率实时曲线、直通对比跑分工具
-            - **可视化目标选择器**：支持点选本机硬盘分区、浏览文件夹或块镜像文件，以及系统托盘常驻与安全刷盘退出
+            ### 本版核心亮点
+            - **免内核签名 · 原盘符无缝接管**：直接接管机械硬盘原盘符（如 `F:`），无需关 Secure Boot、无需开测试模式、不改任何游戏或软件路径，退出或删除任务自动无损还原原盘符（带日志崩溃自愈与跨 UAC 会话「此电脑」可见支持）
+            - **SMB / NAS 共享目录透明加速**：支持挂载本地文件夹及局域网 NAS（`\\server\share`）为独立加速盘（如 `X:`），实测大幅加速 Ollama 大模型与大文件读取
+            - **高吞吐 L1 内存 + L2 SSD 两级缓存**：支持 L1+L2 混合或纯 L2 模式、4KB ～ 512KB 块粒度、顺序块批量聚合收集与直通零拷贝读取、L2 右键编辑/扩容/清空/解绑与 SSD TRIM 回收
+            - **自适应 SLRU + LFU 与 5 种延迟写入（Defer-Write）模式**：`Native` / `Intelligent` / `IdleFlush` / `Buffer` / `Average`，支持重复写合并与连续块顺序聚合刷盘
+            - **实时监控与诊断工具**：近 60 秒读写吞吐与命中率曲线、真实磁盘对比跑分工具、托盘一键打开诊断日志（`service.log`）
           files: |
             release-assets/TurboCache.exe
             release-assets/turbocache-cli.exe
