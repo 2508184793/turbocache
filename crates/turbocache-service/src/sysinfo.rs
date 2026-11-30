@@ -154,7 +154,7 @@ mod win32 {
                 .trim_end_matches('\\')
                 .to_string();
 
-            if dtype == 2 || dtype == 3 || dtype == 6 {
+            if dtype == 2 || dtype == 3 || dtype == 4 || dtype == 6 {
                 result.push(VolumeInfo {
                     letter,
                     drive_type,

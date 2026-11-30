@@ -75,7 +75,7 @@
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="L1 内存大小 (MB)：" VerticalAlignment="Center"/>
-                            <TextBox x:Name="TxtL1Mb" Grid.Row="0" Grid.Column="1" Text="128" VerticalContentAlignment="Center" Margin="0,3,12,3"/>
+                            <TextBox x:Name="TxtL1Mb" Grid.Row="0" Grid.Column="1" Text="128" ToolTip="输入 0 关闭 L1 内存缓存" TextChanged="CacheOptions_Changed" VerticalContentAlignment="Center" Margin="0,3,12,3"/>
 
                             <TextBlock Grid.Row="0" Grid.Column="2" Text="块大小：" VerticalAlignment="Center"/>
                             <ComboBox x:Name="CmbBlockSize" Grid.Row="0" Grid.Column="3" Margin="0,3" SelectedIndex="2">
@@ -90,16 +90,19 @@
                             </ComboBox>
 
                             <TextBlock Grid.Row="1" Grid.Column="0" Text="缓存策略：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbStrategy" Grid.Row="1" Grid.Column="1" Margin="0,3,12,3" SelectedIndex="0">
+                            <ComboBox x:Name="CmbStrategy" Grid.Row="1" Grid.Column="1" Margin="0,3,12,3" SelectedIndex="0" SelectionChanged="CacheOptions_Changed">
                                 <ComboBoxItem Content="读写缓存 (Read/Write)" Tag="ReadWrite"/>
                                 <ComboBoxItem Content="仅读缓存 (Read-Only)" Tag="ReadOnly"/>
                                 <ComboBoxItem Content="仅写缓存 (Write-Only)" Tag="WriteOnly"/>
                             </ComboBox>
 
-                            <CheckBox x:Name="ChkL2Enabled" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 L2 SSD 持久化缓存" IsChecked="True" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkL2Enabled" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 L2 读取缓存" Checked="CacheOptions_Changed" Unchecked="CacheOptions_Changed" VerticalAlignment="Center"/>
 
                             <TextBlock Grid.Row="2" Grid.Column="0" Text="L2 存储卷：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbL2Volume" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,3"/>
+                            <DockPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,3">
+                                <Button DockPanel.Dock="Right" Content="管理 L2…" Style="{StaticResource ToolbarBtn}" Margin="6,0,0,0" Click="BtnManageL2_Click"/>
+                                <ComboBox x:Name="CmbL2Volume" SelectionChanged="CmbL2Volume_SelectionChanged"/>
+                            </DockPanel>
 
                             <TextBlock Grid.Row="3" Grid.Column="0" Text="L2 收集间隔：" VerticalAlignment="Center"/>
                             <ComboBox x:Name="CmbGather" Grid.Row="3" Grid.Column="1" Margin="0,3,12,3" SelectedIndex="2">
@@ -111,6 +114,12 @@
                             </ComboBox>
                             <CheckBox x:Name="ChkL2Trim" Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 SSD TRIM 回收" IsChecked="True" VerticalAlignment="Center"/>
                         </Grid>
+                        <DockPanel Margin="0,5,0,0">
+                            <TextBlock Width="135" Text="L2 任务容量 (MB)" VerticalAlignment="Center"/>
+                            <TextBox x:Name="TxtL2Mb" DockPanel.Dock="Left" Width="85" VerticalContentAlignment="Center"/>
+                            <TextBlock x:Name="TxtL2CapacityHint" Margin="10,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#5A6B82"/>
+                        </DockPanel>
+                        <TextBlock Text="L1 填 0 可关闭内存缓存。仅 L2 时写入直通，延迟写入和 L1 预取停用。" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
                     </StackPanel>
                 </Border>
 

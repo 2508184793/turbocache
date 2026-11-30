@@ -26,7 +26,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release
-          cargo test -p turbocache-core
+          cargo test --workspace
 
       - name: Build Single-File WPF Desktop App (TurboCache.exe)
         shell: pwsh

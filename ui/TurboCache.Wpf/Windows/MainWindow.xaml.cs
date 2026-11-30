@@ -258,10 +258,10 @@ namespace TurboCache.Wpf.Windows
             KpiHitRate.Text = $"{m.cache_hit_rate_percent:F2}%";
             KpiHitSub.Text = $"L1: {FmtMbNum(m.l1_read_bytes)} MB | L2: {FmtMbNum(m.l2_read_bytes)} MB";
 
-            KpiL1Usage.Text = $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
+            KpiL1Usage.Text = m.l1_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
             KpiDirtySub.Text = $"延迟写脏数据: {FmtMb(m.l1_dirty_bytes)} ({m.l1_dirty_blocks} 块)";
 
-            KpiL2Usage.Text = $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB";
+            KpiL2Usage.Text = m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB";
             KpiL2Sub.Text = $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}";
 
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
@@ -297,41 +297,42 @@ namespace TurboCache.Wpf.Windows
 
         private async void BtnNewTask_Click(object sender, RoutedEventArgs e)
         {
-            var l2s = await _api.GetL2StoragesAsync();
-            var win = new TaskWizardWindow(_sysInfo, l2s, null) { Owner = this };
-            if (win.ShowDialog() == true && win.ResultConfig != null)
+            try
             {
-                try
+                var l2s = await _api.GetL2StoragesAsync();
+                var win = new TaskWizardWindow(_api, _sysInfo, l2s, null) { Owner = this };
+                if (win.ShowDialog() == true && win.ResultConfig != null)
                 {
                     var created = await _api.CreateTaskAsync(win.ResultConfig);
                     _selectedTaskId = created.config.id;
                     TxtStatus.Text = $"已创建缓存任务: {created.config.name}";
                     await RefreshAllAsync();
                 }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, "创建任务失败", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "创建任务失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
         private async void BtnEditTask_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentTask == null) return;
-            var l2s = await _api.GetL2StoragesAsync();
-            var win = new TaskWizardWindow(_sysInfo, l2s, CurrentTask.config) { Owner = this };
-            if (win.ShowDialog() == true && win.ResultConfig != null)
+            var editing = CurrentTask?.config;
+            if (editing == null) return;
+            try
             {
-                try
+                var l2s = await _api.GetL2StoragesAsync();
+                var win = new TaskWizardWindow(_api, _sysInfo, l2s, editing) { Owner = this };
+                if (win.ShowDialog() == true && win.ResultConfig != null)
                 {
-                    await _api.UpdateTaskAsync(CurrentTask.config.id, win.ResultConfig);
+                    await _api.UpdateTaskAsync(editing.id, win.ResultConfig);
                     TxtStatus.Text = $"已更新任务配置: {win.ResultConfig.name}";
                     await RefreshAllAsync();
                 }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, "更新失败", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "更新失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 

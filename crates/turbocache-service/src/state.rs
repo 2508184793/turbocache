@@ -25,6 +25,8 @@ pub struct L2StorageVolume {
     pub path: PathBuf,
     pub size_mb: u64,
     pub created_at_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,7 @@ pub struct AppState {
     pub tasks: Mutex<HashMap<String, ManagedTask>>,
     pub l2_storages: Mutex<Vec<L2StorageVolume>>,
     pub last_cpu_busy: Mutex<f64>,
+    config_change: Mutex<()>,
 }
 
 impl AppState {
@@ -64,9 +67,13 @@ impl AppState {
             tasks: Mutex::new(HashMap::new()),
             l2_storages: Mutex::new(Vec::new()),
             last_cpu_busy: Mutex::new(5.0),
+            config_change: Mutex::new(()),
         };
-        state.load_from_disk();
-        state.ensure_default_demo_task();
+        if !state.store_path().exists() {
+            state.ensure_default_demo_task();
+        } else {
+            state.load_from_disk();
+        }
         state
     }
 
@@ -101,8 +108,33 @@ impl AppState {
         };
         *self.l2_storages.lock().unwrap() = store.l2_storages;
         for cfg in store.tasks {
-            let _ = self.create_task_internal(cfg, false);
+            match self.create_task_internal(cfg, false) {
+                Ok(task) => self.register_legacy_storage(&task.config),
+                Err(err) => eprintln!("无法恢复缓存任务: {err}"),
+            }
         }
+    }
+
+    fn register_legacy_storage(&self, cfg: &CacheTaskConfig) {
+        let Some(path) = cfg.l2_storage_path.as_ref().filter(|_| cfg.l2_enabled) else {
+            return;
+        };
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tcl2")) {
+            return;
+        }
+        let mut volumes = self.l2_storages.lock().unwrap();
+        if volumes.iter().any(|volume| same_path(&volume.path, path)) {
+            return;
+        }
+        let file_size_mb = std::fs::metadata(path).map(|file| file.len() / 1_048_576).unwrap_or(0);
+        volumes.push(L2StorageVolume {
+            id: format!("l2-legacy-{}", cfg.id),
+            name: format!("{} 的 L2 存储", cfg.name),
+            path: path.clone(),
+            size_mb: cfg.l2_size_mb.max(file_size_mb),
+            created_at_sec: 0,
+            used_by_task_id: None,
+        });
     }
 
     /// 首次启动自动创建一个可直接体验的示例缓存任务（含 L1 内存 + L2 SSD 缓存 + 延迟写入）
@@ -114,7 +146,9 @@ impl AppState {
         let default_img_path = self.data_dir.join("demo_hdd_volume.img");
         let default_snap_path = self.data_dir.join("prefetch_demo.json");
 
-        let _ = self.create_l2_storage("默认 SSD 二级缓存卷".into(), default_l2_path.clone(), 128);
+        let l2_enabled = self
+            .create_l2_storage("示例 L2 存储".into(), default_l2_path.clone(), 128)
+            .is_ok();
 
         let demo_cfg = CacheTaskConfig {
             id: "task-1".into(),
@@ -128,9 +162,9 @@ impl AppState {
             strategy: CacheStrategy::ReadWrite,
             l1_size_mb: 64,
             l1_read_ratio_percent: None,
-            l2_enabled: true,
-            l2_storage_path: Some(default_l2_path),
-            l2_size_mb: 128,
+            l2_enabled,
+            l2_storage_path: l2_enabled.then_some(default_l2_path),
+            l2_size_mb: if l2_enabled { 128 } else { 0 },
             l2_read_ratio_percent: 100,
             l2_gather_interval: GatherInterval::Fast,
             l2_trim_enabled: true,
@@ -153,19 +187,28 @@ impl AppState {
     }
 
     pub fn create_task(&self, mut cfg: CacheTaskConfig) -> Result<TaskSummary, String> {
+        let _change = self.config_change.lock().unwrap();
         if cfg.id.trim().is_empty() {
-            let next_id = format!("task-{}", now_unix_secs() % 100_000);
-            cfg.id = next_id;
+            let tasks = self.tasks.lock().unwrap();
+            let base = format!("task-{}", now_unix_secs());
+            cfg.id = base.clone();
+            let mut suffix = 1;
+            while tasks.contains_key(&cfg.id) {
+                cfg.id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
         }
         if cfg.prefetch.snapshot_path.is_none() {
             cfg.prefetch.snapshot_path =
                 Some(self.data_dir.join(format!("prefetch_{}.json", cfg.id)));
         }
+        self.check_l2_binding(&mut cfg, None, true)?;
         self.create_task_internal(cfg, true)
     }
 
-    fn create_task_internal(&self, cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
+    fn create_task_internal(&self, mut cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
         cfg.validate()?;
+        self.check_l2_binding(&mut cfg, None, false)?;
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
         }
@@ -181,13 +224,15 @@ impl AppState {
                 (Arc::new(b), "FileImage (用户态块加速引擎)".into())
             }
             TargetBackendConfig::DirectoryProxy { source_dir, .. } => {
-                let _ = std::fs::create_dir_all(source_dir);
+                if !source_dir.exists() {
+                    let _ = std::fs::create_dir_all(source_dir);
+                }
                 let backing = self
                     .data_dir
                     .join(format!("dir_cache_backing_{}.img", cfg.id));
                 let b = FileBlockBackend::open_or_create(&backing, 64, 0)
                     .map_err(|e| format!("初始化目录缓存镜像失败: {}", e))?;
-                (Arc::new(b), "DirectoryProxy (WinFsp 透明代理)".into())
+                (Arc::new(b), format!("DirectoryProxy ({})", source_dir.display()))
             }
             TargetBackendConfig::WindowsVolume { volume_letter } => {
                 let backing = self
@@ -206,7 +251,7 @@ impl AppState {
             CacheEngine::new(cfg.clone(), backend).map_err(|e| format!("启动缓存引擎失败: {}", e))?,
         );
         let summary = TaskSummary {
-            config: cfg.clone(),
+            config: engine.config(),
             metrics: engine.metrics_snapshot(),
             history: Vec::new(),
             backend_mode: backend_mode.clone(),
@@ -257,15 +302,74 @@ impl AppState {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
-        let removed = self.tasks.lock().unwrap().remove(id);
-        match removed {
-            Some(t) => {
-                let _ = t.engine.shutdown();
-                self.save_to_disk();
-                Ok(())
+        let _change = self.config_change.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+        task.engine.remove_cache().map_err(|e| e.to_string())?;
+        tasks.remove(id);
+        drop(tasks);
+        self.save_to_disk();
+        Ok(())
+    }
+
+    pub fn update_task(&self, id: &str, mut cfg: CacheTaskConfig) -> Result<CacheTaskConfig, String> {
+        let _change = self.config_change.lock().unwrap();
+        let engine = self.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine))
+            .ok_or_else(|| format!("任务 {} 不存在", id))?;
+        let old = engine.config();
+        cfg.id = old.id.clone();
+        cfg.target = old.target.clone();
+        self.check_l2_binding(&mut cfg, Some(&old), true)?;
+        engine.update_config(cfg).map_err(|e| e.to_string())?;
+        self.save_to_disk();
+        Ok(engine.config())
+    }
+
+    fn check_l2_binding(
+        &self, cfg: &mut CacheTaskConfig, previous: Option<&CacheTaskConfig>, require_registered: bool,
+    ) -> Result<(), String> {
+        let storages = self.l2_storages.lock().unwrap();
+        if let TargetBackendConfig::FileImage { path: target, .. } = &cfg.target {
+            if storages.iter().any(|storage| same_path(&storage.path, target)) {
+                return Err("L2 存储文件不能作为加速目标".into());
             }
-            None => Err(format!("任务 {} 不存在", id)),
         }
+        if !cfg.l2_enabled {
+            return Ok(());
+        }
+        let path = cfg.l2_storage_path.as_ref().ok_or("请选择 L2 存储")?;
+        let existing = previous.and_then(|old| old.l2_storage_path.as_ref());
+        if let Some(storage) = storages.iter().find(|item| same_path(&item.path, path)) {
+            if cfg.l2_size_mb > storage.size_mb {
+                return Err(format!("任务的 L2 容量不能超过存储容量 {} MB", storage.size_mb));
+            }
+            if !storage.path.is_file() {
+                return Err(format!("找不到 L2 存储文件：{}", storage.path.display()));
+            }
+            cfg.l2_storage_path = Some(storage.path.clone());
+        } else if require_registered && !existing.is_some_and(|old| same_path(old, path)) {
+            return Err("请先在 L2 存储管理中创建存储".into());
+        } else if require_registered && !path.is_file() {
+            return Err(format!("找不到 L2 存储文件：{}", path.display()));
+        }
+        let path = cfg.l2_storage_path.as_ref().unwrap();
+        if matches!(&cfg.target, TargetBackendConfig::FileImage { path: target, .. } if same_path(target, path)) {
+            return Err("缓存文件和目标镜像必须使用不同的路径".into());
+        }
+        if let Some(task_id) = self.l2_owner(path, previous.map(|old| old.id.as_str())) {
+            return Err(format!("该 L2 存储已分配给任务 {task_id}"));
+        }
+        Ok(())
+    }
+
+    fn l2_owner(&self, path: &Path, exclude: Option<&str>) -> Option<String> {
+        self.tasks.lock().unwrap().values().find_map(|task| {
+            let cfg = task.engine.config();
+            (exclude != Some(cfg.id.as_str())
+                && cfg.l2_enabled
+                && cfg.l2_storage_path.as_ref().is_some_and(|other| same_path(other, path)))
+                .then_some(cfg.id)
+        })
     }
 
     /// 供用户测试对某个任务发起真实读写负载，观察实时命中率与延迟写入曲线
@@ -307,9 +411,30 @@ impl AppState {
         path: PathBuf,
         size_mb: u64,
     ) -> Result<L2StorageVolume, String> {
+        let _change = self.config_change.lock().unwrap();
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("请输入 L2 存储名称".into());
+        }
         if size_mb < 16 {
             return Err("L2 二级缓存卷至少需要 16 MB".into());
         }
+        let bytes = size_mb.checked_mul(1_048_576).ok_or("L2 容量超出支持范围")?;
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tcl2")) {
+            return Err("L2 存储文件名须以 .tcl2 结尾".into());
+        }
+        let storages = self.l2_storages.lock().unwrap();
+        if storages.iter().any(|volume| same_path(&volume.path, &path)) || self.l2_owner(&path, None).is_some() {
+            return Err("该路径已用于 L2 存储".into());
+        }
+        let created_at_sec = now_unix_secs();
+        let mut suffix = 1;
+        let mut id = format!("l2-{created_at_sec}");
+        while storages.iter().any(|volume| volume.id == id) {
+            id = format!("l2-{created_at_sec}-{suffix}");
+            suffix += 1;
+        }
+        drop(storages);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -318,18 +443,22 @@ impl AppState {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create_new(true)
             .open(&path)
             .map_err(|e| format!("创建 L2 存储文件失败: {}", e))?;
-        file.set_len(size_mb * 1024 * 1024)
-            .map_err(|e| format!("预分配 L2 空间失败: {}", e))?;
+        if let Err(err) = file.set_len(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("预分配 L2 空间失败: {err}"));
+        }
 
         let vol = L2StorageVolume {
-            id: format!("l2-{}", now_unix_secs() % 100_000),
+            id,
             name,
             path,
             size_mb,
-            created_at_sec: now_unix_secs(),
+            created_at_sec,
+            used_by_task_id: None,
         };
         self.l2_storages.lock().unwrap().push(vol.clone());
         self.save_to_disk();
@@ -337,19 +466,33 @@ impl AppState {
     }
 
     pub fn list_l2_storages(&self) -> Vec<L2StorageVolume> {
-        self.l2_storages.lock().unwrap().clone()
+        let mut volumes = self.l2_storages.lock().unwrap().clone();
+        for vol in &mut volumes {
+            vol.used_by_task_id = self.l2_owner(&vol.path, None);
+        }
+        volumes
     }
 
     pub fn delete_l2_storage(&self, id: &str) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
         let mut g = self.l2_storages.lock().unwrap();
         let Some(pos) = g.iter().position(|x| x.id == id) else {
             return Err(format!("L2 存储卷 {} 不存在", id));
         };
-        let removed = g.remove(pos);
-        let _ = std::fs::remove_file(&removed.path);
+        let removed = &g[pos];
+        if let Some(task_id) = self.l2_owner(&removed.path, None) {
+            return Err(format!("该 L2 存储正由任务 {task_id} 使用，请先解绑"));
+        }
         let mut idx = removed.path.as_os_str().to_os_string();
         idx.push(".idx.json");
-        let _ = std::fs::remove_file(Path::new(&idx));
+        for path in [Path::new(&idx), removed.path.as_path()] {
+            if let Err(err) = std::fs::remove_file(path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("删除 L2 存储文件失败：{err}"));
+                }
+            }
+        }
+        g.remove(pos);
         drop(g);
         self.save_to_disk();
         Ok(())
@@ -385,6 +528,7 @@ impl AppState {
     }
 
     pub fn shutdown_all(&self) {
+        let _change = self.config_change.lock().unwrap();
         let g = self.tasks.lock().unwrap();
         for task in g.values() {
             let _ = task.engine.shutdown();
@@ -394,9 +538,95 @@ impl AppState {
     }
 }
 
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right || match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn l2_only_binding_can_be_changed_and_restored() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("turbocache-l2-{unique}"));
+        let state = AppState::init(dir.clone());
+        let demo = state.list_tasks().pop().unwrap().config;
+        let original = state.list_l2_storages().pop().unwrap();
+        assert_eq!(original.used_by_task_id.as_deref(), Some(demo.id.as_str()));
+        assert!(state.delete_l2_storage(&original.id).is_err());
+
+        let path = dir.join("test.tcl2");
+        let storage = state.create_l2_storage("Test SSD".into(), path.clone(), 16).unwrap();
+        assert!(state.create_l2_storage("Duplicate".into(), path.clone(), 32).is_err());
+        let mut cfg = demo.clone();
+        cfg.l1_size_mb = 0;
+        cfg.l2_storage_path = Some(path.clone());
+        cfg.l2_size_mb = 8;
+        cfg.l2_gather_interval = GatherInterval::Instant;
+        let updated = state.update_task(&demo.id, cfg).unwrap();
+        assert!(!updated.defer_write.enabled);
+        assert!(!updated.prefetch.prefetch_last_cache);
+        let mut competitor = updated.clone();
+        competitor.id = "competing-task".into();
+        assert!(state.create_task(competitor).is_err());
+        state.delete_l2_storage(&original.id).unwrap();
+
+        let engine = Arc::clone(&state.tasks.lock().unwrap()[&demo.id].engine);
+        let mut block = vec![0; updated.block_size.bytes()];
+        engine.read(0, &mut block).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let metrics = engine.metrics_snapshot();
+            if metrics.l2_used_bytes > 0 {
+                assert_eq!(metrics.l1_capacity_bytes, 0);
+                assert_eq!(metrics.l2_capacity_bytes, 8 * 1_048_576);
+                break;
+            }
+            assert!(Instant::now() < deadline, "L2 gather did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        engine.read(0, &mut block).unwrap();
+        assert!(engine.metrics_snapshot().l2_read_bytes > 0);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16 * 1_048_576);
+
+        block.fill(0xA5);
+        engine.write(0, &block).unwrap();
+        let mut actual = vec![0; block.len()];
+        engine.read(0, &mut actual).unwrap();
+        assert_eq!(actual, block);
+        assert_eq!(engine.metrics_snapshot().deferred_write_bytes, 0);
+        drop(engine);
+        state.shutdown_all();
+        let store_path = state.store_path();
+        drop(state);
+
+        // Older stores can contain a working L2 task and an empty storage list.
+        let mut store: PersistedStore = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        store.l2_storages.clear();
+        std::fs::write(&store_path, serde_json::to_vec(&store).unwrap()).unwrap();
+        let restored = AppState::init(dir.clone());
+        let task = restored.get_task_summary(&demo.id).unwrap();
+        assert_eq!(task.config.l2_storage_path, Some(path.clone()));
+        assert_eq!(task.metrics.l2_capacity_bytes, 8 * 1_048_576);
+        let recovered = restored.list_l2_storages().pop().unwrap();
+        assert_eq!(recovered.size_mb, storage.size_mb);
+        assert_eq!(recovered.used_by_task_id.as_deref(), Some(demo.id.as_str()));
+        restored.delete_task(&demo.id).unwrap();
+        restored.delete_l2_storage(&recovered.id).unwrap();
+        assert!(!path.exists());
+        drop(restored);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -97,7 +97,7 @@ fn route(
 ) -> (u16, serde_json::Value) {
     // 1. 健康检查与系统信息
     if method == "GET" && path == "/api/health" {
-        return (200, json!({ "ok": true, "service": "TurboCache", "version": "0.1.0" }));
+        return (200, json!({ "ok": true, "service": "TurboCache", "version": env!("CARGO_PKG_VERSION") }));
     }
     if method == "GET" && path == "/api/system" {
         let cpu = *state.last_cpu_busy.lock().unwrap();
@@ -155,7 +155,7 @@ fn route(
         let id = path.trim_start_matches("/api/l2/");
         return match state.delete_l2_storage(id) {
             Ok(()) => (200, json!({ "ok": true })),
-            Err(e) => (404, json!({ "error": e })),
+            Err(e) => (400, json!({ "error": e })),
         };
     }
 
@@ -208,16 +208,9 @@ fn route(
                 let Ok(new_cfg) = serde_json::from_str::<CacheTaskConfig>(body) else {
                     return (400, json!({ "error": "配置 JSON 解析失败" }));
                 };
-                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
-                let Some(eng) = eng else {
-                    return (404, json!({ "error": "任务不存在" }));
-                };
-                return match eng.update_config(new_cfg) {
-                    Ok(()) => {
-                        state.save_to_disk();
-                        (200, json!({ "ok": true, "config": eng.config() }))
-                    }
-                    Err(e) => (400, json!({ "error": e.to_string() })),
+                return match state.update_task(id, new_cfg) {
+                    Ok(config) => (200, json!({ "ok": true, "config": config })),
+                    Err(e) => (400, json!({ "error": e })),
                 };
             }
             ("POST", Some("pause")) => {

@@ -35,6 +35,10 @@ fn main() {
         }
     }
 
+    let addr = format!("127.0.0.1:{}", port);
+    let listener = TcpListener::bind(&addr).expect("无法监听 TurboCache 服务端口");
+    let _ = listener.set_nonblocking(true);
+
     let state = Arc::new(AppState::init(data_dir.clone()));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
@@ -51,10 +55,6 @@ fn main() {
             }
         });
     }
-
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = TcpListener::bind(&addr).expect("无法监听 TurboCache 服务端口");
-    let _ = listener.set_nonblocking(true);
 
     println!(
         "[TurboCache Service] 已启动，监听 http://{} (数据目录: {})",

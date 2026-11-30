@@ -62,6 +62,7 @@
     </Compile>
     <Compile Include="Models\ApiModels.cs" />
     <Compile Include="Services\ApiClient.cs" />
+    <Compile Include="Services\ModernFolderPicker.cs" />
     <Compile Include="Controls\LiveChartControl.cs" />
     <Page Include="Windows\MainWindow.xaml">
       <Generator>MSBuild:Compile</Generator>

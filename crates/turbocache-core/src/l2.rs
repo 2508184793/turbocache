@@ -77,7 +77,7 @@ impl L2SsdCache {
             .create(true)
             .open(&data_path)?;
         let expected_len = (max_slots as u64) * (block_size as u64);
-        if file.metadata()?.len() != expected_len {
+        if file.metadata()?.len() < expected_len {
             file.set_len(expected_len)?;
         }
 
@@ -130,7 +130,7 @@ impl L2SsdCache {
         };
 
         // 启动时写入 clean_shutdown = false 标记，若异常断电则下次启动自动校验失效
-        let _ = cache.persist_index(false);
+        cache.persist_index(false)?;
         Ok(cache)
     }
 
@@ -144,6 +144,11 @@ impl L2SsdCache {
 
     pub fn pending_gather_count(&self) -> usize {
         self.gather_queue.len()
+    }
+
+    pub(crate) fn update_options(&mut self, gather_interval: GatherInterval, trim_enabled: bool) {
+        self.gather_interval = gather_interval;
+        self.trim_enabled = trim_enabled;
     }
 
     /// 从 L2 读取缓存块
@@ -161,8 +166,8 @@ impl L2SsdCache {
 
     /// 将块加入 Gather 队列等待异步落入 L2
     pub fn enqueue_gather(&mut self, block_id: u64, data: Vec<u8>) {
-        // 避免队列无限膨胀
-        if self.gather_queue.len() >= 2048 {
+        let max_pending = self.max_slots.min(2048).min((16 * 1024 * 1024) / self.block_size);
+        if self.gather_queue.len() >= max_pending {
             self.gather_queue.pop_front();
         }
         self.gather_queue.push_back((block_id, data));
@@ -170,6 +175,7 @@ impl L2SsdCache {
 
     /// 如果 L2 中已存在某块且底层被写入了新数据，立即更新或失效以保持强一致性
     pub fn invalidate_or_update(&mut self, block_id: u64, new_data: Option<&[u8]>) -> io::Result<()> {
+        self.gather_queue.retain(|(queued_id, _)| *queued_id != block_id);
         if let Some(&slot) = self.block_to_slot.get(&block_id) {
             if let Some(data) = new_data {
                 let offset = (slot as u64) * (self.block_size as u64);
@@ -233,8 +239,10 @@ impl L2SsdCache {
         };
 
         let offset = (slot as u64) * (self.block_size as u64);
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(data)?;
+        if let Err(err) = self.file.seek(SeekFrom::Start(offset)).and_then(|_| self.file.write_all(data)) {
+            self.remove_slot(block_id, slot);
+            return Err(err);
+        }
         self.evictor.touch(block_id);
         Ok(())
     }
@@ -244,6 +252,7 @@ impl L2SsdCache {
         if !self.trim_enabled {
             return false;
         }
+        self.gather_queue.retain(|(queued_id, _)| *queued_id != block_id);
         if let Some(&slot) = self.block_to_slot.get(&block_id) {
             self.remove_slot(block_id, slot);
             return true;

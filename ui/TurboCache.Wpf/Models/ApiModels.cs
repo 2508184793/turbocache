@@ -151,6 +151,8 @@ namespace TurboCache.Wpf.Models
 
     public class L2StorageVolume
     {
+        public string used_by_task_id { get; set; }
+        public string StatusLabel => string.IsNullOrEmpty(used_by_task_id) ? "可用" : $"已分配 · {used_by_task_id}";
         public string id { get; set; }
         public string name { get; set; }
         public string path { get; set; }

@@ -29,6 +29,7 @@ struct EngineInner {
 pub struct CacheEngine {
     backend: Arc<dyn BlockBackend>,
     inner: Arc<Mutex<EngineInner>>,
+    operation: Arc<Mutex<()>>,
     metrics: Arc<CacheMetrics>,
     paused: Arc<AtomicBool>,
     system_idle: Arc<AtomicBool>,
@@ -37,10 +38,11 @@ pub struct CacheEngine {
 }
 
 impl CacheEngine {
-    pub fn new(config: CacheTaskConfig, backend: Arc<dyn BlockBackend>) -> io::Result<Self> {
+    pub fn new(mut config: CacheTaskConfig, backend: Arc<dyn BlockBackend>) -> io::Result<Self> {
         config
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        config.normalize();
 
         let block_size = config.block_size.bytes();
         let l1_blocks = config.l1_block_capacity();
@@ -51,22 +53,7 @@ impl CacheEngine {
             config.prefetch.lock_cache_content,
         );
 
-        let l2 = if config.l2_enabled && config.l2_size_mb > 0 {
-            if let Some(ref path) = config.l2_storage_path {
-                Some(L2SsdCache::open_or_create(
-                    &config.id,
-                    path,
-                    config.l2_size_mb,
-                    block_size,
-                    config.l2_gather_interval,
-                    config.l2_trim_enabled,
-                )?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let l2 = Self::open_l2(&config)?;
 
         let engine = Self {
             backend,
@@ -76,6 +63,7 @@ impl CacheEngine {
                 l2,
                 scheduler: DeferWriteScheduler::new(),
             })),
+            operation: Arc::new(Mutex::new(())),
             metrics: Arc::new(CacheMetrics::default()),
             paused: Arc::new(AtomicBool::new(false)),
             system_idle: Arc::new(AtomicBool::new(true)),
@@ -101,17 +89,53 @@ impl CacheEngine {
         self.inner.lock().unwrap().config.clone()
     }
 
-    pub fn update_config(&self, new_cfg: CacheTaskConfig) -> io::Result<()> {
+    fn open_l2(config: &CacheTaskConfig) -> io::Result<Option<L2SsdCache>> {
+        config.l2_storage_path.as_ref().filter(|_| config.l2_enabled)
+            .map(|path| L2SsdCache::open_or_create(
+                &config.id,
+                path,
+                config.l2_size_mb,
+                config.block_size.bytes(),
+                config.l2_gather_interval,
+                config.l2_trim_enabled,
+            ))
+            .transpose()
+    }
+
+    pub fn update_config(&self, mut new_cfg: CacheTaskConfig) -> io::Result<()> {
         new_cfg
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        self.flush_all()?;
+        new_cfg.normalize();
+        let _op = self.operation.lock().unwrap();
+        self.flush_all_locked()?;
         let mut guard = self.inner.lock().unwrap();
-        guard.config.strategy = new_cfg.strategy;
-        guard.config.defer_write = new_cfg.defer_write;
-        guard.config.l2_gather_interval = new_cfg.l2_gather_interval;
-        guard.config.l2_trim_enabled = new_cfg.l2_trim_enabled;
-        guard.config.prefetch = new_cfg.prefetch;
+        new_cfg.id = guard.config.id.clone();
+        new_cfg.target = guard.config.target.clone();
+        let old = &guard.config;
+        let block_size_changed = old.block_size != new_cfg.block_size;
+        let replace_l1 = block_size_changed
+            || old.l1_size_mb != new_cfg.l1_size_mb
+            || old.l1_read_ratio_percent != new_cfg.l1_read_ratio_percent
+            || old.prefetch.lock_cache_content != new_cfg.prefetch.lock_cache_content;
+        let replace_l2 = block_size_changed
+            || old.l2_enabled != new_cfg.l2_enabled
+            || old.l2_size_mb != new_cfg.l2_size_mb
+            || old.l2_storage_path != new_cfg.l2_storage_path;
+        if replace_l2 {
+            guard.l2 = Self::open_l2(&new_cfg)?;
+        } else if let Some(l2) = &mut guard.l2 {
+            l2.update_options(new_cfg.l2_gather_interval, new_cfg.l2_trim_enabled);
+        }
+        if replace_l1 {
+            guard.l1 = L1RamCache::new(
+                new_cfg.block_size.bytes(),
+                new_cfg.l1_block_capacity(),
+                new_cfg.l1_read_ratio_percent,
+                new_cfg.prefetch.lock_cache_content,
+            );
+        }
+        guard.config = new_cfg;
         Ok(())
     }
 
@@ -121,6 +145,8 @@ impl CacheEngine {
 
     /// 透明块级读取（支持任意偏移和长度，自动按 BlockSize 切分命中 L1 / L2 / 物理盘）
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let _op = self.operation.lock().unwrap();
+        self.check_running()?;
         if buf.is_empty() {
             return Ok(());
         }
@@ -233,6 +259,8 @@ impl CacheEngine {
 
     /// 透明块级写入（支持 Write-Back Defer-Write 与 Write-Through，自动处理非对齐读-改-写）
     pub fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let _op = self.operation.lock().unwrap();
+        self.check_running()?;
         if data.is_empty() {
             return Ok(());
         }
@@ -243,6 +271,14 @@ impl CacheEngine {
 
         if self.paused.load(Ordering::Relaxed) {
             self.backend.write_at(offset, data)?;
+            let mut g = self.inner.lock().unwrap();
+            let block_size = g.config.block_size.bytes() as u64;
+            for id in offset / block_size..=offset.saturating_add(data.len() as u64 - 1) / block_size {
+                g.l1.discard_block(id);
+                if let Some(l2) = &mut g.l2 {
+                    l2.invalidate_or_update(id, None)?;
+                }
+            }
             self.metrics
                 .normal_flushed_bytes
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -294,7 +330,7 @@ impl CacheEngine {
                                     .fetch_add(chunk_len as u64, Ordering::Relaxed);
                             }
                             if let Some(ref mut l2) = g.l2 {
-                                let _ = l2.invalidate_or_update(block_id, Some(&full_block));
+                                l2.invalidate_or_update(block_id, None)?;
                                 if let Some((ev_bid, ev_data)) = evicted_clean {
                                     l2.enqueue_gather(ev_bid, ev_data);
                                 }
@@ -312,7 +348,14 @@ impl CacheEngine {
                     let mut retry_ok = false;
                     {
                         let mut g = self.inner.lock().unwrap();
-                        if let Ok((was_dirty, _)) = g.l1.upsert_dirty(block_id, full_block.clone(), now) {
+                        if let Ok((was_dirty, evicted_clean)) = g.l1.upsert_dirty(block_id, full_block.clone(), now) {
+                            g.scheduler.record_incoming_write(1, now);
+                            if let Some(l2) = &mut g.l2 {
+                                l2.invalidate_or_update(block_id, None)?;
+                                if let Some((ev_bid, ev_data)) = evicted_clean {
+                                    l2.enqueue_gather(ev_bid, ev_data);
+                                }
+                            }
                             retry_ok = true;
                             self.metrics
                                 .deferred_write_bytes
@@ -334,7 +377,7 @@ impl CacheEngine {
                         let mut g = self.inner.lock().unwrap();
                         g.l1.update_if_present(block_id, &full_block);
                         if let Some(ref mut l2) = g.l2 {
-                            let _ = l2.invalidate_or_update(block_id, Some(&full_block));
+                            l2.invalidate_or_update(block_id, None)?;
                         }
                     }
                 }
@@ -348,7 +391,7 @@ impl CacheEngine {
                 let mut g = self.inner.lock().unwrap();
                 g.l1.update_if_present(block_id, &full_block);
                 if let Some(ref mut l2) = g.l2 {
-                    let _ = l2.invalidate_or_update(block_id, Some(&full_block));
+                    l2.invalidate_or_update(block_id, None)?;
                 }
             }
 
@@ -360,6 +403,8 @@ impl CacheEngine {
 
     /// 处理 TRIM / Discard 请求（释放 L1/L2 中已删除文件的脏/干净块，大幅削减无用写入）
     pub fn trim(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _op = self.operation.lock().unwrap();
+        self.check_running()?;
         let block_size = self.inner.lock().unwrap().config.block_size.bytes() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + len + block_size - 1) / block_size;
@@ -388,6 +433,11 @@ impl CacheEngine {
 
     /// 手动立即将所有延迟写入脏块刷回物理盘（对应 PrimoCache "Flush Deferred Write-Data"）
     pub fn flush_all(&self) -> io::Result<usize> {
+        let _op = self.operation.lock().unwrap();
+        self.flush_all_locked()
+    }
+
+    fn flush_all_locked(&self) -> io::Result<usize> {
         let (block_size, free_on_written, candidates) = {
             let g = self.inner.lock().unwrap();
             let bs = g.config.block_size.bytes();
@@ -403,7 +453,8 @@ impl CacheEngine {
 
     /// 暂停缓存（自动先将脏数据安全刷盘）
     pub fn pause(&self) -> io::Result<()> {
-        self.flush_all()?;
+        let _op = self.operation.lock().unwrap();
+        self.flush_all_locked()?;
         self.paused.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -415,7 +466,8 @@ impl CacheEngine {
 
     /// 清空全部缓存内容（先刷盘保护脏数据，再清空 L1 & L2）
     pub fn clear_cache(&self) -> io::Result<()> {
-        self.flush_all()?;
+        let _op = self.operation.lock().unwrap();
+        self.flush_all_locked()?;
         let mut g = self.inner.lock().unwrap();
         g.l1.clear_clean();
         if let Some(ref mut l2) = g.l2 {
@@ -452,10 +504,25 @@ impl CacheEngine {
 
     /// 保存热点快照并执行安全关机流程（刷盘 + L2 索引安全落盘）
     pub fn shutdown(&self) -> io::Result<()> {
-        self.shutdown_flag.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.worker.lock().unwrap().take() {
-            let _ = handle.join();
+        self.stop(false)
+    }
+
+    pub fn remove_cache(&self) -> io::Result<()> {
+        self.stop(true)
+    }
+
+    fn check_running(&self) -> io::Result<()> {
+        if self.shutdown_flag.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "缓存任务已关闭"));
         }
+        Ok(())
+    }
+
+    fn stop(&self, discard_l2: bool) -> io::Result<()> {
+        self.shutdown_flag.store(true, Ordering::Relaxed);
+        let Some(handle) = self.worker.lock().unwrap().take() else { return Ok(()); };
+        let _ = handle.join();
+        let _op = self.operation.lock().unwrap();
 
         let (skip_flush, prefetch_cfg, task_id, block_size, hot_blocks) = {
             let g = self.inner.lock().unwrap();
@@ -468,11 +535,11 @@ impl CacheEngine {
             )
         };
 
-        if !skip_flush {
-            let _ = self.flush_all();
+        if discard_l2 || !skip_flush {
+            self.flush_all_locked()?;
         }
 
-        if prefetch_cfg.prefetch_last_cache {
+        if !discard_l2 && prefetch_cfg.prefetch_last_cache {
             if let Some(ref path) = prefetch_cfg.snapshot_path {
                 let _ = prefetch::save_snapshot(path, &task_id, block_size, hot_blocks);
             }
@@ -480,15 +547,23 @@ impl CacheEngine {
 
         let mut g = self.inner.lock().unwrap();
         if let Some(ref mut l2) = g.l2 {
-            let _ = l2.shutdown_cleanly();
+            if discard_l2 {
+                l2.clear()?;
+            }
+            l2.shutdown_cleanly()?;
         }
+        g.l2 = None;
         Ok(())
     }
 
     /// 执行一次启动预热（Prefetch Last Cache）
     pub fn run_prefetch(&self) -> io::Result<usize> {
+        let _op = self.operation.lock().unwrap();
         let (snap_path, task_id, block_size) = {
             let g = self.inner.lock().unwrap();
+            if !g.l1.is_enabled() {
+                return Ok(0);
+            }
             (
                 g.config.prefetch.snapshot_path.clone(),
                 g.config.id.clone(),
@@ -618,6 +693,7 @@ impl CacheEngine {
 
     fn start_background_worker(&self) {
         let inner = Arc::clone(&self.inner);
+        let operation = Arc::clone(&self.operation);
         let backend = Arc::clone(&self.backend);
         let metrics = Arc::clone(&self.metrics);
         let paused = Arc::clone(&self.paused);
@@ -627,6 +703,10 @@ impl CacheEngine {
         let handle = thread::spawn(move || {
             while !shutdown.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
+                let _op = operation.lock().unwrap();
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 if paused.load(Ordering::Relaxed) {
                     continue;
                 }

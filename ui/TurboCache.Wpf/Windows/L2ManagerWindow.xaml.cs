@@ -4,7 +4,6 @@ using System.Threading.Tasks;
 using System.Windows;
 using TurboCache.Wpf.Models;
 using TurboCache.Wpf.Services;
-using Forms = System.Windows.Forms;
 
 namespace TurboCache.Wpf.Windows
 {
@@ -16,21 +15,17 @@ namespace TurboCache.Wpf.Windows
         {
             InitializeComponent();
             _api = api;
-            TxtL2Path.Text = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "TurboCache", $"l2_ssd_{DateTime.Now:HHmmss}.tcl2");
             Loaded += async (_, __) => await LoadAsync();
         }
 
         private void BtnBrowseL2_Click(object sender, RoutedEventArgs e)
         {
-            using (var dlg = new Forms.FolderBrowserDialog())
+            var picked = Services.ModernFolderPicker.PickFolder(
+                this,
+                "选择存放 L2 SSD 二级缓存文件的文件夹（建议选高速 NVMe SSD 分区）");
+            if (!string.IsNullOrWhiteSpace(picked))
             {
-                dlg.Description = "选择存放 L2 SSD 二级缓存文件的文件夹（建议选高速 NVMe SSD 分区）";
-                if (dlg.ShowDialog() == Forms.DialogResult.OK)
-                {
-                    TxtL2Path.Text = Path.Combine(dlg.SelectedPath, $"l2_ssd_{DateTime.Now:HHmmss}.tcl2");
-                }
+                TxtL2Path.Text = Path.Combine(picked, $"l2_{DateTime.Now:yyyyMMdd_HHmmss_fff}.tcl2");
             }
         }
 
@@ -53,20 +48,38 @@ namespace TurboCache.Wpf.Windows
                 MessageBox.Show("容量至少为 16 MB。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
+            if (string.IsNullOrWhiteSpace(TxtL2Name.Text) || string.IsNullOrWhiteSpace(TxtL2Path.Text))
+            {
+                MessageBox.Show(this, "请输入名称并选择缓存文件所在的文件夹。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            BtnCreate.IsEnabled = false;
             try
             {
                 await _api.CreateL2StorageAsync(TxtL2Name.Text.Trim(), TxtL2Path.Text.Trim(), mb);
+                TxtL2Path.Clear();
                 await LoadAsync();
             }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "创建失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                BtnCreate.IsEnabled = true;
+            }
         }
 
         private async void BtnDelete_Click(object sender, RoutedEventArgs e)
         {
             if (!(GridL2.SelectedItem is L2StorageVolume vol)) return;
+            if (!string.IsNullOrEmpty(vol.used_by_task_id))
+            {
+                MessageBox.Show(this, "请先在使用此存储的任务里关闭 L2 或切换到其他存储。", "L2 存储正在使用", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (MessageBox.Show(this, $"删除「{vol.name}」及其缓存文件？", "删除 L2 存储", MessageBoxButton.YesNo,
+                MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             try
             {
                 await _api.DeleteL2StorageAsync(vol.id);

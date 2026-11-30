@@ -230,7 +230,32 @@ impl CacheTaskConfig {
         if self.l2_enabled && self.l2_storage_path.is_none() {
             return Err("启用 L2 缓存时必须指定 L2 存储路径".into());
         }
+        if self.l2_enabled && self.l2_size_mb == 0 {
+            return Err("启用 L2 缓存时容量必须大于 0".into());
+        }
+        if [self.l1_size_mb, self.l2_size_mb]
+            .iter()
+            .any(|mb| *mb > (usize::MAX as u64) / 1_048_576)
+        {
+            return Err("缓存容量超出支持范围".into());
+        }
+        if self.l1_size_mb == 0 && self.strategy == CacheStrategy::WriteOnly {
+            return Err("仅 L2 模式需要启用读缓存".into());
+        }
         Ok(())
+    }
+
+    pub(crate) fn normalize(&mut self) {
+        if self.l1_size_mb == 0 {
+            self.prefetch.prefetch_last_cache = false;
+            self.prefetch.lock_cache_content = false;
+        }
+        if self.l1_size_mb == 0
+            || self.l1_read_ratio_percent == Some(100)
+            || self.strategy == CacheStrategy::ReadOnly
+        {
+            self.defer_write.enabled = false;
+        }
     }
 
     pub fn l1_block_capacity(&self) -> usize {
