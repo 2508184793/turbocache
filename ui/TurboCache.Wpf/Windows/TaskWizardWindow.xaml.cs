@@ -187,6 +187,8 @@ namespace TurboCache.Wpf.Windows
                 LblTarget.Text = "选择硬盘分区：";
                 CmbVolumePicker.Visibility = Visibility.Visible;
                 PanelPathPicker.Visibility = Visibility.Collapsed;
+                LblMountPoint.Visibility = Visibility.Collapsed;
+                CmbMountPoint.Visibility = Visibility.Collapsed;
                 TxtTargetHint.Text = "点选整块本地硬盘分区（如 D:）。当前用户态下自动启用安全仿真代理；后续安装 kernel-driver 驱动后自动接管物理卷。";
             }
             else if (btype == "DirectoryProxy")
@@ -194,18 +196,22 @@ namespace TurboCache.Wpf.Windows
                 LblTarget.Text = "选择文件夹：";
                 CmbVolumePicker.Visibility = Visibility.Collapsed;
                 PanelPathPicker.Visibility = Visibility.Visible;
+                LblMountPoint.Visibility = Visibility.Visible;
+                CmbMountPoint.Visibility = Visibility.Visible;
                 BtnBrowseTarget.Content = "选择文件夹...";
                 if (string.IsNullOrWhiteSpace(TxtTargetPath.Text) || TxtTargetPath.Text.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
                 {
                     TxtTargetPath.Text = @"D:\";
                 }
-                TxtTargetHint.Text = "点击右侧「选择文件夹...」挑选任意目录（例如游戏或素材目录），配合 WinFsp 可映射为独立加速盘符。";
+                TxtTargetHint.Text = "选择任意本地或 NAS 共享目录，启动后自动通过 WinFsp 挂载为上方所选盘符；从该加速盘访问文件即可实时享受 L1/L2 加速！";
             }
             else
             {
                 LblTarget.Text = "块镜像文件：";
                 CmbVolumePicker.Visibility = Visibility.Collapsed;
                 PanelPathPicker.Visibility = Visibility.Visible;
+                LblMountPoint.Visibility = Visibility.Collapsed;
+                CmbMountPoint.Visibility = Visibility.Collapsed;
                 BtnBrowseTarget.Content = "选择文件...";
                 if (string.IsNullOrWhiteSpace(TxtTargetPath.Text) || !TxtTargetPath.Text.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
                 {
@@ -310,12 +316,13 @@ namespace TurboCache.Wpf.Windows
                 var btype = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "WindowsVolume";
                 if (btype == "DirectoryProxy")
                 {
+                    var mp = (CmbMountPoint.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "X:";
                     targetObj = new Dictionary<string, object>
                     {
                         ["DirectoryProxy"] = new Dictionary<string, object>
                         {
                             ["source_dir"] = TxtTargetPath.Text.Trim(),
-                            ["mount_point"] = "X:"
+                            ["mount_point"] = mp
                         }
                     };
                 }

@@ -3,6 +3,7 @@ mod benchmark;
 mod state;
 mod sysinfo;
 mod winfsp_bridge;
+mod winfsp_fs;
 
 use state::AppState;
 use std::net::TcpListener;
@@ -38,6 +39,13 @@ fn main() {
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).expect("无法监听 TurboCache 服务端口");
     let _ = listener.set_nonblocking(true);
+
+    #[cfg(windows)]
+    {
+        if winfsp_fs::try_init_winfsp() {
+            println!("[TurboCache Service] WinFsp 驱动运行时已初始化，支持透明加速盘挂载。");
+        }
+    }
 
     let state = Arc::new(AppState::init(data_dir.clone()));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -83,6 +91,7 @@ fn main() {
         }
     }
 
+    thread::sleep(Duration::from_millis(120));
     state.shutdown_all();
     println!("[TurboCache Service] 已安全刷盘并退出。");
 }

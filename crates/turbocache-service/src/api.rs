@@ -219,9 +219,8 @@ fn route(
 
     // 5. 优雅关闭服务
     if method == "POST" && path == "/api/shutdown" {
-        state.shutdown_all();
         shutdown_flag.store(true, Ordering::Relaxed);
-        return (200, json!({ "ok": true, "message": "已安全刷盘并准备退出" }));
+        return (200, json!({ "ok": true, "message": "已收到退出指令，正在安全刷盘并卸载加速盘" }));
     }
 
     // 6. 单任务操作：/api/tasks/:id[/:action]

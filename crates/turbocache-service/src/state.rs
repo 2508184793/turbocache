@@ -34,6 +34,8 @@ pub struct TaskSummary {
     pub metrics: MetricsSnapshot,
     pub history: Vec<ThroughputSample>,
     pub backend_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_drive: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -48,6 +50,9 @@ pub struct ManagedTask {
     pub last_read_bytes: u64,
     pub last_write_bytes: u64,
     pub backend_mode: String,
+    pub mounted_drive: Option<String>,
+    #[cfg(windows)]
+    pub winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle>,
 }
 
 pub struct AppState {
@@ -161,7 +166,15 @@ impl AppState {
             return Err(format!("任务 ID {} 已存在", cfg.id));
         }
 
-        let (backend, backend_mode): (Arc<dyn BlockBackend>, String) = match &cfg.target {
+        #[cfg(windows)]
+        let mut dir_proxy_mount_spec: Option<(
+            PathBuf,
+            String,
+            String,
+            Arc<crate::winfsp_fs::VirtualFileSpaceBackend>,
+        )> = None;
+
+        let (backend, mut backend_mode): (Arc<dyn BlockBackend>, String) = match &cfg.target {
             TargetBackendConfig::FileImage {
                 path,
                 size_mb,
@@ -171,16 +184,41 @@ impl AppState {
                     .map_err(|e| format!("打开块镜像失败: {}", e))?;
                 (Arc::new(b), "FileImage (用户态块加速引擎)".into())
             }
-            TargetBackendConfig::DirectoryProxy { source_dir, .. } => {
+            TargetBackendConfig::DirectoryProxy {
+                source_dir,
+                mount_point,
+            } => {
                 if !source_dir.exists() {
                     let _ = std::fs::create_dir_all(source_dir);
                 }
-                let backing = self
-                    .data_dir
-                    .join(format!("dir_cache_backing_{}.img", cfg.id));
-                let b = FileBlockBackend::open_or_create(&backing, 64, 0)
-                    .map_err(|e| format!("初始化目录缓存镜像失败: {}", e))?;
-                (Arc::new(b), format!("DirectoryProxy ({})", source_dir.display()))
+                #[cfg(windows)]
+                {
+                    let slot_table = self
+                        .data_dir
+                        .join(format!("file_slots_{}.json", cfg.id));
+                    let vfs = Arc::new(crate::winfsp_fs::VirtualFileSpaceBackend::new(
+                        source_dir.clone(),
+                        slot_table,
+                    ));
+                    let mp = normalize_mount_point(mount_point.as_deref());
+                    let label = source_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("{} (TurboCache)", s))
+                        .unwrap_or_else(|| "TurboCache".into());
+                    dir_proxy_mount_spec = Some((source_dir.clone(), mp, label, Arc::clone(&vfs)));
+                    (vfs as Arc<dyn BlockBackend>, format!("DirectoryProxy ({})", source_dir.display()))
+                }
+                #[cfg(not(windows))]
+                {
+                    let backing = self
+                        .data_dir
+                        .join(format!("dir_cache_backing_{}.img", cfg.id));
+                    let b = FileBlockBackend::open_or_create(&backing, 64, 0)
+                        .map_err(|e| format!("初始化目录缓存镜像失败: {}", e))?;
+                    (Arc::new(b), format!("DirectoryProxy ({})", source_dir.display()))
+                }
             }
             TargetBackendConfig::WindowsVolume { volume_letter } => {
                 let backing = self
@@ -198,11 +236,39 @@ impl AppState {
         let engine = Arc::new(
             CacheEngine::new(cfg.clone(), backend).map_err(|e| format!("启动缓存引擎失败: {}", e))?,
         );
+
+        let mut mounted_drive: Option<String> = None;
+        #[cfg(windows)]
+        let mut winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle> = None;
+
+        #[cfg(windows)]
+        if let Some((source_dir, mp, label, vfs)) = dir_proxy_mount_spec {
+            match crate::winfsp_fs::WinFspMountHandle::mount(
+                source_dir.clone(),
+                mp.clone(),
+                label,
+                vfs,
+                Arc::clone(&engine),
+                false,
+            ) {
+                Ok(handle) => {
+                    backend_mode = format!("WinFsp 加速盘 {} → {}", mp, source_dir.display());
+                    mounted_drive = Some(mp);
+                    winfsp_mount = Some(handle);
+                }
+                Err(err) => {
+                    eprintln!("[TurboCache] WinFsp 挂载 {} 失败: {}", mp, err);
+                    backend_mode = format!("DirectoryProxy ({} | 未挂载: {})", source_dir.display(), err);
+                }
+            }
+        }
+
         let summary = TaskSummary {
             config: engine.config(),
             metrics: engine.metrics_snapshot(),
             history: Vec::new(),
             backend_mode: backend_mode.clone(),
+            mounted_drive: mounted_drive.clone(),
         };
 
         self.tasks.lock().unwrap().insert(
@@ -213,6 +279,9 @@ impl AppState {
                 last_read_bytes: 0,
                 last_write_bytes: 0,
                 backend_mode,
+                mounted_drive,
+                #[cfg(windows)]
+                winfsp_mount,
             },
         );
 
@@ -233,6 +302,7 @@ impl AppState {
                 metrics: t.engine.metrics_snapshot(),
                 history: t.history.iter().cloned().collect(),
                 backend_mode: t.backend_mode.clone(),
+                mounted_drive: t.mounted_drive.clone(),
             })
             .collect();
         items.sort_by(|a, b| a.config.id.cmp(&b.config.id));
@@ -246,18 +316,25 @@ impl AppState {
             metrics: t.engine.metrics_snapshot(),
             history: t.history.iter().cloned().collect(),
             backend_mode: t.backend_mode.clone(),
+            mounted_drive: t.mounted_drive.clone(),
         })
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
         let mut tasks = self.tasks.lock().unwrap();
-        let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
-        task.engine.remove_cache().map_err(|e| e.to_string())?;
-        tasks.remove(id);
+        let Some(mut task) = tasks.remove(id) else {
+            return Err(format!("任务 {} 不存在", id));
+        };
+        #[cfg(windows)]
+        if let Some(ref mut mount) = task.winfsp_mount {
+            mount.unmount_now();
+        }
+        let res = task.engine.remove_cache().map_err(|e| e.to_string());
+        drop(task);
         drop(tasks);
         self.save_to_disk();
-        Ok(())
+        res
     }
 
     pub fn update_task(&self, id: &str, mut cfg: CacheTaskConfig) -> Result<CacheTaskConfig, String> {
@@ -635,12 +712,30 @@ impl AppState {
 
     pub fn shutdown_all(&self) {
         let _change = self.config_change.lock().unwrap();
-        let g = self.tasks.lock().unwrap();
-        for task in g.values() {
+        let mut g = self.tasks.lock().unwrap();
+        for task in g.values_mut() {
+            #[cfg(windows)]
+            if let Some(ref mut mount) = task.winfsp_mount {
+                mount.unmount_now();
+            }
             let _ = task.engine.shutdown();
         }
         drop(g);
         self.save_to_disk();
+    }
+}
+
+#[cfg(windows)]
+fn normalize_mount_point(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("X:").trim();
+    if s.is_empty() {
+        return "X:".into();
+    }
+    let ch = s.chars().next().unwrap_or('X').to_ascii_uppercase();
+    if ch.is_ascii_alphabetic() && s.len() <= 3 {
+        format!("{ch}:")
+    } else {
+        s.to_string()
     }
 }
 

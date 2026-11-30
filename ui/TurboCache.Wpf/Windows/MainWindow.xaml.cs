@@ -250,6 +250,7 @@ namespace TurboCache.Wpf.Windows
 
             if (!hasTask)
             {
+                BtnOpenDrive.Visibility = Visibility.Collapsed;
                 TxtSelectedTaskHeader.Text = "尚未创建缓存任务 — 点击左上角「+ 新建缓存任务」添加加速目标";
                 KpiHitRate.Text = "0.00%";
                 KpiHitSub.Text = "L1: 0.0 MB | L2: 0.0 MB";
@@ -267,6 +268,15 @@ namespace TurboCache.Wpf.Windows
             var m = t.metrics;
             var c = t.config;
             BtnPauseResume.Content = m.paused ? "恢复缓存" : "暂停缓存";
+            if (!string.IsNullOrEmpty(t.mounted_drive))
+            {
+                BtnOpenDrive.Content = $"打开 {t.mounted_drive} 加速盘";
+                BtnOpenDrive.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                BtnOpenDrive.Visibility = Visibility.Collapsed;
+            }
             TxtSelectedTaskHeader.Text = $"实时趋势 — {c.name} [{t.backend_mode}]";
 
             KpiHitRate.Text = $"{m.cache_hit_rate_percent:F2}%";
@@ -434,6 +444,20 @@ namespace TurboCache.Wpf.Windows
         {
             var win = new L2ManagerWindow(_api) { Owner = this };
             win.ShowDialog();
+        }
+
+        private void BtnOpenDrive_Click(object sender, RoutedEventArgs e)
+        {
+            var drv = CurrentTask?.mounted_drive;
+            if (string.IsNullOrEmpty(drv)) return;
+            try
+            {
+                System.Diagnostics.Process.Start("explorer.exe", drv.EndsWith("\\") ? drv : drv + "\\");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "打开加速盘失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         private void BtnBenchmark_Click(object sender, RoutedEventArgs e)

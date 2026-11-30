@@ -28,6 +28,7 @@
                     <Button x:Name="BtnDelete" Content="删除任务" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentRedBrush}" Click="BtnDelete_Click"/>
                     <Separator Margin="4,0,10,0" Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}"/>
                     <Button x:Name="BtnL2Mgr" Content="L2 存储管理" Style="{StaticResource ToolbarBtn}" Click="BtnL2Mgr_Click"/>
+                    <Button x:Name="BtnOpenDrive" Content="打开加速盘" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="Bold" Visibility="Collapsed" Click="BtnOpenDrive_Click"/>
                     <Button x:Name="BtnBenchmark" Content="读写加速跑分" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Click="BtnBenchmark_Click"/>
                     <Button x:Name="BtnWorkload" Content="施加演示负载" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="SemiBold" Click="BtnWorkload_Click"/>
                 </StackPanel>
