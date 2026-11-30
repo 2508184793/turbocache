@@ -1,0 +1,281 @@
+use crate::benchmark::{run_comparison_benchmark, BenchmarkRequest};
+use crate::state::AppState;
+use crate::sysinfo::collect_system_info;
+use crate::winfsp_bridge::verify_winfsp_dll_loadable;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use turbocache_core::CacheTaskConfig;
+
+#[derive(Deserialize)]
+struct CreateL2Req {
+    name: String,
+    path: String,
+    size_mb: u64,
+}
+
+#[derive(Deserialize)]
+struct WorkloadReq {
+    ops: Option<usize>,
+}
+
+pub fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<AppState>,
+    shutdown_flag: Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let raw_path = parts[1];
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
+    if !body.is_empty() {
+        let _ = reader.read_exact(&mut body);
+    }
+    let body_str = String::from_utf8_lossy(&body);
+
+    let (status_code, response_json) = route(method, path, &body_str, &state, &shutdown_flag);
+    let payload = response_json.to_string();
+    let status_text = match status_code {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+
+    let http_resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status_code,
+        status_text,
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(http_resp.as_bytes());
+}
+
+fn route(
+    method: &str,
+    path: &str,
+    body: &str,
+    state: &Arc<AppState>,
+    shutdown_flag: &Arc<AtomicBool>,
+) -> (u16, serde_json::Value) {
+    // 1. 健康检查与系统信息
+    if method == "GET" && path == "/api/health" {
+        return (200, json!({ "ok": true, "service": "TurboCache", "version": "0.1.0" }));
+    }
+    if method == "GET" && path == "/api/system" {
+        let cpu = *state.last_cpu_busy.lock().unwrap();
+        let info = collect_system_info(cpu);
+        return (200, serde_json::to_value(info).unwrap_or_default());
+    }
+    if method == "GET" && path == "/api/winfsp/verify" {
+        let cpu = *state.last_cpu_busy.lock().unwrap();
+        let info = collect_system_info(cpu);
+        if let Some(dll) = info.winfsp_dll_path {
+            match verify_winfsp_dll_loadable(&dll) {
+                Ok(msg) => return (200, json!({ "ok": true, "dll": dll, "message": msg })),
+                Err(e) => return (400, json!({ "ok": false, "error": e })),
+            }
+        } else {
+            return (
+                404,
+                json!({
+                    "ok": false,
+                    "error": "未检测到 WinFsp，可运行 `winget install WinFsp.WinFsp` 安装以启用透明盘符挂载"
+                }),
+            );
+        }
+    }
+
+    // 2. 缓存任务 CRUD
+    if method == "GET" && path == "/api/tasks" {
+        let list = state.list_tasks();
+        return (200, json!({ "tasks": list }));
+    }
+    if method == "POST" && path == "/api/tasks" {
+        return match serde_json::from_str::<CacheTaskConfig>(body) {
+            Ok(cfg) => match state.create_task(cfg) {
+                Ok(summary) => (201, serde_json::to_value(summary).unwrap_or_default()),
+                Err(e) => (400, json!({ "error": e })),
+            },
+            Err(e) => (400, json!({ "error": format!("无效的任务配置 JSON: {}", e) })),
+        };
+    }
+
+    // 3. L2 二级存储卷管理
+    if method == "GET" && path == "/api/l2" {
+        return (200, json!({ "storages": state.list_l2_storages() }));
+    }
+    if method == "POST" && path == "/api/l2" {
+        return match serde_json::from_str::<CreateL2Req>(body) {
+            Ok(req) => match state.create_l2_storage(req.name, PathBuf::from(req.path), req.size_mb) {
+                Ok(vol) => (201, serde_json::to_value(vol).unwrap_or_default()),
+                Err(e) => (400, json!({ "error": e })),
+            },
+            Err(e) => (400, json!({ "error": format!("无效参数: {}", e) })),
+        };
+    }
+    if method == "DELETE" && path.starts_with("/api/l2/") {
+        let id = path.trim_start_matches("/api/l2/");
+        return match state.delete_l2_storage(id) {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(e) => (404, json!({ "error": e })),
+        };
+    }
+
+    // 4. 独立对比基准跑分
+    if method == "POST" && path == "/api/benchmark" {
+        let req = if body.trim().is_empty() {
+            BenchmarkRequest {
+                simulated_hdd_latency_us: None,
+                data_size_mb: None,
+                block_size_kb: None,
+                defer_write_mode: None,
+            }
+        } else {
+            serde_json::from_str(body).unwrap_or(BenchmarkRequest {
+                simulated_hdd_latency_us: None,
+                data_size_mb: None,
+                block_size_kb: None,
+                defer_write_mode: None,
+            })
+        };
+        return match run_comparison_benchmark(req) {
+            Ok(report) => (200, serde_json::to_value(report).unwrap_or_default()),
+            Err(e) => (500, json!({ "error": e })),
+        };
+    }
+
+    // 5. 优雅关闭服务
+    if method == "POST" && path == "/api/shutdown" {
+        state.shutdown_all();
+        shutdown_flag.store(true, Ordering::Relaxed);
+        return (200, json!({ "ok": true, "message": "已安全刷盘并准备退出" }));
+    }
+
+    // 6. 单任务操作：/api/tasks/:id[/:action]
+    if let Some(rest) = path.strip_prefix("/api/tasks/") {
+        let segs: Vec<&str> = rest.split('/').collect();
+        let id = segs[0];
+        let action = segs.get(1).copied();
+
+        match (method, action) {
+            ("GET", None) => match state.get_task_summary(id) {
+                Some(s) => return (200, serde_json::to_value(s).unwrap_or_default()),
+                None => return (404, json!({ "error": format!("任务 {} 不存在", id) })),
+            },
+            ("DELETE", None) => match state.delete_task(id) {
+                Ok(()) => return (200, json!({ "ok": true })),
+                Err(e) => return (404, json!({ "error": e })),
+            },
+            ("PUT", None) => {
+                let Ok(new_cfg) = serde_json::from_str::<CacheTaskConfig>(body) else {
+                    return (400, json!({ "error": "配置 JSON 解析失败" }));
+                };
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                return match eng.update_config(new_cfg) {
+                    Ok(()) => {
+                        state.save_to_disk();
+                        (200, json!({ "ok": true, "config": eng.config() }))
+                    }
+                    Err(e) => (400, json!({ "error": e.to_string() })),
+                };
+            }
+            ("POST", Some("pause")) => {
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                return match eng.pause() {
+                    Ok(()) => (200, json!({ "ok": true, "paused": true })),
+                    Err(e) => (500, json!({ "error": e.to_string() })),
+                };
+            }
+            ("POST", Some("resume")) => {
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                eng.resume();
+                return (200, json!({ "ok": true, "paused": false }));
+            }
+            ("POST", Some("flush")) => {
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                return match eng.flush_all() {
+                    Ok(n) => (200, json!({ "ok": true, "flushed_blocks": n })),
+                    Err(e) => (500, json!({ "error": e.to_string() })),
+                };
+            }
+            ("POST", Some("clear")) => {
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                return match eng.clear_cache() {
+                    Ok(()) => (200, json!({ "ok": true })),
+                    Err(e) => (500, json!({ "error": e.to_string() })),
+                };
+            }
+            ("POST", Some("reset")) => {
+                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
+                let Some(eng) = eng else {
+                    return (404, json!({ "error": "任务不存在" }));
+                };
+                eng.reset_metrics();
+                return (200, json!({ "ok": true }));
+            }
+            ("POST", Some("workload")) => {
+                let req = serde_json::from_str::<WorkloadReq>(body).unwrap_or(WorkloadReq { ops: Some(600) });
+                return match state.simulate_workload(id, req.ops.unwrap_or(600)) {
+                    Ok(snap) => (200, serde_json::to_value(snap).unwrap_or_default()),
+                    Err(e) => (400, json!({ "error": e })),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    (404, json!({ "error": format!("未找到接口: {} {}", method, path) }))
+}

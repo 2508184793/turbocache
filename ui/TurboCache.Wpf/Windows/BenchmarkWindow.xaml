@@ -1,0 +1,54 @@
+<Window x:Class="TurboCache.Wpf.Windows.BenchmarkWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="读写加速对比跑分（未加速直通 vs TurboCache L1/L2）"
+        Width="740" Height="480" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="#F3F6FA">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="模拟 HDD 寻道延迟(μs)：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtLatency" Width="64" Text="250" VerticalContentAlignment="Center" Margin="4,0,14,0"/>
+                <TextBlock Text="数据量(MB)：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtSizeMb" Width="56" Text="16" VerticalContentAlignment="Center" Margin="4,0,14,0"/>
+                <TextBlock Text="延迟写模式：" VerticalAlignment="Center"/>
+                <ComboBox x:Name="CmbMode" Width="120" SelectedIndex="1" Margin="4,0,14,0">
+                    <ComboBoxItem Content="Native"/>
+                    <ComboBoxItem Content="Intelligent"/>
+                    <ComboBoxItem Content="IdleFlush"/>
+                    <ComboBoxItem Content="Buffer"/>
+                    <ComboBoxItem Content="Average"/>
+                </ComboBox>
+                <Button x:Name="BtnRun" Content="开始对比跑分" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnRun_Click"/>
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="1" Style="{StaticResource CardBorder}">
+            <DockPanel>
+                <TextBlock x:Name="TxtSummary" DockPanel.Dock="Top" Text="点击“开始对比跑分”，实测顺序读/写与随机 4K 读/写加速倍率（设为 0 μs 可测本机物理盘直通）"
+                           FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10"/>
+                <DataGrid x:Name="GridBench" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                          BorderThickness="0" Background="White" RowHeight="34" FontSize="13">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="测试项目" Binding="{Binding name, Mode=OneWay}" Width="240"/>
+                        <DataGridTextColumn Header="未加速直通" Binding="{Binding DirectDisplay, Mode=OneWay}" Width="140"/>
+                        <DataGridTextColumn Header="TurboCache 加速" Binding="{Binding CachedDisplay, Mode=OneWay}" Width="150" FontWeight="Bold"/>
+                        <DataGridTextColumn Header="加速倍率" Binding="{Binding SpeedupDisplay, Mode=OneWay}" Width="*" FontWeight="Bold"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </Border>
+
+        <DockPanel Grid.Row="2" Margin="0,10,0,0">
+            <TextBlock x:Name="TxtFoot" Text="提示：随机 4K 负载采用 80/20 热点分布，真实还原操作系统与游戏加载场景。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
+            <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
+        </DockPanel>
+    </Grid>
+</Window>

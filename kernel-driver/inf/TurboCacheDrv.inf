@@ -1,0 +1,40 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Volume
+ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
+Provider    = %ManufacturerName%
+DriverVer   = 11/30/2026,0.1.0.0
+CatalogFile = TurboCacheDrv.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+TurboCacheDrv.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = @TurboCacheDrv.sys
+AddReg    = TurboCache_AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = TurboCacheDrv,,TurboCache_Service_Inst
+
+[TurboCache_AddReg]
+; 注册为 Volume 类的 UpperFilters（与 PrimoCache rxfcv.sys 相同的内核拦截位置）
+HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00010008, TurboCacheDrv
+
+[TurboCache_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\TurboCacheDrv.sys
+
+[Strings]
+ManufacturerName = "TurboCache Open Source"
+DiskName         = "TurboCache Volume Filter Driver Disk"
+ServiceDesc      = "TurboCache Volume Filter Cache Driver"

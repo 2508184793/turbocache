@@ -1,0 +1,196 @@
+using System;
+using System.Collections.Generic;
+
+namespace TurboCache.Wpf.Models
+{
+    public class VolumeInfo
+    {
+        public string letter { get; set; }
+        public string drive_type { get; set; }
+        public long total_bytes { get; set; }
+        public long free_bytes { get; set; }
+
+        public string DriveTypeZh
+        {
+            get
+            {
+                switch (drive_type)
+                {
+                    case "Fixed": return "本地硬盘";
+                    case "Removable": return "可移动磁盘";
+                    case "RAMDisk": return "内存盘";
+                    case "Network": return "网络磁盘";
+                    default: return "本地卷";
+                }
+            }
+        }
+
+        public string DisplayLabel =>
+            $"{letter} ({DriveTypeZh}) - 可用 {FormatGb(free_bytes)} / {FormatGb(total_bytes)}";
+
+        public double UsedPercent =>
+            total_bytes > 0 ? Math.Min(100.0, (double)(total_bytes - free_bytes) / total_bytes * 100.0) : 0;
+
+        public static string FormatGb(long bytes) => $"{bytes / 1073741824.0:F1} GB";
+    }
+
+    public class SystemInfo
+    {
+        public long total_ram_bytes { get; set; }
+        public long available_ram_bytes { get; set; }
+        public int ram_load_percent { get; set; }
+        public double cpu_busy_percent { get; set; }
+        public bool system_idle { get; set; }
+        public List<VolumeInfo> volumes { get; set; } = new List<VolumeInfo>();
+        public bool winfsp_installed { get; set; }
+        public string winfsp_dll_path { get; set; }
+        public bool kernel_driver_loaded { get; set; }
+    }
+
+    public class DeferWriteConfig
+    {
+        public bool enabled { get; set; } = true;
+        public long latency_secs { get; set; } = 10;
+        public string mode { get; set; } = "Intelligent";
+        public bool ignore_busy { get; set; }
+        public bool free_cache_on_written { get; set; }
+        public bool flush_on_sleep { get; set; } = true;
+        public bool skip_flush_on_shutdown { get; set; }
+    }
+
+    public class PrefetchConfig
+    {
+        public bool prefetch_last_cache { get; set; } = true;
+        public bool lock_cache_content { get; set; }
+        public string snapshot_path { get; set; }
+    }
+
+    public class CacheTaskConfig
+    {
+        public string id { get; set; } = "";
+        public string name { get; set; } = "";
+        public Dictionary<string, object> target { get; set; } = new Dictionary<string, object>();
+        public string block_size { get; set; } = "Kb16";
+        public string strategy { get; set; } = "ReadWrite";
+        public long l1_size_mb { get; set; } = 64;
+        public int? l1_read_ratio_percent { get; set; }
+        public bool l2_enabled { get; set; }
+        public string l2_storage_path { get; set; }
+        public long l2_size_mb { get; set; } = 128;
+        public int l2_read_ratio_percent { get; set; } = 100;
+        public string l2_gather_interval { get; set; } = "Fast";
+        public bool l2_trim_enabled { get; set; } = true;
+        public DeferWriteConfig defer_write { get; set; } = new DeferWriteConfig();
+        public PrefetchConfig prefetch { get; set; } = new PrefetchConfig();
+    }
+
+    public class MetricsSnapshot
+    {
+        public long total_read_bytes { get; set; }
+        public long cached_read_bytes { get; set; }
+        public long l1_read_bytes { get; set; }
+        public long l2_read_bytes { get; set; }
+        public long read_ops { get; set; }
+        public long read_hits { get; set; }
+        public double cache_hit_rate_percent { get; set; }
+
+        public long total_write_bytes { get; set; }
+        public long deferred_write_bytes { get; set; }
+        public long normal_flushed_bytes { get; set; }
+        public long urgent_flushed_bytes { get; set; }
+        public long trimmed_write_bytes { get; set; }
+        public long actual_disk_write_bytes { get; set; }
+        public double write_reduction_percent { get; set; }
+        public long write_ops { get; set; }
+
+        public long l2_written_bytes { get; set; }
+        public long prefetched_blocks { get; set; }
+        public long trim_discarded_blocks { get; set; }
+
+        public long l1_capacity_bytes { get; set; }
+        public long l1_used_bytes { get; set; }
+        public long l1_free_bytes { get; set; }
+        public long l1_dirty_bytes { get; set; }
+        public int l1_dirty_blocks { get; set; }
+
+        public long l2_capacity_bytes { get; set; }
+        public long l2_used_bytes { get; set; }
+        public long l2_free_bytes { get; set; }
+        public int l2_pending_gather_blocks { get; set; }
+
+        public bool paused { get; set; }
+        public bool system_idle { get; set; }
+    }
+
+    public class ThroughputSample
+    {
+        public long timestamp_sec { get; set; }
+        public double read_mb_s { get; set; }
+        public double write_mb_s { get; set; }
+        public double hit_rate_percent { get; set; }
+        public double dirty_mb { get; set; }
+    }
+
+    public class TaskSummary
+    {
+        public CacheTaskConfig config { get; set; }
+        public MetricsSnapshot metrics { get; set; }
+        public List<ThroughputSample> history { get; set; } = new List<ThroughputSample>();
+        public string backend_mode { get; set; }
+
+        public string TitleText => config?.name ?? "(未命名任务)";
+        public string SubText =>
+            $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
+        public string StatusBadge => metrics?.paused == true ? "已暂停" : "加速中";
+    }
+
+    public class TaskListResponse
+    {
+        public List<TaskSummary> tasks { get; set; } = new List<TaskSummary>();
+    }
+
+    public class L2StorageVolume
+    {
+        public string id { get; set; }
+        public string name { get; set; }
+        public string path { get; set; }
+        public long size_mb { get; set; }
+        public long created_at_sec { get; set; }
+    }
+
+    public class L2ListResponse
+    {
+        public List<L2StorageVolume> storages { get; set; } = new List<L2StorageVolume>();
+    }
+
+    public class BenchmarkMetricPair
+    {
+        public string name { get; set; }
+        public string unit { get; set; }
+        public double direct_value { get; set; }
+        public double cached_value { get; set; }
+        public double speedup_factor { get; set; }
+
+        public string DirectDisplay => $"{direct_value:F2} {unit}";
+        public string CachedDisplay => $"{cached_value:F2} {unit}";
+        public string SpeedupDisplay => $"{speedup_factor:F2}x";
+    }
+
+    public class BenchmarkReport
+    {
+        public long simulated_hdd_latency_us { get; set; }
+        public long data_size_mb { get; set; }
+        public int block_size_kb { get; set; }
+        public List<BenchmarkMetricPair> results { get; set; } = new List<BenchmarkMetricPair>();
+        public double cache_hit_rate_percent { get; set; }
+        public double write_reduction_percent { get; set; }
+        public long elapsed_total_ms { get; set; }
+    }
+
+    public class StatRow
+    {
+        public string MetricName { get; set; }
+        public string MetricValue { get; set; }
+        public string Description { get; set; }
+    }
+}

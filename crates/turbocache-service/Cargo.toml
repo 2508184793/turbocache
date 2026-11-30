@@ -1,0 +1,9 @@
+[package]
+name = "turbocache-service"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+turbocache-core = { path = "../turbocache-core" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "turbocache-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "turbocache"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true

@@ -1,0 +1,249 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// 缓存块大小（4KB ~ 512KB，与 PrimoCache 一致）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockSize {
+    Kb4 = 4 * 1024,
+    Kb8 = 8 * 1024,
+    Kb16 = 16 * 1024,
+    Kb32 = 32 * 1024,
+    Kb64 = 64 * 1024,
+    Kb128 = 128 * 1024,
+    Kb256 = 256 * 1024,
+    Kb512 = 512 * 1024,
+}
+
+impl BlockSize {
+    pub fn bytes(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_kb(kb: usize) -> Option<Self> {
+        match kb {
+            4 => Some(Self::Kb4),
+            8 => Some(Self::Kb8),
+            16 => Some(Self::Kb16),
+            32 => Some(Self::Kb32),
+            64 => Some(Self::Kb64),
+            128 => Some(Self::Kb128),
+            256 => Some(Self::Kb256),
+            512 => Some(Self::Kb512),
+            _ => None,
+        }
+    }
+
+    pub fn as_kb(self) -> usize {
+        self.bytes() / 1024
+    }
+}
+
+impl Default for BlockSize {
+    fn default() -> Self {
+        Self::Kb16
+    }
+}
+
+/// 缓存策略：读写缓存 / 仅读缓存 / 仅写缓存
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheStrategy {
+    ReadWrite,
+    ReadOnly,
+    WriteOnly,
+}
+
+impl Default for CacheStrategy {
+    fn default() -> Self {
+        Self::ReadWrite
+    }
+}
+
+/// 延迟写入模式（完整对应 PrimoCache 5 种模式）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeferWriteMode {
+    /// 原生：按固定延迟时间异步刷盘
+    Native,
+    /// 智能：延迟刷盘 + 脏块达 90% 且系统空闲时提前刷出 15%
+    Intelligent,
+    /// 空闲刷盘：系统空闲时立即刷出全部脏块
+    IdleFlush,
+    /// 缓冲：脏块达 40% 即后台刷盘，保证高吞吐连续写缓冲
+    Buffer,
+    /// 均衡：按滑动窗口平滑刷盘速率
+    Average,
+}
+
+impl Default for DeferWriteMode {
+    fn default() -> Self {
+        Self::Intelligent
+    }
+}
+
+/// 二级缓存数据收集间隔（Gather Interval）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatherInterval {
+    Slow,     // 60s
+    Normal,   // 30s
+    Fast,     // 10s
+    Fastest,  // 1s
+    Instant,  // 0s（忽略系统忙闲，立即写入 L2）
+}
+
+impl GatherInterval {
+    pub fn as_millis(self) -> u64 {
+        match self {
+            Self::Slow => 60_000,
+            Self::Normal => 30_000,
+            Self::Fast => 10_000,
+            Self::Fastest => 1_000,
+            Self::Instant => 0,
+        }
+    }
+
+    pub fn ignore_busy(self) -> bool {
+        matches!(self, Self::Instant)
+    }
+}
+
+impl Default for GatherInterval {
+    fn default() -> Self {
+        Self::Fast
+    }
+}
+
+/// 延迟写入详细配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferWriteConfig {
+    pub enabled: bool,
+    /// 延迟写入时间（秒），如 10s / 30s / 60s
+    pub latency_secs: u64,
+    pub mode: DeferWriteMode,
+    /// 忽略 Windows 系统忙闲判断
+    pub ignore_busy: bool,
+    /// 写入物理盘后立即释放缓存块（Free Cache on Written）
+    pub free_cache_on_written: bool,
+    /// 睡眠/休眠前自动刷盘
+    pub flush_on_sleep: bool,
+    /// 关机时是否跳过刷盘（默认 false，强烈建议刷盘）
+    pub skip_flush_on_shutdown: bool,
+}
+
+impl Default for DeferWriteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            latency_secs: 10,
+            mode: DeferWriteMode::Intelligent,
+            ignore_busy: false,
+            free_cache_on_written: false,
+            flush_on_sleep: true,
+            skip_flush_on_shutdown: false,
+        }
+    }
+}
+
+/// 预取配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefetchConfig {
+    /// 启动/开机时自动预取上次缓存热点块
+    pub prefetch_last_cache: bool,
+    /// 锁定缓存内容（防止热块被轻易驱逐）
+    pub lock_cache_content: bool,
+    /// 热点快照文件路径
+    pub snapshot_path: Option<PathBuf>,
+}
+
+impl Default for PrefetchConfig {
+    fn default() -> Self {
+        Self {
+            prefetch_last_cache: true,
+            lock_cache_content: false,
+            snapshot_path: None,
+        }
+    }
+}
+
+/// 后端存储类型
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TargetBackendConfig {
+    /// 基于文件/磁盘镜像的块设备（可直接用于真实读写测试与虚拟盘）
+    FileImage {
+        path: PathBuf,
+        size_mb: u64,
+        /// 可选模拟慢速机械硬盘延迟（微秒，0 表示真实磁盘直通）
+        simulated_hdd_latency_us: u64,
+    },
+    /// 透明目录加速后端（配合 WinFsp 挂载盘符）
+    DirectoryProxy {
+        source_dir: PathBuf,
+        mount_point: Option<String>,
+    },
+    /// Windows 物理卷（供内核卷过滤驱动使用，如 "D:"）
+    WindowsVolume {
+        volume_letter: String,
+    },
+}
+
+/// 单个缓存任务配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheTaskConfig {
+    pub id: String,
+    pub name: String,
+    pub target: TargetBackendConfig,
+    pub block_size: BlockSize,
+    pub strategy: CacheStrategy,
+
+    /// L1 内存缓存大小（MB），0 表示关闭 L1
+    pub l1_size_mb: u64,
+    /// 是否启用独立读写空间比例（0..=100 表示读占比；None 表示动态共享）
+    pub l1_read_ratio_percent: Option<u8>,
+
+    /// L2 SSD 缓存配置
+    pub l2_enabled: bool,
+    pub l2_storage_path: Option<PathBuf>,
+    pub l2_size_mb: u64,
+    /// L2 读写空间比例（读占比 0..=100，默认 100 仅读，也可设如 70 读写混合）
+    pub l2_read_ratio_percent: u8,
+    pub l2_gather_interval: GatherInterval,
+    pub l2_trim_enabled: bool,
+
+    pub defer_write: DeferWriteConfig,
+    pub prefetch: PrefetchConfig,
+}
+
+impl CacheTaskConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("任务名称不能为空".into());
+        }
+        if self.l1_size_mb == 0 && (!self.l2_enabled || self.l2_size_mb == 0) {
+            return Err("L1 内存缓存与 L2 SSD 缓存不能同时为 0".into());
+        }
+        if let Some(ratio) = self.l1_read_ratio_percent {
+            if ratio > 100 {
+                return Err("L1 读缓存占比必须在 0~100 之间".into());
+            }
+        }
+        if self.l2_read_ratio_percent > 100 {
+            return Err("L2 读缓存占比必须在 0~100 之间".into());
+        }
+        if self.l2_enabled && self.l2_storage_path.is_none() {
+            return Err("启用 L2 缓存时必须指定 L2 存储路径".into());
+        }
+        Ok(())
+    }
+
+    pub fn l1_block_capacity(&self) -> usize {
+        if self.l1_size_mb == 0 {
+            return 0;
+        }
+        ((self.l1_size_mb * 1024 * 1024) as usize / self.block_size.bytes()).max(1)
+    }
+
+    pub fn l2_block_capacity(&self) -> usize {
+        if !self.l2_enabled || self.l2_size_mb == 0 {
+            return 0;
+        }
+        ((self.l2_size_mb * 1024 * 1024) as usize / self.block_size.bytes()).max(1)
+    }
+}

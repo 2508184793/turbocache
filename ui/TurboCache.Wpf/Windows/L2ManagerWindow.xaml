@@ -1,0 +1,53 @@
+<Window x:Class="TurboCache.Wpf.Windows.L2ManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="L2 二级 SSD 缓存存储卷管理"
+        Width="680" Height="460" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="#F3F6FA">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="75"/>
+                    <ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="70"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="90"/>
+                    <ColumnDefinition Width="75"/>
+                    <ColumnDefinition Width="95"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="卷名称：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtL2Name" Grid.Column="1" Text="NVMe L2 缓存" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock Grid.Column="2" Text="路径：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtL2Path" Grid.Column="3" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock Grid.Column="4" Text="容量(MB)：" VerticalAlignment="Center"/>
+                <TextBox x:Name="TxtL2Size" Grid.Column="5" Text="256" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <Button Grid.Column="6" Content="+ 创建 L2" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnCreate_Click"/>
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="1" Style="{StaticResource CardBorder}">
+            <DataGrid x:Name="GridL2" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                      BorderThickness="0" Background="White" RowHeight="28">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="90"/>
+                    <DataGridTextColumn Header="名称" Binding="{Binding name}" Width="140"/>
+                    <DataGridTextColumn Header="容量 (MB)" Binding="{Binding size_mb}" Width="90"/>
+                    <DataGridTextColumn Header="存储路径" Binding="{Binding path}" Width="*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Border>
+
+        <DockPanel Grid.Row="2" Margin="0,10,0,0">
+            <Button Content="删除选中 L2 卷" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentRedBrush}" Click="BtnDelete_Click"/>
+            <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
+        </DockPanel>
+    </Grid>
+</Window>
