@@ -11,6 +11,8 @@ namespace TurboCache.Wpf
         private static EventWaitHandle _showEvent;
         private bool _showingError;
 
+        public static bool StartMinimized { get; private set; }
+
         public static void ReleaseSingleInstanceMutex()
         {
             try { _showEvent?.Dispose(); _showEvent = null; } catch { }
@@ -20,6 +22,7 @@ namespace TurboCache.Wpf
 
         protected override void OnStartup(StartupEventArgs e)
         {
+            StartMinimized = e.Args != null && Array.Exists(e.Args, a => a == "--minimized");
             bool createdNew = false;
             for (int attempt = 0; attempt < 25; attempt++)
             {

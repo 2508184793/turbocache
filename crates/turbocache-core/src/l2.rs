@@ -9,6 +9,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const L2_INDEX_MAGIC: &str = "TURBOCACHE_L2_INDEX_V1";
+const L2_BIN_INDEX_MAGIC: &[u8; 8] = b"TCL2IDX2";
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 /// 线程安全定位读（Windows 使用 ReadFile+OVERLAPPED 单次系统调用，无需持锁与 Seek）
 pub(crate) fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
@@ -65,7 +78,7 @@ pub struct L2ReadRun {
 pub struct L2GatherWriteChunk {
     pub file_offset: u64,
     pub data: Vec<u8>,
-    pub items: Vec<(usize, u64)>,
+    pub items: Vec<(u32, u64)>,
 }
 
 pub struct L2GatherBatch {
@@ -85,7 +98,7 @@ pub struct L2DirtyWritePlan {
     pub clear_generation: u64,
     pub chunks: Vec<L2DirtyWriteChunk>,
     /// (slot_index, block_id, was_already_dirty)
-    pub items: Vec<(usize, u64, bool)>,
+    pub items: Vec<(u32, u64, bool)>,
 }
 
 /// L2 SSD 脏块刷回底层盘时的读出定位项
@@ -117,19 +130,21 @@ pub struct L2SsdCache {
     task_id: String,
     data_path: PathBuf,
     index_path: PathBuf,
+    legacy_json_index_path: PathBuf,
     block_size: usize,
     max_slots: usize,
-    read_ratio_percent: u8,
+    /// None 表示自动动态共享读写空间；Some(0..=100) 表示固定读占比
+    read_ratio_percent: Option<u8>,
     max_write_slots: usize,
     gather_interval: GatherInterval,
     trim_enabled: bool,
 
     file: Arc<File>,
-    /// block_id -> slot_index
-    block_to_slot: HashMap<u64, usize>,
+    /// block_id -> slot_index (u32 节省 64 位内存占用一半，最高支持 42 亿槽位)
+    block_to_slot: HashMap<u64, u32>,
     /// slot_index -> block_id
     slot_to_block: Vec<Option<u64>>,
-    free_slots: VecDeque<usize>,
+    free_slots: VecDeque<u32>,
     evictor: AdaptiveLruLfu,
     /// L2 脏块映射：block_id -> (首次变脏时间, 写入代号防并发覆写竞态)
     dirty_blocks: HashMap<u64, (Instant, u64)>,
@@ -146,12 +161,21 @@ pub struct L2SsdCache {
 }
 
 impl L2SsdCache {
-    fn compute_max_write_slots(max_slots: usize, read_ratio_percent: u8) -> usize {
-        let ratio = read_ratio_percent.min(100);
-        if ratio >= 100 || max_slots == 0 {
-            0
-        } else {
-            (((max_slots as u128) * ((100 - ratio) as u128)) / 100).max(1) as usize
+    fn compute_max_write_slots(max_slots: usize, read_ratio_percent: Option<u8>) -> usize {
+        if max_slots == 0 {
+            return 0;
+        }
+        match read_ratio_percent {
+            // 自动动态共享模式：读和写可按需动态共享全部 L2 空间（写突增时自动淘汰干净读块，刷盘后读缓存自然回收空间）
+            None => max_slots,
+            Some(r) => {
+                let ratio = r.min(100);
+                if ratio >= 100 {
+                    0
+                } else {
+                    (((max_slots as u128) * ((100 - ratio) as u128)) / 100).max(1) as usize
+                }
+            }
         }
     }
 
@@ -160,7 +184,7 @@ impl L2SsdCache {
         storage_path: impl AsRef<Path>,
         size_mb: u64,
         block_size: usize,
-        read_ratio_percent: u8,
+        read_ratio_percent: Option<u8>,
         gather_interval: GatherInterval,
         trim_enabled: bool,
     ) -> io::Result<Self> {
@@ -170,12 +194,16 @@ impl L2SsdCache {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let mut index_os = data_path.as_os_str().to_os_string();
-        index_os.push(".idx.json");
-        let index_path = PathBuf::from(index_os);
+        let mut bin_os = data_path.as_os_str().to_os_string();
+        bin_os.push(".idx.bin");
+        let index_path = PathBuf::from(bin_os);
+
+        let mut json_os = data_path.as_os_str().to_os_string();
+        json_os.push(".idx.json");
+        let legacy_json_index_path = PathBuf::from(json_os);
 
         let total_bytes = size_mb.max(1) * 1024 * 1024;
-        let max_slots = (total_bytes as usize / block_size).max(1);
+        let max_slots = ((total_bytes / block_size as u64).min(u32::MAX as u64) as usize).max(1);
 
         let file = OpenOptions::new()
             .read(true)
@@ -187,26 +215,23 @@ impl L2SsdCache {
             file.set_len(expected_len)?;
         }
 
-        let mut block_to_slot = HashMap::new();
+        let mut block_to_slot: HashMap<u64, u32> = HashMap::new();
         let mut slot_to_block = vec![None; max_slots];
         let mut evictor = AdaptiveLruLfu::new(max_slots);
 
-        // 尝试从持久化索引恢复 L2 热数据（仅在参数一致且上次安全关闭时恢复）
-        if let Ok(raw) = std::fs::read_to_string(&index_path) {
-            if let Ok(idx) = serde_json::from_str::<L2IndexFile>(&raw) {
-                if idx.magic == L2_INDEX_MAGIC
-                    && idx.task_id == task_id
-                    && idx.block_size == block_size
-                    && idx.max_slots == max_slots
-                    && idx.clean_shutdown
-                {
-                    for (bid, slot) in idx.mapping {
-                        if slot < max_slots && slot_to_block[slot].is_none() {
-                            slot_to_block[slot] = Some(bid);
-                            block_to_slot.insert(bid, slot);
-                            evictor.insert(bid, false);
-                        }
-                    }
+        // 优先加载紧凑二进制索引 (*.idx.bin)；若不存在则无缝兼容读取旧版 *.idx.json
+        let restored_pairs =
+            Self::load_binary_index(&index_path, task_id, block_size, max_slots).or_else(|| {
+                Self::load_legacy_json_index(&legacy_json_index_path, task_id, block_size, max_slots)
+            });
+        if let Some(pairs) = restored_pairs {
+            block_to_slot.reserve(pairs.len());
+            for (bid, slot) in pairs {
+                let slot_usize = slot as usize;
+                if slot_usize < max_slots && slot_to_block[slot_usize].is_none() {
+                    slot_to_block[slot_usize] = Some(bid);
+                    block_to_slot.insert(bid, slot);
+                    evictor.insert(bid, false);
                 }
             }
         }
@@ -214,18 +239,20 @@ impl L2SsdCache {
         let mut free_slots = VecDeque::new();
         for (slot, occ) in slot_to_block.iter().enumerate() {
             if occ.is_none() {
-                free_slots.push_back(slot);
+                free_slots.push_back(slot as u32);
             }
         }
 
-        let max_write_slots = Self::compute_max_write_slots(max_slots, read_ratio_percent);
+        let normalized_ratio = read_ratio_percent.map(|r| r.min(100));
+        let max_write_slots = Self::compute_max_write_slots(max_slots, normalized_ratio);
         let cache = Self {
             task_id: task_id.to_string(),
             data_path,
             index_path,
+            legacy_json_index_path,
             block_size,
             max_slots,
-            read_ratio_percent: read_ratio_percent.min(100),
+            read_ratio_percent: normalized_ratio,
             max_write_slots,
             gather_interval,
             trim_enabled,
@@ -264,7 +291,7 @@ impl L2SsdCache {
         self.max_write_slots > 0
     }
 
-    pub fn read_ratio_percent(&self) -> u8 {
+    pub fn read_ratio_percent(&self) -> Option<u8> {
         self.read_ratio_percent
     }
 
@@ -294,11 +321,11 @@ impl L2SsdCache {
 
     pub(crate) fn update_options(
         &mut self,
-        read_ratio_percent: u8,
+        read_ratio_percent: Option<u8>,
         gather_interval: GatherInterval,
         trim_enabled: bool,
     ) {
-        self.read_ratio_percent = read_ratio_percent.min(100);
+        self.read_ratio_percent = read_ratio_percent.map(|r| r.min(100));
         self.max_write_slots = Self::compute_max_write_slots(self.max_slots, self.read_ratio_percent);
         self.gather_interval = gather_interval;
         self.trim_enabled = trim_enabled;
@@ -328,7 +355,7 @@ impl L2SsdCache {
         while count < cap {
             let next_bid = start_block_id + count as u64;
             match self.block_to_slot.get(&next_bid) {
-                Some(&slot) if slot == start_slot + count => {
+                Some(&slot) if slot as usize == start_slot as usize + count => {
                     self.evictor.touch(next_bid);
                     count += 1;
                 }
@@ -367,7 +394,7 @@ impl L2SsdCache {
 
     /// 将块加入 Gather 队列等待异步落入 L2（扩容至最高 128 MB 缓冲，防止大文件/大模型高速读丢块）
     pub fn enqueue_gather(&mut self, block_id: u64, data: Vec<u8>) {
-        if self.read_ratio_percent == 0 {
+        if self.read_ratio_percent == Some(0) {
             return;
         }
         if self.block_to_slot.contains_key(&block_id) || !self.gather_queued_ids.insert(block_id) {
@@ -427,7 +454,7 @@ impl L2SsdCache {
         }
 
         let count = self.gather_queue.len().min(max_batch);
-        let mut staged: Vec<(usize, u64, Vec<u8>)> = Vec::with_capacity(count);
+        let mut staged: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(count);
         let mut seen_in_batch: HashSet<u64> = HashSet::with_capacity(count);
         for _ in 0..count {
             let Some((block_id, data)) = self.gather_queue.pop_front() else {
@@ -484,7 +511,7 @@ impl L2SsdCache {
     }
 
     /// 第二阶段（锁外执行）：批量写入 SSD，完全不持有 EngineInner 锁
-    pub fn execute_gather_batch(batch: &L2GatherBatch) -> Vec<(Vec<(usize, u64)>, u64, bool)> {
+    pub fn execute_gather_batch(batch: &L2GatherBatch) -> Vec<(Vec<(u32, u64)>, u64, bool)> {
         let mut results = Vec::with_capacity(batch.chunks.len());
         for chunk in &batch.chunks {
             let ok = pwrite_all(&batch.file, chunk.file_offset, &chunk.data).is_ok();
@@ -497,7 +524,7 @@ impl L2SsdCache {
     pub fn commit_gather_batch(
         &mut self,
         clear_generation: u64,
-        results: Vec<(Vec<(usize, u64)>, u64, bool)>,
+        results: Vec<(Vec<(u32, u64)>, u64, bool)>,
     ) -> u64 {
         let invalidated = self.in_flight_invalidated.take().unwrap_or_default();
         self.last_gather_flush = Instant::now();
@@ -510,7 +537,7 @@ impl L2SsdCache {
         for (items, bytes, ok) in results {
             if !ok {
                 for (slot, _) in items {
-                    self.slot_to_block[slot] = None;
+                    self.slot_to_block[slot as usize] = None;
                     self.free_slots.push_back(slot);
                 }
                 continue;
@@ -518,11 +545,11 @@ impl L2SsdCache {
             written += bytes;
             for (slot, block_id) in items {
                 if invalidated.contains(&block_id) || self.block_to_slot.contains_key(&block_id) {
-                    self.slot_to_block[slot] = None;
+                    self.slot_to_block[slot as usize] = None;
                     self.free_slots.push_back(slot);
                 } else {
                     self.block_to_slot.insert(block_id, slot);
-                    self.slot_to_block[slot] = Some(block_id);
+                    self.slot_to_block[slot as usize] = Some(block_id);
                     self.evictor.insert(block_id, false);
                 }
             }
@@ -540,7 +567,7 @@ impl L2SsdCache {
         Ok(self.commit_gather_batch(gen, results))
     }
 
-    fn reserve_slot_uncommitted(&mut self) -> Option<usize> {
+    fn reserve_slot_uncommitted(&mut self) -> Option<u32> {
         if let Some(free) = self.free_slots.pop_front() {
             Some(free)
         } else if let Some(victim_bid) = self
@@ -548,7 +575,7 @@ impl L2SsdCache {
             .select_victim(false, |bid| !self.dirty_blocks.contains_key(&bid))
         {
             let victim_slot = self.block_to_slot.remove(&victim_bid)?;
-            self.slot_to_block[victim_slot] = None;
+            self.slot_to_block[victim_slot as usize] = None;
             Some(victim_slot)
         } else {
             None
@@ -574,7 +601,7 @@ impl L2SsdCache {
             return Err(());
         }
 
-        let mut assigned: Vec<(usize, u64, bool, usize)> = Vec::with_capacity(blocks.len());
+        let mut assigned: Vec<(u32, u64, bool, usize)> = Vec::with_capacity(blocks.len());
         for (idx, &(bid, _)) in blocks.iter().enumerate() {
             if let Some(ref mut set) = self.in_flight_invalidated {
                 set.insert(bid);
@@ -590,7 +617,7 @@ impl L2SsdCache {
                     // 回退前面已预留但尚未提交的新槽位
                     for (prev_slot, prev_bid, _, _) in assigned {
                         if !self.block_to_slot.contains_key(&prev_bid) {
-                            self.slot_to_block[prev_slot] = None;
+                            self.slot_to_block[prev_slot as usize] = None;
                             self.free_slots.push_back(prev_slot);
                         }
                     }
@@ -665,7 +692,7 @@ impl L2SsdCache {
         if !ok {
             for (slot, bid, _) in plan.items {
                 if self.block_to_slot.get(&bid).copied() != Some(slot) {
-                    self.slot_to_block[slot] = None;
+                    self.slot_to_block[slot as usize] = None;
                     self.free_slots.push_back(slot);
                 }
             }
@@ -678,7 +705,7 @@ impl L2SsdCache {
             self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1);
             let gen = self.dirty_gen_seq;
             self.block_to_slot.insert(bid, slot);
-            self.slot_to_block[slot] = Some(bid);
+            self.slot_to_block[slot as usize] = Some(bid);
             if self.evictor.contains(bid) {
                 self.evictor.touch(bid);
             } else {
@@ -738,7 +765,7 @@ impl L2SsdCache {
                 return;
             }
             self.dirty_blocks.remove(&block_id);
-            if free_on_written || self.read_ratio_percent == 0 {
+            if free_on_written || self.read_ratio_percent == Some(0) {
                 if let Some(&slot) = self.block_to_slot.get(&block_id) {
                     self.remove_slot(block_id, slot);
                 }
@@ -752,7 +779,7 @@ impl L2SsdCache {
             existing_slot
         } else if let Some(free) = self.free_slots.pop_front() {
             self.block_to_slot.insert(block_id, free);
-            self.slot_to_block[free] = Some(block_id);
+            self.slot_to_block[free as usize] = Some(block_id);
             self.evictor.insert(block_id, false);
             free
         } else if let Some(victim_bid) = self
@@ -761,7 +788,7 @@ impl L2SsdCache {
         {
             let victim_slot = self.block_to_slot.remove(&victim_bid).unwrap_or(0);
             self.block_to_slot.insert(block_id, victim_slot);
-            self.slot_to_block[victim_slot] = Some(block_id);
+            self.slot_to_block[victim_slot as usize] = Some(block_id);
             self.evictor.insert(block_id, false);
             victim_slot
         } else {
@@ -804,7 +831,7 @@ impl L2SsdCache {
         self.dirty_blocks.clear();
         self.free_slots.clear();
         for i in 0..self.max_slots {
-            self.free_slots.push_back(i);
+            self.free_slots.push_back(i as u32);
         }
         self.evictor.clear();
         self.gather_queue.clear();
@@ -824,25 +851,126 @@ impl L2SsdCache {
         &self.data_path
     }
 
-    fn remove_slot(&mut self, block_id: u64, slot: usize) {
+    fn remove_slot(&mut self, block_id: u64, slot: u32) {
         self.block_to_slot.remove(&block_id);
         self.dirty_blocks.remove(&block_id);
-        self.slot_to_block[slot] = None;
+        self.slot_to_block[slot as usize] = None;
         self.free_slots.push_back(slot);
         self.evictor.remove(block_id);
     }
 
+    fn load_binary_index(
+        path: &Path,
+        expected_task_id: &str,
+        expected_block_size: usize,
+        expected_max_slots: usize,
+    ) -> Option<Vec<(u64, u32)>> {
+        let bytes = std::fs::read(path).ok()?;
+        // 最小头部: magic(8) + block_size(4) + max_slots(4) + clean(1) + id_len(2) + count(8) + crc32(4) = 31
+        if bytes.len() < 31 || &bytes[0..8] != L2_BIN_INDEX_MAGIC {
+            return None;
+        }
+        let block_size = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let max_slots = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let clean = bytes[16] != 0;
+        if !clean || block_size != expected_block_size || max_slots != expected_max_slots {
+            return None;
+        }
+        let id_len = u16::from_le_bytes(bytes[17..19].try_into().ok()?) as usize;
+        let id_end = 19usize.checked_add(id_len)?;
+        let header_end = id_end.checked_add(12)?; // count(8) + crc32(4)
+        if bytes.len() < header_end {
+            return None;
+        }
+        let task_id = std::str::from_utf8(&bytes[19..id_end]).ok()?;
+        if task_id != expected_task_id {
+            return None;
+        }
+        let count = u64::from_le_bytes(bytes[id_end..id_end + 8].try_into().ok()?) as usize;
+        let expected_crc = u32::from_le_bytes(bytes[id_end + 8..header_end].try_into().ok()?);
+        let payload = &bytes[header_end..];
+        let payload_len = count.checked_mul(12)?;
+        if payload.len() != payload_len {
+            return None;
+        }
+        if crc32_ieee(payload) != expected_crc {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(count);
+        for chunk in payload.chunks_exact(12) {
+            let bid = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+            let slot = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+            pairs.push((bid, slot));
+        }
+        Some(pairs)
+    }
+
+    fn load_legacy_json_index(
+        path: &Path,
+        expected_task_id: &str,
+        expected_block_size: usize,
+        expected_max_slots: usize,
+    ) -> Option<Vec<(u64, u32)>> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let idx = serde_json::from_str::<L2IndexFile>(&raw).ok()?;
+        if idx.magic == L2_INDEX_MAGIC
+            && idx.task_id == expected_task_id
+            && idx.block_size == expected_block_size
+            && idx.max_slots == expected_max_slots
+            && idx.clean_shutdown
+        {
+            Some(
+                idx.mapping
+                    .into_iter()
+                    .filter_map(|(b, s)| u32::try_from(s).ok().map(|su| (b, su)))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// 紧凑二进制持久化（每条映射仅 12 字节 + IEEE CRC32 校验 + 原子临时文件替换），20GB L2 启停从秒级降至毫秒级！
     fn persist_index(&self, clean_shutdown: bool) -> io::Result<()> {
-        let idx = L2IndexFile {
-            magic: L2_INDEX_MAGIC.to_string(),
-            task_id: self.task_id.clone(),
-            block_size: self.block_size,
-            max_slots: self.max_slots,
-            clean_shutdown,
-            mapping: self.block_to_slot.iter().map(|(&b, &s)| (b, s)).collect(),
+        let id_bytes = self.task_id.as_bytes();
+        let id_len = id_bytes.len().min(u16::MAX as usize);
+        let entry_count = if clean_shutdown {
+            self.block_to_slot.len()
+        } else {
+            0
         };
-        let json = serde_json::to_string(&idx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        std::fs::write(&self.index_path, json)
+        let mut payload = Vec::with_capacity(entry_count * 12);
+        if clean_shutdown {
+            for (&bid, &slot) in &self.block_to_slot {
+                payload.extend_from_slice(&bid.to_le_bytes());
+                payload.extend_from_slice(&slot.to_le_bytes());
+            }
+        }
+        let crc = crc32_ieee(&payload);
+
+        let mut buf = Vec::with_capacity(31 + id_len + payload.len());
+        buf.extend_from_slice(L2_BIN_INDEX_MAGIC);
+        buf.extend_from_slice(&(self.block_size as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.max_slots as u32).to_le_bytes());
+        buf.push(if clean_shutdown { 1 } else { 0 });
+        buf.extend_from_slice(&(id_len as u16).to_le_bytes());
+        buf.extend_from_slice(&id_bytes[..id_len]);
+        buf.extend_from_slice(&(entry_count as u64).to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&payload);
+
+        let mut tmp_os = self.index_path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        std::fs::write(&tmp_path, &buf)?;
+        if std::fs::rename(&tmp_path, &self.index_path).is_err() {
+            std::fs::write(&self.index_path, &buf)?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        // 成功写入新版二进制索引后，清理已迁移的旧版 JSON 索引释放磁盘空间
+        if clean_shutdown && self.legacy_json_index_path.exists() {
+            let _ = std::fs::remove_file(&self.legacy_json_index_path);
+        }
+        Ok(())
     }
 }

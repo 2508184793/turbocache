@@ -61,7 +61,7 @@ impl Cache {
             path,
             size_mb,
             BLOCK_BYTES as usize,
-            100,
+            Some(100),
             GatherInterval::Instant,
             false,
         )?;

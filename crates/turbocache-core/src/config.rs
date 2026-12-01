@@ -184,6 +184,10 @@ pub enum TargetBackendConfig {
     },
 }
 
+fn default_l2_read_ratio() -> Option<u8> {
+    Some(100)
+}
+
 /// 单个缓存任务配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheTaskConfig {
@@ -195,15 +199,17 @@ pub struct CacheTaskConfig {
 
     /// L1 内存缓存大小（MB），0 表示关闭 L1
     pub l1_size_mb: u64,
-    /// 是否启用独立读写空间比例（0..=100 表示读占比；None 表示动态共享）
+    /// L1 读写空间比例（0..=100 表示读占比；None 表示自动动态共享读写空间）
+    #[serde(default)]
     pub l1_read_ratio_percent: Option<u8>,
 
     /// L2 SSD 缓存配置
     pub l2_enabled: bool,
     pub l2_storage_path: Option<PathBuf>,
     pub l2_size_mb: u64,
-    /// L2 读写空间比例（读占比 0..=100，默认 100 仅读，也可设如 70 读写混合）
-    pub l2_read_ratio_percent: u8,
+    /// L2 读写空间比例（0..=100 表示读占比；None 表示自动动态共享读写空间）
+    #[serde(default = "default_l2_read_ratio")]
+    pub l2_read_ratio_percent: Option<u8>,
     pub l2_gather_interval: GatherInterval,
     pub l2_trim_enabled: bool,
 
@@ -224,8 +230,10 @@ impl CacheTaskConfig {
                 return Err("L1 读缓存占比必须在 0~100 之间".into());
             }
         }
-        if self.l2_read_ratio_percent > 100 {
-            return Err("L2 读缓存占比必须在 0~100 之间".into());
+        if let Some(ratio) = self.l2_read_ratio_percent {
+            if ratio > 100 {
+                return Err("L2 读缓存占比必须在 0~100 之间".into());
+            }
         }
         if self.l2_enabled && self.l2_storage_path.is_none() {
             return Err("启用 L2 缓存时必须指定 L2 存储路径".into());
@@ -239,9 +247,9 @@ impl CacheTaskConfig {
         {
             return Err("缓存容量超出支持范围".into());
         }
-        let can_l2_write = self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent < 100;
+        let can_l2_write = self.l2_write_capable();
         if self.l1_size_mb == 0 && self.strategy == CacheStrategy::WriteOnly && !can_l2_write {
-            return Err("仅 L2 且仅写模式需要将 L2 读占比设为小于 100%（以分配 L2 写缓存空间）".into());
+            return Err("仅 L2 且仅写模式需要将 L2 设为「自动共享」或读占比小于 100%（以分配 L2 写缓存空间）".into());
         }
         Ok(())
     }
@@ -251,7 +259,7 @@ impl CacheTaskConfig {
     }
 
     pub fn l2_write_capable(&self) -> bool {
-        self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent < 100
+        self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent != Some(100)
     }
 
     pub(crate) fn normalize(&mut self) {

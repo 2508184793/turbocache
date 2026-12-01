@@ -75,7 +75,7 @@ pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport
         l2_enabled: true,
         l2_storage_path: Some(l2_path),
         l2_size_mb: (data_size_mb * 2).max(32),
-        l2_read_ratio_percent: 100,
+        l2_read_ratio_percent: Some(100),
         l2_gather_interval: GatherInterval::Instant,
         l2_trim_enabled: true,
         defer_write: DeferWriteConfig {

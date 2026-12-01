@@ -14,7 +14,7 @@
             <RowDefinition Height="28"/>
         </Grid.RowDefinitions>
 
-        <!-- 顶部工具栏（仿 PrimoCache 专业操作条） -->
+        <!-- 顶部工具栏 -->
         <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="0,0,0,1" Padding="14,10">
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
@@ -35,7 +35,7 @@
             </DockPanel>
         </Border>
 
-        <!-- 主体区域：左侧任务与主机面板 + 右侧 PrimoCache 实时监控台 -->
+        <!-- 主体区域：左侧任务与主机面板 + 右侧实时监控台 -->
         <Grid Grid.Row="1" Margin="14">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="320"/>
@@ -73,7 +73,23 @@
                 <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="缓存任务列表" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,8"/>
-                        <ListBox x:Name="LstTasks" BorderThickness="0" Background="Transparent" SelectionChanged="LstTasks_SelectionChanged">
+                        <ListBox x:Name="LstTasks" BorderThickness="0" Background="Transparent"
+                                 SelectionChanged="LstTasks_SelectionChanged"
+                                 PreviewMouseRightButtonDown="LstTasks_PreviewMouseRightButtonDown"
+                                 ContextMenuOpening="LstTasks_ContextMenuOpening">
+                            <ListBox.ContextMenu>
+                                <ContextMenu x:Name="CtxTaskMenu">
+                                    <MenuItem x:Name="MnuTaskOpenDrive" Header="打开加速盘" FontWeight="SemiBold" Click="BtnOpenDrive_Click"/>
+                                    <MenuItem x:Name="MnuTaskEdit" Header="编辑配置..." Click="BtnEditTask_Click"/>
+                                    <MenuItem x:Name="MnuTaskPauseResume" Header="暂停缓存" Click="BtnPauseResume_Click"/>
+                                    <Separator/>
+                                    <MenuItem x:Name="MnuTaskFlush" Header="立即刷盘 (Flush)" Click="BtnFlush_Click"/>
+                                    <MenuItem x:Name="MnuTaskClear" Header="清空缓存" Click="BtnClear_Click"/>
+                                    <MenuItem x:Name="MnuTaskReset" Header="重置统计" Click="BtnReset_Click"/>
+                                    <Separator/>
+                                    <MenuItem x:Name="MnuTaskDelete" Header="删除任务" Foreground="#C42B1C" Click="BtnDelete_Click"/>
+                                </ContextMenu>
+                            </ListBox.ContextMenu>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Border Padding="8,7" Margin="0,0,0,5" CornerRadius="6" Background="#F7FAFE" BorderBrush="#DCE5F2" BorderThickness="1">
@@ -166,7 +182,7 @@
                     </DockPanel>
                 </Border>
 
-                <!-- PrimoCache 风格详细性能指标表 -->
+                <!-- 详细性能指标表 -->
                 <Border Grid.Row="2" Style="{StaticResource CardBorder}">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="详细性能统计与策略配置" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,8"/>

@@ -79,7 +79,7 @@ namespace TurboCache.Wpf.Models
         public bool l2_enabled { get; set; }
         public string l2_storage_path { get; set; }
         public long l2_size_mb { get; set; } = 128;
-        public int l2_read_ratio_percent { get; set; } = 100;
+        public int? l2_read_ratio_percent { get; set; } = null;
         public string l2_gather_interval { get; set; } = "Fast";
         public bool l2_trim_enabled { get; set; } = true;
         public DeferWriteConfig defer_write { get; set; } = new DeferWriteConfig();
@@ -107,7 +107,10 @@ namespace TurboCache.Wpf.Models
 
         public long l2_written_bytes { get; set; }
         public long prefetched_blocks { get; set; }
+        public long readahead_blocks { get; set; }
         public long trim_discarded_blocks { get; set; }
+        public long flush_error_count { get; set; }
+        public string last_flush_error { get; set; }
 
         public long l1_capacity_bytes { get; set; }
         public long l1_used_bytes { get; set; }
@@ -168,6 +171,14 @@ namespace TurboCache.Wpf.Models
     public class TaskListResponse
     {
         public List<TaskSummary> tasks { get; set; } = new List<TaskSummary>();
+    }
+
+    public class DirtySummary
+    {
+        public long total_dirty_bytes { get; set; }
+        public long l1_dirty_bytes { get; set; }
+        public long l2_dirty_bytes { get; set; }
+        public int dirty_tasks { get; set; }
     }
 
     public class L2StorageVolume

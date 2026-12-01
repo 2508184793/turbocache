@@ -16,6 +16,7 @@ namespace TurboCache.Wpf.Services
     public class ApiClient
     {
         private readonly HttpClient _http;
+        private readonly HttpClient _longHttp;
         private readonly JavaScriptSerializer _json;
         public string BaseUrl { get; }
 
@@ -23,6 +24,7 @@ namespace TurboCache.Wpf.Services
         {
             BaseUrl = baseUrl.TrimEnd('/');
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
+            _longHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(180) };
             _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         }
 
@@ -248,6 +250,34 @@ namespace TurboCache.Wpf.Services
         public async Task UnbindL2StorageAsync(string id)
         {
             await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/unbind", null);
+        }
+
+        public async Task<DirtySummary> GetDirtySummaryAsync()
+        {
+            try
+            {
+                var raw = await GetRawAsync("/api/dirty-summary");
+                return _json.Deserialize<DirtySummary>(raw) ?? new DirtySummary();
+            }
+            catch
+            {
+                return new DirtySummary();
+            }
+        }
+
+        public async Task FlushAllAsync(bool sleepOnly = false)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/api/flush-all");
+            req.Content = new StringContent(
+                _json.Serialize(new { sleep_only = sleepOnly }),
+                Encoding.UTF8,
+                "application/json");
+            var resp = await _longHttp.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                throw new Exception(ExtractError(text));
+            }
         }
 
         public async Task ShutdownServiceAsync()

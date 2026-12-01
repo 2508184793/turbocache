@@ -7,6 +7,8 @@ mod native_l2;
 mod state;
 mod sysinfo;
 mod volume_takeover;
+#[cfg(windows)]
+mod winfsp;
 mod winfsp_bridge;
 mod winfsp_fs;
 
@@ -38,8 +40,8 @@ fn install_console_ctrl_handler(shutdown_flag: Arc<AtomicBool>) {
         if let Some(flag) = CTRL_SHUTDOWN_FLAG.get() {
             flag.store(true, Ordering::SeqCst);
         }
-        // 等待主线程安全刷盘并还原所有被接管的原盘符（最多等待 4 秒）
-        for _ in 0..80 {
+        // 等待主线程安全刷盘并还原所有被接管的原盘符（最多等待 60 秒，避免大脏缓存未刷完被强杀）
+        for _ in 0..1200 {
             if CTRL_SHUTDOWN_DONE.load(Ordering::SeqCst) {
                 break;
             }
@@ -133,7 +135,7 @@ fn main() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
                 let st = Arc::clone(&state);
                 let sf = Arc::clone(&shutdown_flag);
                 thread::spawn(move || {

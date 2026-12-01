@@ -6,6 +6,7 @@ use std::time::Instant;
 pub struct CacheBlock {
     pub data: Vec<u8>,
     pub dirty: bool,
+    pub dirty_gen: u64,
     pub first_dirty_at: Option<Instant>,
     pub last_write_at: Option<Instant>,
     pub write_hits: u32,
@@ -23,6 +24,7 @@ pub struct L1RamCache {
 
     blocks: HashMap<u64, CacheBlock>,
     dirty_set: HashSet<u64>,
+    dirty_gen_seq: u64,
     evictor: AdaptiveLruLfu,
 }
 
@@ -49,6 +51,7 @@ impl L1RamCache {
             lock_cache_content,
             blocks: HashMap::with_capacity(max_blocks.min(65536)),
             dirty_set: HashSet::new(),
+            dirty_gen_seq: 0,
             evictor: AdaptiveLruLfu::new(max_blocks),
         }
     }
@@ -119,6 +122,7 @@ impl L1RamCache {
                     CacheBlock {
                         data,
                         dirty: false,
+                        dirty_gen: 0,
                         first_dirty_at: None,
                         last_write_at: None,
                         write_hits: 0,
@@ -143,6 +147,7 @@ impl L1RamCache {
             CacheBlock {
                 data,
                 dirty: false,
+                dirty_gen: 0,
                 first_dirty_at: None,
                 last_write_at: None,
                 write_hits: 0,
@@ -175,8 +180,10 @@ impl L1RamCache {
                     }
                 }
             }
+            self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1).max(1);
             existing.data = data;
             existing.dirty = true;
+            existing.dirty_gen = self.dirty_gen_seq;
             if existing.first_dirty_at.is_none() {
                 existing.first_dirty_at = Some(now);
             }
@@ -201,11 +208,13 @@ impl L1RamCache {
             }
         }
 
+        self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1).max(1);
         self.blocks.insert(
             block_id,
             CacheBlock {
                 data,
                 dirty: true,
+                dirty_gen: self.dirty_gen_seq,
                 first_dirty_at: Some(now),
                 last_write_at: Some(now),
                 write_hits: 1,
@@ -225,27 +234,29 @@ impl L1RamCache {
         }
     }
 
-    /// 收集需要刷盘的脏块 ID 列表（支持按过期时间筛选或全部收集，并按 block_id 排序实现顺序写聚合！）
-    pub fn collect_dirty_candidates(&self, min_age_secs: Option<u64>, max_count: usize, now: Instant) -> Vec<u64> {
-        let mut ids: Vec<u64> = self
+    /// 收集需要刷盘的脏块 (block_id, dirty_gen) 列表（支持按过期时间筛选或全部收集，并按 block_id 排序实现顺序写聚合！）
+    pub fn collect_dirty_candidates(
+        &self,
+        min_age_secs: Option<u64>,
+        max_count: usize,
+        now: Instant,
+    ) -> Vec<(u64, u64)> {
+        let mut ids: Vec<(u64, u64)> = self
             .dirty_set
             .iter()
-            .copied()
-            .filter(|bid| {
+            .filter_map(|&bid| {
+                let b = self.blocks.get(&bid)?;
                 if let Some(min_age) = min_age_secs {
-                    if let Some(b) = self.blocks.get(bid) {
-                        if let Some(t) = b.first_dirty_at {
-                            return now.saturating_duration_since(t).as_secs() >= min_age;
-                        }
+                    let t = b.first_dirty_at?;
+                    if now.saturating_duration_since(t).as_secs() < min_age {
+                        return None;
                     }
-                    false
-                } else {
-                    true
                 }
+                Some((bid, b.dirty_gen))
             })
             .collect();
         // 按块号升序排序：将随机小写入合并为连续顺序写入，大幅提升 HDD 吞吐！
-        ids.sort_unstable();
+        ids.sort_unstable_by_key(|(bid, _)| *bid);
         if ids.len() > max_count {
             ids.truncate(max_count);
         }
@@ -256,8 +267,15 @@ impl L1RamCache {
         self.blocks.get(&block_id).map(|b| b.data.clone())
     }
 
-    /// 脏块成功落盘后标记干净；若启用了 Free Cache on Written 则立即释放空间
-    pub fn mark_flushed(&mut self, block_id: u64, free_on_written: bool) {
+    /// 脏块成功落盘后标记干净（严格校验 dirty_gen，防止刷盘期间前台新覆写被误清或误删！）
+    pub fn mark_flushed(&mut self, block_id: u64, expected_gen: u64, free_on_written: bool) {
+        let Some(cur_gen) = self.blocks.get(&block_id).map(|b| b.dirty_gen) else {
+            self.dirty_set.remove(&block_id);
+            return;
+        };
+        if cur_gen != expected_gen {
+            return;
+        }
         self.dirty_set.remove(&block_id);
         if free_on_written {
             self.blocks.remove(&block_id);

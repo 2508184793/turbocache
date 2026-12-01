@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="新建 / 编辑缓存任务"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="660" Height="745" ResizeMode="NoResize"
+        Width="680" Height="790" ResizeMode="CanResize" MinWidth="650" MinHeight="700"
         WindowStartupLocation="CenterOwner"
         Background="#F3F6FA">
     <Grid Margin="16">
@@ -14,6 +14,18 @@
 
         <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
             <StackPanel>
+                <!-- 场景一键预设（新建任务时显示） -->
+                <Border x:Name="PanelPresets" Style="{StaticResource CardBorder}" Margin="0,0,0,10" Background="#F0F7FF" BorderBrush="#C5DDF7">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock DockPanel.Dock="Left" Text="快捷场景预设：" FontWeight="Bold" FontSize="12.5" Foreground="#0F6CBD" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="NAS / 共享目录" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetNas_Click" ToolTip="L1=0 + L2 70/30 + 64KB + Intelligent 10s，零内存占用加速 SMB/NAS 读写"/>
+                            <Button Content="机械盘游戏原盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetGame_Click" ToolTip="原盘符接管 + L1 自适应 + L2 70/30 + 64KB，加载地图与材质飞快"/>
+                            <Button Content="高频写入工作盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetWrite_Click" ToolTip="L1=256MB + L2 50/50 + 32KB + Buffer 15s，承接大批量素材与剪辑写入"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
                 <!-- 基础设置 -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
                     <StackPanel>
@@ -91,7 +103,7 @@
                             <TextBox x:Name="TxtL1Mb" Grid.Row="0" Grid.Column="1" Text="128" ToolTip="输入 0 关闭 L1 内存缓存" TextChanged="CacheOptions_Changed" VerticalContentAlignment="Center" Margin="0,3,12,3"/>
 
                             <TextBlock Grid.Row="0" Grid.Column="2" Text="块大小：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbBlockSize" Grid.Row="0" Grid.Column="3" Margin="0,3" SelectedIndex="2">
+                            <ComboBox x:Name="CmbBlockSize" Grid.Row="0" Grid.Column="3" Margin="0,3" SelectedIndex="2" SelectionChanged="CacheOptions_Changed">
                                 <ComboBoxItem Content="4 KB" Tag="Kb4"/>
                                 <ComboBoxItem Content="8 KB" Tag="Kb8"/>
                                 <ComboBoxItem Content="16 KB (推荐)" Tag="Kb16"/>
@@ -129,20 +141,68 @@
                         </Grid>
                         <DockPanel Margin="0,5,0,0">
                             <TextBlock Width="135" Text="L2 任务容量 (MB)：" VerticalAlignment="Center"/>
-                            <TextBox x:Name="TxtL2Mb" DockPanel.Dock="Left" Width="85" VerticalContentAlignment="Center"/>
+                            <TextBox x:Name="TxtL2Mb" DockPanel.Dock="Left" Width="85" VerticalContentAlignment="Center" TextChanged="CacheOptions_Changed"/>
                             <TextBlock x:Name="TxtL2CapacityHint" Margin="10,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#5A6B82"/>
                         </DockPanel>
-                        <DockPanel Margin="0,6,0,0">
-                            <TextBlock Width="135" Text="L2 读写空间分配：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbL2ReadRatio" SelectionChanged="CacheOptions_Changed" SelectedIndex="0">
-                                <ComboBoxItem Content="100% 仅读（无 L2 写缓存）" Tag="100"/>
-                                <ComboBoxItem Content="70% 读 / 30% 写（推荐，L1=0 也可开启写缓存）" Tag="70"/>
-                                <ComboBoxItem Content="50% 读 / 50% 写（读写均衡）" Tag="50"/>
-                                <ComboBoxItem Content="20% 读 / 80% 写（大文件写入优先）" Tag="20"/>
-                                <ComboBoxItem Content="0% 读 / 100% 写（纯 L2 SSD 写缓存）" Tag="0"/>
-                            </ComboBox>
-                        </DockPanel>
-                        <TextBlock Text="L1 填 0 可关闭内存缓存；将 L2 读写分配选为「70% 读 / 30% 写」等模式后，无需 L1 内存也能用本地 SSD 承接突发写入并后台刷回 NAS/机械盘！" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
+
+                        <!-- L1 读写空间分配（自动共享 / 滑块 + 手动输入） -->
+                        <Border x:Name="BoxL1Ratio" Background="#F7FAFE" BorderBrush="#E2EBF5" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="0,7,0,0">
+                            <StackPanel>
+                                <DockPanel LastChildFill="True">
+                                    <TextBlock DockPanel.Dock="Left" Width="125" Text="L1 读写空间分配：" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#2C3E50"/>
+                                    <CheckBox x:Name="ChkL1AutoRatio" DockPanel.Dock="Left" Content="自动动态共享" IsChecked="True" VerticalAlignment="Center" Checked="L1RatioMode_Changed" Unchecked="L1RatioMode_Changed"/>
+                                    <TextBlock x:Name="TxtL1RatioSummary" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="11.5" Foreground="#0F6CBD"/>
+                                </DockPanel>
+                                <DockPanel x:Name="PanelL1CustomRatio" Margin="0,5,0,0" Visibility="Collapsed" LastChildFill="True">
+                                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                        <TextBlock Text="读" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                                        <TextBox x:Name="TxtL1ReadPct" Width="36" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1ReadPct_TextChanged"/>
+                                        <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                                    </StackPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                        <TextBlock Text="写" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                                        <TextBox x:Name="TxtL1WritePct" Width="36" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1WritePct_TextChanged"/>
+                                        <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                                    </StackPanel>
+                                    <Slider x:Name="SldL1ReadRatio" Minimum="0" Maximum="100" Value="70" TickFrequency="5" VerticalAlignment="Center" ValueChanged="SldL1ReadRatio_ValueChanged"/>
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- L2 读写空间分配（自动共享 + 滑块 + 手动输入 + 快捷预设） -->
+                        <Border x:Name="BoxL2Ratio" Background="#F7FAFE" BorderBrush="#E2EBF5" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="0,6,0,0">
+                            <StackPanel>
+                                <DockPanel LastChildFill="True">
+                                    <TextBlock DockPanel.Dock="Left" Width="125" Text="L2 读写空间分配：" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#2C3E50"/>
+                                    <CheckBox x:Name="ChkL2AutoRatio" DockPanel.Dock="Left" Content="自动动态共享 (推荐)" IsChecked="True" VerticalAlignment="Center" Checked="L2RatioMode_Changed" Unchecked="L2RatioMode_Changed"/>
+                                    <TextBlock x:Name="TxtL2RatioSummary" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="11.5" Foreground="#0F6CBD"/>
+                                </DockPanel>
+                                <DockPanel x:Name="PanelL2CustomRatio" Margin="0,6,0,0" LastChildFill="True">
+                                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                        <TextBlock Text="读" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                                        <TextBox x:Name="TxtL2ReadPct" Width="38" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2ReadPct_TextChanged"/>
+                                        <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                                    </StackPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                        <TextBlock Text="写" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                                        <TextBox x:Name="TxtL2WritePct" Width="38" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2WritePct_TextChanged"/>
+                                        <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                                    </StackPanel>
+                                    <Slider x:Name="SldL2ReadRatio" Minimum="0" Maximum="100" Value="70" TickFrequency="5" VerticalAlignment="Center" ValueChanged="SldL2ReadRatio_ValueChanged"/>
+                                </DockPanel>
+                                <WrapPanel Margin="0,6,0,0">
+                                    <TextBlock Text="快捷比例：" FontSize="11" Foreground="#5A6B82" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <Button Content="自动共享" Tag="Auto" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,4,0" Click="BtnL2RatioPreset_Click"/>
+                                    <Button Content="100% 仅读" Tag="100" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,4,0" Click="BtnL2RatioPreset_Click"/>
+                                    <Button Content="70读 / 30写" Tag="70" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,4,0" Click="BtnL2RatioPreset_Click"/>
+                                    <Button Content="50读 / 50写" Tag="50" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,4,0" Click="BtnL2RatioPreset_Click"/>
+                                    <Button Content="20读 / 80写" Tag="20" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,4,0" Click="BtnL2RatioPreset_Click"/>
+                                    <Button Content="100% 仅写" Tag="0" Style="{StaticResource ToolbarBtn}" FontSize="11" Padding="7,2" Margin="0,0,0,0" Click="BtnL2RatioPreset_Click"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock x:Name="TxtMetaRamHint" Margin="0,6,0,0" FontSize="11.5" TextWrapping="Wrap" Foreground="#5A6B82"/>
+                        <TextBlock Text="提示：选择「自动动态共享」时，读与写按需共享全部缓存空间（写突发自动腾挪、刷盘后读缓存自然回收）；也可取消勾选后拖动滑块或手动输入任意读/写百分比。" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
                     </StackPanel>
                 </Border>
 

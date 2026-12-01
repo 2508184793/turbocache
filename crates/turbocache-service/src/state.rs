@@ -1047,6 +1047,55 @@ impl AppState {
         }
     }
 
+    pub fn dirty_summary(&self) -> (u64, u64, u64, usize) {
+        let g = self.tasks.lock().unwrap();
+        let mut l1_total = 0u64;
+        let mut l2_total = 0u64;
+        let mut dirty_tasks = 0usize;
+        for task in g.values() {
+            let m = task.current_metrics();
+            l1_total = l1_total.saturating_add(m.l1_dirty_bytes);
+            l2_total = l2_total.saturating_add(m.l2_dirty_bytes);
+            if m.l1_dirty_bytes > 0 || m.l2_dirty_bytes > 0 {
+                dirty_tasks += 1;
+            }
+        }
+        (l1_total.saturating_add(l2_total), l1_total, l2_total, dirty_tasks)
+    }
+
+    /// 一次性将所有缓存任务（或仅启用了睡眠刷盘的任务）脏数据安全刷回物理盘
+    pub fn flush_all_tasks(&self, sleep_only: bool) -> Result<usize, String> {
+        let targets: Vec<(String, Arc<CacheEngine>)> = {
+            let g = self.tasks.lock().unwrap();
+            g.iter()
+                .filter_map(|(id, t)| {
+                    #[cfg(windows)]
+                    if t.is_kernel_native() {
+                        return None;
+                    }
+                    let cfg = t.engine.config();
+                    if sleep_only && !cfg.defer_write.flush_on_sleep {
+                        return None;
+                    }
+                    Some((id.clone(), Arc::clone(&t.engine)))
+                })
+                .collect()
+        };
+        let mut total_flushed = 0usize;
+        let mut errors = Vec::new();
+        for (id, engine) in targets {
+            match engine.flush_all() {
+                Ok(n) => total_flushed += n,
+                Err(e) => errors.push(format!("{id}: {e}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(total_flushed)
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     pub fn shutdown_all(&self) {
         let _change = self.config_change.lock().unwrap();
         let mut g = self.tasks.lock().unwrap();
@@ -1189,7 +1238,7 @@ mod tests {
                 l2_enabled: true,
                 l2_storage_path: Some(orig_path),
                 l2_size_mb: 16,
-                l2_read_ratio_percent: 100,
+                l2_read_ratio_percent: Some(100),
                 l2_gather_interval: GatherInterval::Fast,
                 l2_trim_enabled: true,
                 defer_write: DeferWriteConfig {

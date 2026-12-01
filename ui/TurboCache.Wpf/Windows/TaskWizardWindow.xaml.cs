@@ -15,6 +15,7 @@ namespace TurboCache.Wpf.Windows
         private readonly SystemInfo _sysInfo;
         private readonly CacheTaskConfig _editing;
         private readonly bool _initialized;
+        private bool _syncingRatio;
         public CacheTaskConfig ResultConfig { get; private set; }
 
         public TaskWizardWindow(ApiClient api, SystemInfo sysInfo, List<L2StorageVolume> l2Volumes, CacheTaskConfig editing)
@@ -70,7 +71,8 @@ namespace TurboCache.Wpf.Windows
                 SelectByTag(CmbBlockSize, _editing.block_size);
                 SelectByTag(CmbStrategy, _editing.strategy);
                 ChkL2Enabled.IsChecked = _editing.l2_enabled;
-                SelectByTag(CmbL2ReadRatio, _editing.l2_read_ratio_percent.ToString());
+                ApplyL1RatioUi(_editing.l1_read_ratio_percent);
+                ApplyL2RatioUi(_editing.l2_read_ratio_percent);
                 SelectByTag(CmbGather, _editing.l2_gather_interval);
                 ChkL2Trim.IsChecked = _editing.l2_trim_enabled;
                 if (_editing.defer_write != null)
@@ -91,10 +93,13 @@ namespace TurboCache.Wpf.Windows
                 CmbVolumePicker.IsEnabled = false;
                 TxtTargetPath.IsEnabled = false;
                 BtnBrowseTarget.IsEnabled = false;
+                PanelPresets.Visibility = Visibility.Collapsed;
             }
             else
             {
                 TxtName.Text = $"高速缓存任务 #{DateTime.Now:HHmm}";
+                ApplyL1RatioUi(null);
+                ApplyL2RatioUi(null);
             }
 
             _initialized = true;
@@ -179,13 +184,200 @@ namespace TurboCache.Wpf.Windows
             if (_initialized) UpdateCacheOptions();
         }
 
-        private int SelectedL2ReadRatio
+        private int? SelectedL1ReadRatio
         {
             get
             {
-                var tag = (CmbL2ReadRatio.SelectedItem as ComboBoxItem)?.Tag?.ToString();
-                return int.TryParse(tag, out int r) ? r : 100;
+                if (ChkL1AutoRatio.IsChecked == true) return null;
+                return Math.Max(0, Math.Min(100, (int)Math.Round(SldL1ReadRatio.Value)));
             }
+        }
+
+        private int? SelectedL2ReadRatio
+        {
+            get
+            {
+                if (ChkL2AutoRatio.IsChecked == true) return null;
+                return Math.Max(0, Math.Min(100, (int)Math.Round(SldL2ReadRatio.Value)));
+            }
+        }
+
+        private void ApplyL1RatioUi(int? readRatio)
+        {
+            _syncingRatio = true;
+            try
+            {
+                bool isAuto = !readRatio.HasValue;
+                ChkL1AutoRatio.IsChecked = isAuto;
+                int r = Math.Max(0, Math.Min(100, readRatio ?? 70));
+                SldL1ReadRatio.Value = r;
+                TxtL1ReadPct.Text = r.ToString();
+                TxtL1WritePct.Text = (100 - r).ToString();
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+        }
+
+        private void ApplyL2RatioUi(int? readRatio)
+        {
+            _syncingRatio = true;
+            try
+            {
+                bool isAuto = !readRatio.HasValue;
+                ChkL2AutoRatio.IsChecked = isAuto;
+                int r = Math.Max(0, Math.Min(100, readRatio ?? 70));
+                SldL2ReadRatio.Value = r;
+                TxtL2ReadPct.Text = r.ToString();
+                TxtL2WritePct.Text = (100 - r).ToString();
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+        }
+
+        private void L1RatioMode_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            UpdateCacheOptions();
+        }
+
+        private void L2RatioMode_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            UpdateCacheOptions();
+        }
+
+        private void SldL1ReadRatio_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            _syncingRatio = true;
+            try
+            {
+                int r = Math.Max(0, Math.Min(100, (int)Math.Round(SldL1ReadRatio.Value)));
+                TxtL1ReadPct.Text = r.ToString();
+                TxtL1WritePct.Text = (100 - r).ToString();
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+            UpdateCacheOptions();
+        }
+
+        private void TxtL1ReadPct_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            if (int.TryParse(TxtL1ReadPct.Text.Trim(), out int r))
+            {
+                r = Math.Max(0, Math.Min(100, r));
+                _syncingRatio = true;
+                try
+                {
+                    SldL1ReadRatio.Value = r;
+                    TxtL1WritePct.Text = (100 - r).ToString();
+                }
+                finally
+                {
+                    _syncingRatio = false;
+                }
+                UpdateCacheOptions();
+            }
+        }
+
+        private void TxtL1WritePct_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            if (int.TryParse(TxtL1WritePct.Text.Trim(), out int w))
+            {
+                w = Math.Max(0, Math.Min(100, w));
+                int r = 100 - w;
+                _syncingRatio = true;
+                try
+                {
+                    SldL1ReadRatio.Value = r;
+                    TxtL1ReadPct.Text = r.ToString();
+                }
+                finally
+                {
+                    _syncingRatio = false;
+                }
+                UpdateCacheOptions();
+            }
+        }
+
+        private void SldL2ReadRatio_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            _syncingRatio = true;
+            try
+            {
+                int r = Math.Max(0, Math.Min(100, (int)Math.Round(SldL2ReadRatio.Value)));
+                TxtL2ReadPct.Text = r.ToString();
+                TxtL2WritePct.Text = (100 - r).ToString();
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+            UpdateCacheOptions();
+        }
+
+        private void TxtL2ReadPct_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            if (int.TryParse(TxtL2ReadPct.Text.Trim(), out int r))
+            {
+                r = Math.Max(0, Math.Min(100, r));
+                _syncingRatio = true;
+                try
+                {
+                    SldL2ReadRatio.Value = r;
+                    TxtL2WritePct.Text = (100 - r).ToString();
+                }
+                finally
+                {
+                    _syncingRatio = false;
+                }
+                UpdateCacheOptions();
+            }
+        }
+
+        private void TxtL2WritePct_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            if (int.TryParse(TxtL2WritePct.Text.Trim(), out int w))
+            {
+                w = Math.Max(0, Math.Min(100, w));
+                int r = 100 - w;
+                _syncingRatio = true;
+                try
+                {
+                    SldL2ReadRatio.Value = r;
+                    TxtL2ReadPct.Text = r.ToString();
+                }
+                finally
+                {
+                    _syncingRatio = false;
+                }
+                UpdateCacheOptions();
+            }
+        }
+
+        private void BtnL2RatioPreset_Click(object sender, RoutedEventArgs e)
+        {
+            var tag = (sender as Button)?.Tag?.ToString();
+            if (string.Equals(tag, "Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyL2RatioUi(null);
+            }
+            else if (int.TryParse(tag, out int r))
+            {
+                ApplyL2RatioUi(r);
+            }
+            UpdateCacheOptions();
         }
 
         private void UpdateCacheOptions()
@@ -196,17 +388,67 @@ namespace TurboCache.Wpf.Windows
             ChkL2Enabled.IsEnabled = true;
             var useL2 = ChkL2Enabled.IsChecked == true;
             CmbL2Volume.IsEnabled = useL2;
-            CmbL2ReadRatio.IsEnabled = useL2;
             CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
             TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
                 ? $"存储容量上限 {SelectedL2.size_mb} MB"
                 : "选择可用存储，或先在「管理 L2」中创建。";
-            var hasL1 = long.TryParse(TxtL1Mb.Text, out long mb) && mb > 0;
-            var hasL2Write = useL2 && SelectedL2ReadRatio < 100;
+
+            long l1Mb = long.TryParse(TxtL1Mb.Text, out long mb1) && mb1 > 0 ? mb1 : 0;
+            long l2Mb = useL2 && long.TryParse(TxtL2Mb.Text, out long mb2) && mb2 > 0 ? mb2 : 0;
+            bool hasL1 = l1Mb > 0;
+
+            // L1 读写分配区域状态
+            BoxL1Ratio.IsEnabled = hasL1;
+            BoxL1Ratio.Opacity = hasL1 ? 1.0 : 0.55;
+            bool l1Auto = ChkL1AutoRatio.IsChecked == true;
+            PanelL1CustomRatio.Visibility = (hasL1 && !l1Auto) ? Visibility.Visible : Visibility.Collapsed;
+            if (!hasL1)
+            {
+                TxtL1RatioSummary.Text = "L1 已关闭";
+            }
+            else if (l1Auto)
+            {
+                TxtL1RatioSummary.Text = $"动态共享 {l1Mb:N0} MB";
+            }
+            else
+            {
+                int r1 = SelectedL1ReadRatio ?? 70;
+                long r1Mb = (l1Mb * r1) / 100;
+                long w1Mb = l1Mb - r1Mb;
+                TxtL1RatioSummary.Text = $"读 {r1Mb:N0} MB ({r1}%) / 写 {w1Mb:N0} MB ({100 - r1}%)";
+            }
+
+            // L2 读写分配区域状态
+            BoxL2Ratio.IsEnabled = useL2;
+            BoxL2Ratio.Opacity = useL2 ? 1.0 : 0.55;
+            bool l2Auto = ChkL2AutoRatio.IsChecked == true;
+            PanelL2CustomRatio.IsEnabled = useL2 && !l2Auto;
+            PanelL2CustomRatio.Opacity = (useL2 && !l2Auto) ? 1.0 : 0.5;
+            if (!useL2)
+            {
+                TxtL2RatioSummary.Text = "L2 已关闭";
+            }
+            else if (l2Auto)
+            {
+                TxtL2RatioSummary.Text = l2Mb > 0
+                    ? $"读写动态共享全部 {l2Mb:N0} MB"
+                    : "读写动态共享全部 L2";
+            }
+            else
+            {
+                int r2 = SelectedL2ReadRatio ?? 70;
+                long r2Mb = (l2Mb * r2) / 100;
+                long w2Mb = l2Mb - r2Mb;
+                TxtL2RatioSummary.Text = l2Mb > 0
+                    ? $"读 {r2Mb:N0} MB ({r2}%) / 写 {w2Mb:N0} MB ({100 - r2}%)"
+                    : $"读 {r2}% / 写 {100 - r2}%";
+            }
+
+            var hasL1Write = hasL1 && SelectedL1ReadRatio != 100;
+            var hasL2Write = useL2 && SelectedL2ReadRatio != 100;
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString();
-            bool canDefer = strategy != "ReadOnly"
-                && ((hasL1 && _editing?.l1_read_ratio_percent != 100) || hasL2Write);
+            bool canDefer = strategy != "ReadOnly" && (hasL1Write || hasL2Write);
             bool wasDeferDisabled = !ChkDeferEnabled.IsEnabled;
             ChkDeferEnabled.IsEnabled = canDefer;
             if (canDefer && wasDeferDisabled && ChkDeferEnabled.IsChecked != true)
@@ -214,6 +456,129 @@ namespace TurboCache.Wpf.Windows
                 ChkDeferEnabled.IsChecked = true;
             }
             ChkPrefetch.IsEnabled = ChkLockCache.IsEnabled = hasL1;
+            UpdateMetaRamHint();
+        }
+
+        private int SelectedBlockSizeKb()
+        {
+            var tag = (CmbBlockSize.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Kb16";
+            switch (tag)
+            {
+                case "Kb4": return 4;
+                case "Kb8": return 8;
+                case "Kb16": return 16;
+                case "Kb32": return 32;
+                case "Kb64": return 64;
+                case "Kb128": return 128;
+                case "Kb256": return 256;
+                case "Kb512": return 512;
+                default: return 16;
+            }
+        }
+
+        private void UpdateMetaRamHint()
+        {
+            if (TxtMetaRamHint == null) return;
+            long l1Mb = long.TryParse(TxtL1Mb.Text, out long v1) && v1 > 0 ? v1 : 0;
+            bool useL2 = ChkL2Enabled.IsChecked == true;
+            long l2Mb = useL2 && long.TryParse(TxtL2Mb.Text, out long v2) && v2 > 0 ? v2 : 0;
+            int blkKb = SelectedBlockSizeKb();
+            long totalBlocks = ((l1Mb + l2Mb) * 1024L) / Math.Max(4, blkKb);
+            // u32 槽位索引 + SLRU 节点估算约 64 字节/块
+            double metaMb = (totalBlocks * 64.0) / (1024.0 * 1024.0);
+
+            if (useL2 && l2Mb >= 16384 && blkKb <= 8)
+            {
+                TxtMetaRamHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(180, 83, 9));
+                TxtMetaRamHint.Text = $"⚠ 当前配置将产生约 {totalBlocks / 10000.0:F1} 万条索引（预计元数据内存 ~{metaMb:F0} MB）。大容量 L2 建议改用 32 KB ~ 64 KB 块，可大幅降低内存占用并提升顺序读写速度！";
+            }
+            else if (totalBlocks > 0)
+            {
+                TxtMetaRamHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(16, 137, 62));
+                TxtMetaRamHint.Text = $"预计索引条目：{totalBlocks:N0} 块，元数据内存开销约 {metaMb:F1} MB（已启用紧凑 u32 索引优化）。";
+            }
+            else
+            {
+                TxtMetaRamHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(90, 107, 130));
+                TxtMetaRamHint.Text = "";
+            }
+        }
+
+        private void SelectFirstAvailableL2()
+        {
+            if (SelectedL2 != null) return;
+            foreach (ComboBoxItem item in CmbL2Volume.Items)
+            {
+                if (item.IsEnabled && item.Tag is L2StorageVolume)
+                {
+                    CmbL2Volume.SelectedItem = item;
+                    break;
+                }
+            }
+        }
+
+        private void BtnPresetNas_Click(object sender, RoutedEventArgs e)
+        {
+            TxtName.Text = "NAS 共享目录加速";
+            SelectByTag(CmbBackendType, "DirectoryProxy");
+            TxtL1Mb.Text = "0";
+            SelectByTag(CmbBlockSize, "Kb64");
+            SelectByTag(CmbStrategy, "ReadWrite");
+            ChkL2Enabled.IsChecked = true;
+            SelectFirstAvailableL2();
+            ApplyL1RatioUi(null);
+            ApplyL2RatioUi(null);
+            SelectByTag(CmbGather, "Fastest");
+            ChkL2Trim.IsChecked = true;
+            ChkDeferEnabled.IsChecked = true;
+            SelectByTag(CmbDeferMode, "Intelligent");
+            TxtLatencySecs.Text = "10";
+            ChkFlushSleep.IsChecked = true;
+            UpdateTargetUiByMode();
+            UpdateCacheOptions();
+        }
+
+        private void BtnPresetGame_Click(object sender, RoutedEventArgs e)
+        {
+            TxtName.Text = "机械盘游戏原盘加速";
+            SelectByTag(CmbBackendType, "WindowsVolume");
+            long recL1 = (_sysInfo != null && _sysInfo.total_ram_bytes >= 16L * 1073741824L) ? 512 : 256;
+            TxtL1Mb.Text = recL1.ToString();
+            SelectByTag(CmbBlockSize, "Kb64");
+            SelectByTag(CmbStrategy, "ReadWrite");
+            ChkL2Enabled.IsChecked = true;
+            SelectFirstAvailableL2();
+            ApplyL1RatioUi(null);
+            ApplyL2RatioUi(null);
+            SelectByTag(CmbGather, "Fast");
+            ChkL2Trim.IsChecked = true;
+            ChkDeferEnabled.IsChecked = true;
+            SelectByTag(CmbDeferMode, "Intelligent");
+            TxtLatencySecs.Text = "10";
+            ChkPrefetch.IsChecked = true;
+            ChkFlushSleep.IsChecked = true;
+            UpdateTargetUiByMode();
+            UpdateCacheOptions();
+        }
+
+        private void BtnPresetWrite_Click(object sender, RoutedEventArgs e)
+        {
+            TxtName.Text = "高频写入工作盘";
+            TxtL1Mb.Text = "256";
+            SelectByTag(CmbBlockSize, "Kb32");
+            SelectByTag(CmbStrategy, "ReadWrite");
+            ChkL2Enabled.IsChecked = true;
+            SelectFirstAvailableL2();
+            ApplyL1RatioUi(50);
+            ApplyL2RatioUi(50);
+            SelectByTag(CmbGather, "Instant");
+            ChkL2Trim.IsChecked = true;
+            ChkDeferEnabled.IsChecked = true;
+            SelectByTag(CmbDeferMode, "Buffer");
+            TxtLatencySecs.Text = "15";
+            ChkFlushSleep.IsChecked = true;
+            UpdateTargetUiByMode();
+            UpdateCacheOptions();
         }
 
         private void CmbBackendType_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -351,15 +716,16 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ReadWrite";
-            int l2ReadRatio = l2Enabled ? SelectedL2ReadRatio : 100;
+            int? l1ReadRatio = l1Mb > 0 ? SelectedL1ReadRatio : null;
+            int? l2ReadRatio = l2Enabled ? SelectedL2ReadRatio : 100;
             if (l1Mb == 0 && !l2Enabled)
             {
                 MessageBox.Show("L1 内存缓存和 L2 SSD 缓存不能同时关闭。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            if (l1Mb == 0 && strategy == "WriteOnly" && l2ReadRatio >= 100)
+            if (l1Mb == 0 && strategy == "WriteOnly" && l2ReadRatio == 100)
             {
-                MessageBox.Show("纯 L2 仅写模式请将「L2 读写空间分配」设为包含写缓存（如 0% 读 / 100% 写 或 70% 读 / 30% 写）。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("纯 L2 仅写模式请将「L2 读写空间分配」设为「自动动态共享」或读占比小于 100%。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -422,7 +788,7 @@ namespace TurboCache.Wpf.Windows
                 block_size = (CmbBlockSize.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Kb16",
                 strategy = strategy,
                 l1_size_mb = l1Mb,
-                l1_read_ratio_percent = _editing?.l1_read_ratio_percent,
+                l1_read_ratio_percent = l1ReadRatio,
                 l2_enabled = l2Enabled,
                 l2_storage_path = l2Enabled ? chosenL2.path : null,
                 l2_size_mb = l2Mb,

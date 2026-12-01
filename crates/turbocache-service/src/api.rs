@@ -254,7 +254,29 @@ fn route(
         };
     }
 
-    // 5. 优雅关闭服务
+    // 5. 全量刷盘、脏数据汇总与优雅关闭服务
+    if method == "GET" && path == "/api/dirty-summary" {
+        let (total, l1, l2, dirty_tasks) = state.dirty_summary();
+        return (
+            200,
+            json!({
+                "total_dirty_bytes": total,
+                "l1_dirty_bytes": l1,
+                "l2_dirty_bytes": l2,
+                "dirty_tasks": dirty_tasks
+            }),
+        );
+    }
+    if method == "POST" && path == "/api/flush-all" {
+        let sleep_only = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("sleep_only").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        return match state.flush_all_tasks(sleep_only) {
+            Ok(blocks) => (200, json!({ "ok": true, "flushed_blocks": blocks })),
+            Err(e) => (500, json!({ "ok": false, "error": e })),
+        };
+    }
     if method == "POST" && path == "/api/shutdown" {
         shutdown_flag.store(true, Ordering::Relaxed);
         return (200, json!({ "ok": true, "message": "已收到退出指令，正在安全刷盘并卸载加速盘" }));

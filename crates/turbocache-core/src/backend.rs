@@ -10,9 +10,17 @@ pub trait BlockBackend: Send + Sync {
         true
     }
     fn total_bytes(&self) -> u64;
+    /// 返回包含 `offset` 的当前文件/卷的有效可读末尾偏移（避免顺序预读越过小文件 EOF 缓存无效零块）
+    fn readable_end_for_offset(&self, _offset: u64) -> u64 {
+        self.total_bytes()
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     fn flush(&self) -> io::Result<()>;
+    /// 将仅涉及元数据（如延迟 0 字节截断、延迟时间戳/属性）的待落盘项异步同步到底层盘
+    fn sync_pending_metadata(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn trim(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }

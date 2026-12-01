@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// 与 PrimoCache 一致的原子实时性能计数器
 #[derive(Debug, Default)]
@@ -23,7 +24,10 @@ pub struct CacheMetrics {
 
     pub l2_written_bytes: AtomicU64,
     pub prefetched_blocks: AtomicU64,
+    pub readahead_blocks: AtomicU64,
     pub trim_discarded_blocks: AtomicU64,
+    pub flush_error_count: AtomicU64,
+    pub last_flush_error: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,7 +51,13 @@ pub struct MetricsSnapshot {
 
     pub l2_written_bytes: u64,
     pub prefetched_blocks: u64,
+    #[serde(default)]
+    pub readahead_blocks: u64,
     pub trim_discarded_blocks: u64,
+    #[serde(default)]
+    pub flush_error_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_flush_error: Option<String>,
 
     // 当前实时容量状态
     pub l1_capacity_bytes: u64,
@@ -85,7 +95,21 @@ impl CacheMetrics {
         self.write_ops.store(0, Ordering::Relaxed);
         self.l2_written_bytes.store(0, Ordering::Relaxed);
         self.prefetched_blocks.store(0, Ordering::Relaxed);
+        self.readahead_blocks.store(0, Ordering::Relaxed);
         self.trim_discarded_blocks.store(0, Ordering::Relaxed);
+        self.flush_error_count.store(0, Ordering::Relaxed);
+        *self.last_flush_error.lock().unwrap() = None;
+    }
+
+    pub fn record_flush_error(&self, err: String) {
+        self.flush_error_count.fetch_add(1, Ordering::Relaxed);
+        *self.last_flush_error.lock().unwrap() = Some(err);
+    }
+
+    pub fn clear_flush_error(&self) {
+        if self.flush_error_count.swap(0, Ordering::Relaxed) > 0 {
+            *self.last_flush_error.lock().unwrap() = None;
+        }
     }
 
     pub fn snapshot(
@@ -142,7 +166,10 @@ impl CacheMetrics {
 
             l2_written_bytes: self.l2_written_bytes.load(Ordering::Relaxed),
             prefetched_blocks: self.prefetched_blocks.load(Ordering::Relaxed),
+            readahead_blocks: self.readahead_blocks.load(Ordering::Relaxed),
             trim_discarded_blocks: self.trim_discarded_blocks.load(Ordering::Relaxed),
+            flush_error_count: self.flush_error_count.load(Ordering::Relaxed),
+            last_flush_error: self.last_flush_error.lock().unwrap().clone(),
 
             l1_capacity_bytes: l1_cap,
             l1_used_bytes: l1_used,
