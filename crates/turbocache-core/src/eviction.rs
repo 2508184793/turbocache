@@ -25,6 +25,7 @@ struct MetaEntry {
 pub struct AdaptiveLruLfu {
     capacity: usize,
     protected_limit: usize,
+    protected_count: usize,
     tick: u64,
     aging_interval: u64,
     entries: HashMap<u64, MetaEntry>,
@@ -39,6 +40,7 @@ impl AdaptiveLruLfu {
         Self {
             capacity,
             protected_limit,
+            protected_count: 0,
             tick: 0,
             aging_interval,
             entries: HashMap::with_capacity(capacity.min(65536)),
@@ -69,6 +71,7 @@ impl AdaptiveLruLfu {
             entry.last_tick = self.tick;
             if entry.segment == Segment::Probation && entry.freq >= 2 {
                 entry.segment = Segment::Protected;
+                self.protected_count += 1;
                 self.protected.push_back(block_id);
                 self.rebalance_protected();
             } else if entry.segment == Segment::Protected {
@@ -103,13 +106,18 @@ impl AdaptiveLruLfu {
     }
 
     pub fn remove(&mut self, block_id: u64) {
-        self.entries.remove(&block_id);
+        if let Some(meta) = self.entries.remove(&block_id) {
+            if meta.segment == Segment::Protected {
+                self.protected_count = self.protected_count.saturating_sub(1);
+            }
+        }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
         self.probation.clear();
         self.protected.clear();
+        self.protected_count = 0;
         self.tick = 0;
     }
 
@@ -199,7 +207,11 @@ impl AdaptiveLruLfu {
             self.protected.push_back(bid);
         }
         if let Some((victim, _, _)) = prot_best {
-            self.entries.remove(&victim);
+            if let Some(meta) = self.entries.remove(&victim) {
+                if meta.segment == Segment::Protected {
+                    self.protected_count = self.protected_count.saturating_sub(1);
+                }
+            }
             return Some(victim);
         }
 
@@ -214,7 +226,11 @@ impl AdaptiveLruLfu {
             .map(|(&bid, _)| bid);
 
         if let Some(victim) = fallback {
-            self.entries.remove(&victim);
+            if let Some(meta) = self.entries.remove(&victim) {
+                if meta.segment == Segment::Protected {
+                    self.protected_count = self.protected_count.saturating_sub(1);
+                }
+            }
         }
         fallback
     }
@@ -234,12 +250,7 @@ impl AdaptiveLruLfu {
     }
 
     fn rebalance_protected(&mut self) {
-        let mut prot_count = self
-            .entries
-            .values()
-            .filter(|e| e.segment == Segment::Protected)
-            .count();
-        while prot_count > self.protected_limit {
+        while self.protected_count > self.protected_limit {
             let Some(bid) = self.protected.pop_front() else {
                 break;
             };
@@ -247,7 +258,7 @@ impl AdaptiveLruLfu {
                 if meta.segment == Segment::Protected {
                     meta.segment = Segment::Probation;
                     self.probation.push_back(bid);
-                    prot_count -= 1;
+                    self.protected_count = self.protected_count.saturating_sub(1);
                 }
             }
         }

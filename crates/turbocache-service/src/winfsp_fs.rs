@@ -4,7 +4,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::io::{self, Seek, SeekFrom, Write};
     use std::mem::{size_of, transmute};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
@@ -414,43 +414,30 @@ mod imp {
 
     struct HandlePool {
         max_handles: usize,
-        entries: Vec<(u32, File)>,
+        entries: Vec<(u32, Arc<File>)>,
     }
 
     impl HandlePool {
         fn new(max_handles: usize) -> Self {
             Self {
                 max_handles,
-                entries: Vec::new(),
+                entries: Vec::with_capacity(max_handles),
             }
         }
 
-        fn read_from_slot(&mut self, slot_id: u32, path: &Path, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            let pos = self.entries.iter().position(|(id, _)| *id == slot_id);
-            let file = if let Some(idx) = pos {
+        fn get_or_open(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
+            if let Some(idx) = self.entries.iter().position(|(id, _)| *id == slot_id) {
                 let entry = self.entries.remove(idx);
+                let arc = Arc::clone(&entry.1);
                 self.entries.push(entry);
-                &mut self.entries.last_mut().unwrap().1
-            } else {
-                let f = File::open(path)?;
-                if self.entries.len() >= self.max_handles {
-                    self.entries.remove(0);
-                }
-                self.entries.push((slot_id, f));
-                &mut self.entries.last_mut().unwrap().1
-            };
-
-            file.seek(SeekFrom::Start(offset))?;
-            let mut total = 0usize;
-            while total < buf.len() {
-                let n = file.read(&mut buf[total..])?;
-                if n == 0 {
-                    buf[total..].fill(0);
-                    break;
-                }
-                total += n;
+                return Ok(arc);
             }
-            Ok(())
+            let f = Arc::new(File::open(path)?);
+            if self.entries.len() >= self.max_handles {
+                self.entries.remove(0);
+            }
+            self.entries.push((slot_id, Arc::clone(&f)));
+            Ok(f)
         }
 
         fn evict_slot(&mut self, slot_id: u32) {
@@ -462,11 +449,27 @@ mod imp {
         }
     }
 
+    fn seek_read_padded(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = file.seek_read(&mut buf[total..], offset)?;
+            if n == 0 {
+                buf[total..].fill(0);
+                break;
+            }
+            total += n;
+            offset += n as u64;
+        }
+        Ok(())
+    }
+
     pub struct VirtualFileSpaceBackend {
         slot_table_path: PathBuf,
         registry: RwLock<SlotRegistry>,
         read_pool: Mutex<HandlePool>,
         dirty_table: AtomicBool,
+        last_slot_save: Mutex<std::time::Instant>,
     }
 
     impl VirtualFileSpaceBackend {
@@ -505,8 +508,9 @@ mod imp {
             Self {
                 slot_table_path,
                 registry: RwLock::new(reg),
-                read_pool: Mutex::new(HandlePool::new(24)),
+                read_pool: Mutex::new(HandlePool::new(128)),
                 dirty_table: AtomicBool::new(false),
+                last_slot_save: Mutex::new(std::time::Instant::now()),
             }
         }
 
@@ -591,9 +595,30 @@ mod imp {
             self.read_pool.lock().unwrap().clear();
         }
 
+        pub fn save_slot_table_throttled(&self) {
+            if !self.dirty_table.load(Ordering::Relaxed) {
+                return;
+            }
+            let should_save = {
+                let mut last = self.last_slot_save.lock().unwrap();
+                if last.elapsed().as_secs() >= 5 {
+                    *last = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_save {
+                self.save_slot_table();
+            }
+        }
+
         pub fn save_slot_table(&self) {
             if !self.dirty_table.swap(false, Ordering::Relaxed) {
                 return;
+            }
+            if let Ok(mut last) = self.last_slot_save.lock() {
+                *last = std::time::Instant::now();
             }
             let reg = self.registry.read().unwrap();
             let slots: Vec<PersistedSlot> = reg
@@ -643,11 +668,11 @@ mod imp {
                 }
             };
 
-            let mut pool = self.read_pool.lock().unwrap();
-            if let Err(err) = pool.read_from_slot(slot_id, &path, file_off, buf) {
-                pool.evict_slot(slot_id);
-                pool.read_from_slot(slot_id, &path, file_off, buf)
-                    .map_err(|_| err)?;
+            let file = self.read_pool.lock().unwrap().get_or_open(slot_id, &path)?;
+            if let Err(err) = seek_read_padded(&file, file_off, buf) {
+                self.read_pool.lock().unwrap().evict_slot(slot_id);
+                let fresh = self.read_pool.lock().unwrap().get_or_open(slot_id, &path)?;
+                seek_read_padded(&fresh, file_off, buf).map_err(|_| err)?;
             }
             Ok(())
         }
@@ -963,7 +988,7 @@ mod imp {
             let handle = Box::from_raw(ctx as *mut OpenHandle);
             drop(handle);
         }
-        fs_state(fs).backend.save_slot_table();
+        fs_state(fs).backend.save_slot_table_throttled();
     }
 
     unsafe extern "system" fn cb_get_file_info(
@@ -1823,7 +1848,7 @@ mod imp {
             params.sector_size = 4096;
             params.sectors_per_allocation_unit = 1;
             params.max_component_length = 255;
-            params.file_info_timeout = 1000;
+            params.file_info_timeout = 5000;
             if let Some(serial) = volume_serial {
                 params.volume_serial_number = serial;
             }
