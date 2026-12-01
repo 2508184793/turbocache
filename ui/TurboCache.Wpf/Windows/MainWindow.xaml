@@ -187,7 +187,7 @@
         <!-- 底部状态栏 -->
         <Border Grid.Row="2" Background="#1B263B" Padding="12,0">
             <DockPanel VerticalAlignment="Center" LastChildFill="True">
-                <TextBlock DockPanel.Dock="Right" Text="TurboCache 引擎 (127.0.0.1:17890)" Foreground="#8FA3BF" FontSize="11" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                <TextBlock x:Name="TxtVersionFooter" DockPanel.Dock="Right" Text="TurboCache v0.2.0 | 引擎 127.0.0.1:17890" Foreground="#9FB3CC" FontSize="11" VerticalAlignment="Center" Margin="12,0,0,0"/>
                 <TextBlock x:Name="TxtStatus" Text="正在连接 TurboCache 后台服务..." Foreground="#DCE5F2" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </DockPanel>
         </Border>

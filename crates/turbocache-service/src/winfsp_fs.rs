@@ -4,7 +4,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Seek, SeekFrom, Write};
+    use std::io;
     use std::mem::{size_of, transmute};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
@@ -402,6 +402,12 @@ mod imp {
         full_path: PathBuf,
         rel_key: String,
         file_size: u64,
+        /// 物理盘上已确认落盘的长度（用于跳过全新文件的无效 SMB RMW 读取）
+        persisted_size: u64,
+        /// 本次会话内是否通过 TurboCache 写入过（防止延迟刷盘改变磁盘 mtime 后误换槽位）
+        written_locally: bool,
+        /// 是否存在尚未落盘的延迟截断（刷盘时自动将物理文件对齐到最终逻辑长度）
+        pending_truncate: bool,
         last_write_time: u64,
     }
 
@@ -440,6 +446,29 @@ mod imp {
             Ok(f)
         }
 
+        fn get_or_open_rw(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
+            if let Some(idx) = self.entries.iter().position(|(id, _)| *id == slot_id) {
+                let entry = self.entries.remove(idx);
+                let arc = Arc::clone(&entry.1);
+                self.entries.push(entry);
+                return Ok(arc);
+            }
+            let f = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
+            if self.entries.len() >= self.max_handles {
+                self.entries.remove(0);
+            }
+            self.entries.push((slot_id, Arc::clone(&f)));
+            Ok(f)
+        }
+
+        fn insert_existing(&mut self, slot_id: u32, file: Arc<File>) {
+            self.entries.retain(|(id, _)| *id != slot_id);
+            if self.entries.len() >= self.max_handles {
+                self.entries.remove(0);
+            }
+            self.entries.push((slot_id, file));
+        }
+
         fn evict_slot(&mut self, slot_id: u32) {
             self.entries.retain(|(id, _)| *id != slot_id);
         }
@@ -464,10 +493,26 @@ mod imp {
         Ok(())
     }
 
+    fn seek_write_all(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            let n = file.seek_write(data, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "seek_write returned 0"));
+            }
+            offset += n as u64;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
     pub struct VirtualFileSpaceBackend {
         slot_table_path: PathBuf,
         registry: RwLock<SlotRegistry>,
         read_pool: Mutex<HandlePool>,
+        write_pool: Mutex<HandlePool>,
+        /// 并发 I/O 闸门：read_at/write_at 持读锁全速并发，delete/rename 持写锁确保无在途句柄后再删文件，杜绝幽灵文件复活！
+        io_gate: RwLock<()>,
         dirty_table: AtomicBool,
         last_slot_save: Mutex<std::time::Instant>,
     }
@@ -495,6 +540,9 @@ mod imp {
                                 full_path,
                                 rel_key: s.rel_key,
                                 file_size: s.file_size,
+                                persisted_size: s.file_size,
+                                written_locally: false,
+                                pending_truncate: false,
                                 last_write_time: s.last_write_time,
                             },
                         );
@@ -509,9 +557,54 @@ mod imp {
                 slot_table_path,
                 registry: RwLock::new(reg),
                 read_pool: Mutex::new(HandlePool::new(128)),
+                write_pool: Mutex::new(HandlePool::new(64)),
+                io_gate: RwLock::new(()),
                 dirty_table: AtomicBool::new(false),
                 last_slot_save: Mutex::new(std::time::Instant::now()),
             }
+        }
+
+        /// 解析文件槽位；若该文件当前在缓存中有尚未完全刷盘的延迟写入，则保留原有槽位并返回逻辑大小
+        pub fn resolve_slot_for_open(
+            &self,
+            rel_key_lower: &str,
+            full_path: &Path,
+            disk_file_size: u64,
+            last_write_time: u64,
+        ) -> (u32, u64) {
+            {
+                let mut reg = self.registry.write().unwrap();
+                if let Some(&existing_id) = reg.by_rel_key.get(rel_key_lower) {
+                    if let Some(entry) = reg.by_id.get_mut(&existing_id) {
+                        if entry.pending_truncate
+                            || (entry.written_locally && disk_file_size <= entry.file_size)
+                            || entry.file_size > disk_file_size
+                            || (entry.file_size == disk_file_size
+                                && entry.last_write_time == last_write_time)
+                        {
+                            let sz = if entry.pending_truncate {
+                                entry.file_size
+                            } else {
+                                entry.file_size.max(disk_file_size)
+                            };
+                            if entry.last_write_time != last_write_time {
+                                let old_fp = (
+                                    entry.rel_key.clone(),
+                                    entry.file_size,
+                                    entry.last_write_time,
+                                );
+                                entry.last_write_time = last_write_time;
+                                let new_fp = (entry.rel_key.clone(), entry.file_size, last_write_time);
+                                reg.by_fingerprint.remove(&old_fp);
+                                reg.by_fingerprint.insert(new_fp, existing_id);
+                            }
+                            return (existing_id, sz);
+                        }
+                    }
+                }
+            }
+            let id = self.resolve_slot(rel_key_lower, full_path, disk_file_size, last_write_time);
+            (id, disk_file_size)
         }
 
         pub fn resolve_slot(
@@ -536,6 +629,7 @@ mod imp {
 
             if let Some(old_id) = reg.by_rel_key.get(rel_key_lower).copied() {
                 self.read_pool.lock().unwrap().evict_slot(old_id);
+                self.write_pool.lock().unwrap().evict_slot(old_id);
             }
 
             let slot_id = reg.next_slot_id.max(1);
@@ -549,6 +643,9 @@ mod imp {
                     full_path: full_path.to_path_buf(),
                     rel_key: rel_key_lower.to_string(),
                     file_size,
+                    persisted_size: file_size,
+                    written_locally: false,
+                    pending_truncate: false,
                     last_write_time,
                 },
             );
@@ -556,13 +653,33 @@ mod imp {
             slot_id
         }
 
-        pub fn update_slot_size(&self, slot_id: u32, new_size: u64, new_mtime: u64) {
+        pub fn logical_size_by_rel(&self, rel_key_lower: &str) -> Option<u64> {
+            let reg = self.registry.read().unwrap();
+            let id = reg.by_rel_key.get(rel_key_lower)?;
+            reg.by_id.get(id).map(|e| e.file_size)
+        }
+
+        pub fn register_write_handle(&self, slot_id: u32, file: Arc<File>) {
+            self.write_pool.lock().unwrap().insert_existing(slot_id, file);
+        }
+
+        pub fn update_slot_size(&self, slot_id: u32, new_size: u64, new_mtime: Option<u64>, update_persisted: bool) {
             let mut reg = self.registry.write().unwrap();
             let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                let mtime = new_mtime.unwrap_or(entry.last_write_time);
+                if entry.file_size == new_size && entry.last_write_time == mtime && !update_persisted {
+                    return;
+                }
                 let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                 entry.file_size = new_size;
-                entry.last_write_time = new_mtime;
-                let new_fp = (entry.rel_key.clone(), new_size, new_mtime);
+                entry.written_locally = true;
+                if update_persisted {
+                    entry.persisted_size = new_size;
+                } else if new_size < entry.persisted_size {
+                    entry.persisted_size = new_size;
+                }
+                entry.last_write_time = mtime;
+                let new_fp = (entry.rel_key.clone(), new_size, mtime);
                 Some((old_fp, new_fp))
             } else {
                 None
@@ -574,10 +691,44 @@ mod imp {
             }
         }
 
+        /// 延迟截断：仅在内存中缩短逻辑长度并标记 pending_truncate，实际物理截断延迟到后台刷盘时与写入一并完成
+        pub fn mark_deferred_truncate(&self, slot_id: u32, new_size: u64) {
+            let mut reg = self.registry.write().unwrap();
+            let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                entry.file_size = new_size;
+                entry.persisted_size = entry.persisted_size.min(new_size);
+                entry.written_locally = true;
+                entry.pending_truncate = true;
+                let new_fp = (entry.rel_key.clone(), new_size, entry.last_write_time);
+                Some((old_fp, new_fp))
+            } else {
+                None
+            };
+            if let Some((old_fp, new_fp)) = updated_fps {
+                reg.by_fingerprint.remove(&old_fp);
+                reg.by_fingerprint.insert(new_fp, slot_id);
+                self.dirty_table.store(true, Ordering::Relaxed);
+            }
+        }
+
+        pub fn truncate_physical(&self, slot_id: u32, path: &Path, new_size: u64) -> io::Result<()> {
+            let f = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, path)?;
+            f.set_len(new_size)?;
+            let mut reg = self.registry.write().unwrap();
+            if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                entry.pending_truncate = false;
+            }
+            drop(reg);
+            self.update_slot_size(slot_id, new_size, None, true);
+            Ok(())
+        }
+
         pub fn invalidate_rel_path(&self, rel_key_lower: &str) -> Option<(u32, u64)> {
             let mut reg = self.registry.write().unwrap();
             if let Some(old_id) = reg.by_rel_key.remove(rel_key_lower) {
                 self.read_pool.lock().unwrap().evict_slot(old_id);
+                self.write_pool.lock().unwrap().evict_slot(old_id);
                 if let Some(entry) = reg.by_id.remove(&old_id) {
                     reg.by_fingerprint.remove(&(
                         entry.rel_key,
@@ -591,8 +742,85 @@ mod imp {
             None
         }
 
+        /// 原子安全删除：先撤槽位并 TRIM 取消待刷脏块，再等待在途句柄关闭并重试删除，杜绝 SMB 句柄占用导致“删除失败/刷新复活”！
+        pub fn delete_path_safely(
+            &self,
+            rel_key_lower: &str,
+            full_path: &Path,
+            is_dir: bool,
+            engine: &CacheEngine,
+        ) {
+            if let Some((old_slot, old_size)) = self.invalidate_rel_path(rel_key_lower) {
+                if old_size > 0 {
+                    let _ = engine.trim(
+                        VirtualFileSpaceBackend::virtual_offset(old_slot, 0),
+                        old_size,
+                    );
+                }
+            }
+            // 等待任何在途 write_at/read_at 释放 Arc<File>，并清空可能残留的历史池句柄
+            let _gate = self.io_gate.write().unwrap();
+            if let Some(old_id) = self.registry.read().unwrap().by_rel_key.get(rel_key_lower).copied() {
+                self.read_pool.lock().unwrap().evict_slot(old_id);
+                self.write_pool.lock().unwrap().evict_slot(old_id);
+            }
+            // 针对偶发资源管理器缩略图短暂占用做 5 次快速重试
+            for attempt in 0..5 {
+                let res = if is_dir {
+                    fs::remove_dir(full_path)
+                } else {
+                    fs::remove_file(full_path)
+                };
+                match res {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                    Err(e) => {
+                        if attempt == 0 {
+                            // 若仍有旧槽位句柄残留（例如同文件曾换过槽位），清一次池再试
+                            self.read_pool.lock().unwrap().clear();
+                            self.write_pool.lock().unwrap().clear();
+                        }
+                        if attempt == 4 {
+                            crate::log_util::log_info(&format!(
+                                "[Delete] 删除 {} 失败: {}",
+                                full_path.display(),
+                                e
+                            ));
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn rename_path_safely(
+            &self,
+            old_rel_lower: &str,
+            new_rel_lower: &str,
+            old_full: &Path,
+            new_full: &Path,
+            engine: &CacheEngine,
+        ) -> io::Result<()> {
+            let _ = engine.flush_all();
+            if let Some((old_slot, old_size)) = self.invalidate_rel_path(old_rel_lower) {
+                if old_size > 0 {
+                    let _ = engine.trim(
+                        VirtualFileSpaceBackend::virtual_offset(old_slot, 0),
+                        old_size,
+                    );
+                }
+            }
+            self.invalidate_rel_path(new_rel_lower);
+            let _gate = self.io_gate.write().unwrap();
+            self.read_pool.lock().unwrap().clear();
+            self.write_pool.lock().unwrap().clear();
+            fs::rename(old_full, new_full)
+        }
+
         pub fn release_all_handles(&self) {
             self.read_pool.lock().unwrap().clear();
+            self.write_pool.lock().unwrap().clear();
         }
 
         pub fn save_slot_table_throttled(&self) {
@@ -655,18 +883,25 @@ mod imp {
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let _gate = self.io_gate.read().unwrap();
             let slot_id = (offset >> SLOT_SHIFT) as u32;
             let file_off = offset & SLOT_OFFSET_MASK;
-            let path = {
+            let (path, persisted_size) = {
                 let reg = self.registry.read().unwrap();
                 match reg.by_id.get(&slot_id) {
-                    Some(e) => e.full_path.clone(),
+                    Some(e) => (e.full_path.clone(), e.persisted_size),
                     None => {
                         buf.fill(0);
                         return Ok(());
                     }
                 }
             };
+
+            // 全新写入文件的尾部尚未落盘区间直接零填充，避免发起无效的 SMB/磁盘 RMW 读取！
+            if file_off >= persisted_size {
+                buf.fill(0);
+                return Ok(());
+            }
 
             let file = self.read_pool.lock().unwrap().get_or_open(slot_id, &path)?;
             if let Err(err) = seek_read_padded(&file, file_off, buf) {
@@ -678,12 +913,13 @@ mod imp {
         }
 
         fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            let _gate = self.io_gate.read().unwrap();
             let slot_id = (offset >> SLOT_SHIFT) as u32;
             let file_off = offset & SLOT_OFFSET_MASK;
-            let (path, max_len) = {
+            let (path, max_len, need_trunc) = {
                 let reg = self.registry.read().unwrap();
                 match reg.by_id.get(&slot_id) {
-                    Some(e) => (e.full_path.clone(), e.file_size),
+                    Some(e) => (e.full_path.clone(), e.file_size, e.pending_truncate),
                     None => return Ok(()),
                 }
             };
@@ -694,14 +930,60 @@ mod imp {
             if write_len == 0 {
                 return Ok(());
             }
-            self.read_pool.lock().unwrap().evict_slot(slot_id);
-            let mut f = OpenOptions::new().write(true).open(&path)?;
-            f.seek(SeekFrom::Start(file_off))?;
-            f.write_all(&data[..write_len])?;
+
+            // 复用连接池句柄执行单次定位 seek_write（若此前有延迟截断，首次落盘时自动把物理文件精确对齐到最终逻辑长度！）
+            let file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
+            if need_trunc {
+                let _ = file.set_len(max_len);
+            }
+            if let Err(err) = seek_write_all(&file, file_off, &data[..write_len]) {
+                self.write_pool.lock().unwrap().evict_slot(slot_id);
+                let fresh = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
+                if need_trunc {
+                    let _ = fresh.set_len(max_len);
+                }
+                seek_write_all(&fresh, file_off, &data[..write_len]).map_err(|_| err)?;
+            }
+
+            let end_off = file_off + write_len as u64;
+            {
+                let mut reg = self.registry.write().unwrap();
+                if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                    if end_off > entry.persisted_size {
+                        entry.persisted_size = end_off;
+                    }
+                    if need_trunc && entry.file_size == max_len {
+                        entry.pending_truncate = false;
+                    }
+                }
+            }
             Ok(())
         }
 
         fn flush(&self) -> io::Result<()> {
+            // 将所有仅截断无后续写入（或尚待对齐）的延迟截断文件同步截断到精确逻辑长度
+            let pending: Vec<(u32, PathBuf, u64)> = {
+                let reg = self.registry.read().unwrap();
+                reg.by_id
+                    .iter()
+                    .filter(|(_, e)| e.pending_truncate)
+                    .map(|(&id, e)| (id, e.full_path.clone(), e.file_size))
+                    .collect()
+            };
+            for (slot_id, path, sz) in pending {
+                if let Ok(f) = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path) {
+                    if f.set_len(sz).is_ok() {
+                        let mut reg = self.registry.write().unwrap();
+                        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                            if entry.file_size == sz {
+                                entry.pending_truncate = false;
+                                entry.persisted_size = sz;
+                            }
+                        }
+                    }
+                }
+            }
+            self.write_pool.lock().unwrap().clear();
             self.save_slot_table();
             Ok(())
         }
@@ -724,6 +1006,37 @@ mod imp {
         backend: Arc<VirtualFileSpaceBackend>,
         engine: Arc<CacheEngine>,
         cached_space: Mutex<Option<(std::time::Instant, u64, u64)>>,
+        /// 极短（500ms）元数据复用缓存，专门消除 WinFsp 单次 CreateFile 中 GetSecurityByName -> Open 的重复 SMB stat 往返
+        meta_cache: Mutex<HashMap<String, (std::time::Instant, fs::Metadata)>>,
+    }
+
+    impl FsState {
+        fn get_metadata_cached(&self, rel_lower: &str, full_path: &Path) -> io::Result<fs::Metadata> {
+            {
+                let cache = self.meta_cache.lock().unwrap();
+                if let Some((ts, meta)) = cache.get(rel_lower) {
+                    if ts.elapsed().as_millis() < 1200 {
+                        return Ok(meta.clone());
+                    }
+                }
+            }
+            self.engine.notify_foreground_activity();
+            let meta = fs::metadata(full_path)?;
+            self.put_metadata_cache(rel_lower, meta.clone());
+            Ok(meta)
+        }
+
+        fn put_metadata_cache(&self, rel_lower: &str, meta: fs::Metadata) {
+            let mut cache = self.meta_cache.lock().unwrap();
+            if cache.len() > 8192 {
+                cache.clear();
+            }
+            cache.insert(rel_lower.to_string(), (std::time::Instant::now(), meta));
+        }
+
+        fn invalidate_meta(&self, rel_lower: &str) {
+            self.meta_cache.lock().unwrap().remove(rel_lower);
+        }
     }
 
     struct OpenHandle {
@@ -732,9 +1045,23 @@ mod imp {
         is_dir: bool,
         slot_id: AtomicU64,
         file_size: AtomicU64,
+        wrote_any: AtomicBool,
         delete_on_close: AtomicBool,
         dir_buf: Mutex<*mut c_void>,
         write_handle: Mutex<Option<File>>,
+        cached_info: Mutex<FspFileInfo>,
+    }
+
+    impl OpenHandle {
+        fn snapshot_file_info(&self, out: &mut FspFileInfo) {
+            let mut info = *self.cached_info.lock().unwrap();
+            if !self.is_dir {
+                let sz = self.file_size.load(Ordering::Relaxed);
+                info.file_size = sz;
+                info.allocation_size = (sz + 4095) & !4095;
+            }
+            *out = info;
+        }
     }
 
     unsafe impl Send for OpenHandle {}
@@ -852,8 +1179,8 @@ mod imp {
     ) -> i32 {
         let st = fs_state(fs);
         let name = wide_to_string(file_name);
-        let (_, full_path) = resolve_paths(st, &name);
-        match fs::metadata(&full_path) {
+        let (rel_lower, full_path) = resolve_paths(st, &name);
+        match st.get_metadata_cached(&rel_lower, &full_path) {
             Ok(meta) => {
                 if !p_attrs.is_null() {
                     let mut attrs = meta.file_attributes();
@@ -889,30 +1216,40 @@ mod imp {
         }
         let name = wide_to_string(file_name);
         let (rel_lower, full_path) = resolve_paths(st, &name);
-        let meta = match fs::metadata(&full_path) {
+        let meta = match st.get_metadata_cached(&rel_lower, &full_path) {
             Ok(m) => m,
             Err(e) => return io_err_to_ntstatus(e),
         };
         let is_dir = meta.is_dir();
-        if !file_info.is_null() {
-            fill_file_info(&meta, &mut *file_info);
-        }
-        let slot_id = if !is_dir {
-            st.backend
-                .resolve_slot(&rel_lower, &full_path, meta.file_size(), meta.last_write_time())
-                as u64
+        let mut info = FspFileInfo::default();
+        fill_file_info(&meta, &mut info);
+        let (slot_id, logical_size) = if !is_dir {
+            let (id, sz) = st.backend.resolve_slot_for_open(
+                &rel_lower,
+                &full_path,
+                meta.file_size(),
+                meta.last_write_time(),
+            );
+            info.file_size = sz;
+            info.allocation_size = (sz + 4095) & !4095;
+            (id as u64, sz)
         } else {
-            0
+            (0, 0)
         };
+        if !file_info.is_null() {
+            *file_info = info;
+        }
         let handle = Box::new(OpenHandle {
             rel_key_lower: rel_lower,
             full_path,
             is_dir,
             slot_id: AtomicU64::new(slot_id),
-            file_size: AtomicU64::new(if is_dir { 0 } else { meta.file_size() }),
+            file_size: AtomicU64::new(logical_size),
+            wrote_any: AtomicBool::new(false),
             delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
             dir_buf: Mutex::new(null_mut()),
             write_handle: Mutex::new(None),
+            cached_info: Mutex::new(info),
         });
         *p_ctx = Box::into_raw(handle) as *mut c_void;
         STATUS_SUCCESS
@@ -933,39 +1270,51 @@ mod imp {
         if st.read_only {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
+        st.engine.notify_foreground_activity();
         let name = wide_to_string(file_name);
         let (rel_lower, full_path) = resolve_paths(st, &name);
-        if full_path.exists() {
-            return STATUS_OBJECT_NAME_COLLISION;
-        }
         let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
-        let write_file = if is_dir {
+        let (created_file, meta) = if is_dir {
             if let Err(e) = fs::create_dir(&full_path) {
                 return io_err_to_ntstatus(e);
             }
-            None
+            let m = match fs::metadata(&full_path) {
+                Ok(m) => m,
+                Err(e) => return io_err_to_ntstatus(e),
+            };
+            (None, m)
         } else {
-            match OpenOptions::new()
+            let f = match OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&full_path)
             {
-                Ok(f) => Some(f),
+                Ok(f) => f,
                 Err(e) => return io_err_to_ntstatus(e),
-            }
+            };
+            let m = match f.metadata() {
+                Ok(m) => m,
+                Err(e) => return io_err_to_ntstatus(e),
+            };
+            (Some(Arc::new(f)), m)
         };
 
-        let meta = match fs::metadata(&full_path) {
-            Ok(m) => m,
-            Err(e) => return io_err_to_ntstatus(e),
-        };
+        let mut info = FspFileInfo::default();
+        fill_file_info(&meta, &mut info);
+        st.put_metadata_cache(&rel_lower, meta.clone());
         if !file_info.is_null() {
-            fill_file_info(&meta, &mut *file_info);
+            *file_info = info;
         }
         let slot_id = if !is_dir {
-            st.backend
-                .resolve_slot(&rel_lower, &full_path, 0, meta.last_write_time()) as u64
+            let id = st
+                .backend
+                .resolve_slot(&rel_lower, &full_path, 0, meta.last_write_time());
+            if let Some(f) = created_file {
+                // 直接将新建好的 SMB/磁盘句柄注册进写连接池，避免后续写盘二次打开！
+                st.backend.register_write_handle(id, f);
+            }
+            id as u64
         } else {
             0
         };
@@ -975,20 +1324,23 @@ mod imp {
             is_dir,
             slot_id: AtomicU64::new(slot_id),
             file_size: AtomicU64::new(0),
+            wrote_any: AtomicBool::new(false),
             delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
             dir_buf: Mutex::new(null_mut()),
-            write_handle: Mutex::new(write_file),
+            write_handle: Mutex::new(None),
+            cached_info: Mutex::new(info),
         });
         *p_ctx = Box::into_raw(handle) as *mut c_void;
         STATUS_SUCCESS
     }
 
     unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void) {
+        let st = fs_state(fs);
         if !ctx.is_null() {
             let handle = Box::from_raw(ctx as *mut OpenHandle);
             drop(handle);
         }
-        fs_state(fs).backend.save_slot_table_throttled();
+        st.backend.save_slot_table_throttled();
     }
 
     unsafe extern "system" fn cb_get_file_info(
@@ -997,19 +1349,7 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let h = &*(ctx as *const OpenHandle);
-        let meta = match fs::metadata(&h.full_path) {
-            Ok(m) => m,
-            Err(e) => return io_err_to_ntstatus(e),
-        };
-        let out = &mut *file_info;
-        fill_file_info(&meta, out);
-        if !h.is_dir {
-            let cur_size = h.file_size.load(Ordering::Relaxed);
-            if cur_size > out.file_size {
-                out.file_size = cur_size;
-                out.allocation_size = (cur_size + 4095) & !4095;
-            }
-        }
+        h.snapshot_file_info(&mut *file_info);
         STATUS_SUCCESS
     }
 
@@ -1095,24 +1435,10 @@ mod imp {
         let new_size = cur_size.max(actual_off + write_len as u64);
         let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
         if new_size > cur_size {
-            let mut wh = h.write_handle.lock().unwrap();
-            if wh.is_none() {
-                match OpenOptions::new().read(true).write(true).open(&h.full_path) {
-                    Ok(f) => *wh = Some(f),
-                    Err(e) => return io_err_to_ntstatus(e),
-                }
-            }
-            if let Some(ref f) = *wh {
-                if let Err(e) = f.set_len(new_size) {
-                    return io_err_to_ntstatus(e);
-                }
-            }
+            h.file_size.store(new_size, Ordering::Relaxed);
+            st.backend.update_slot_size(slot_id, new_size, None, false);
         }
-        h.file_size.store(new_size, Ordering::Relaxed);
-        let mtime = fs::metadata(&h.full_path)
-            .map(|m| m.last_write_time())
-            .unwrap_or(0);
-        st.backend.update_slot_size(slot_id, new_size, mtime);
+        h.wrote_any.store(true, Ordering::Relaxed);
 
         let slice = std::slice::from_raw_parts(buffer as *const u8, write_len);
         let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, actual_off);
@@ -1121,9 +1447,7 @@ mod imp {
         }
         *p_bytes = write_len as u32;
         if !file_info.is_null() {
-            let _ = cb_get_file_info(fs, ctx, file_info);
-            (*file_info).file_size = new_size;
-            (*file_info).allocation_size = (new_size + 4095) & !4095;
+            h.snapshot_file_info(&mut *file_info);
         }
         STATUS_SUCCESS
     }
@@ -1134,17 +1458,17 @@ mod imp {
         file_info: *mut FspFileInfo,
     ) -> i32 {
         let st = fs_state(fs);
-        let _ = st.engine.flush_all();
+        // 启用延迟写入（Defer-Write）时交由后台调度器顺序聚合刷盘，避免每个小文件复制完都同步卡住等 NAS 落盘！
+        if !st.engine.is_defer_write_enabled() {
+            let _ = st.engine.flush_all();
+        }
         if !ctx.is_null() {
             let h = &*(ctx as *const OpenHandle);
-            if let Some(ref f) = *h.write_handle.lock().unwrap() {
-                let _ = f.sync_data();
-            }
             if !file_info.is_null() {
-                let _ = cb_get_file_info(fs, ctx, file_info);
+                h.snapshot_file_info(&mut *file_info);
             }
         }
-        st.backend.save_slot_table();
+        st.backend.save_slot_table_throttled();
         STATUS_SUCCESS
     }
 
@@ -1164,30 +1488,26 @@ mod imp {
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         if set_allocation_size == 0 {
-            let _ = st.engine.flush_all();
-            let f = match OpenOptions::new().write(true).open(&h.full_path) {
-                Ok(f) => f,
-                Err(e) => return io_err_to_ntstatus(e),
-            };
-            if let Err(e) = f.set_len(new_size) {
-                return io_err_to_ntstatus(e);
-            }
             let old_size = h.file_size.swap(new_size, Ordering::Relaxed);
             let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-            let mtime = fs::metadata(&h.full_path)
-                .map(|m| m.last_write_time())
-                .unwrap_or(0);
-            st.backend.update_slot_size(slot_id, new_size, mtime);
             if new_size < old_size {
+                // 仅丢弃当前文件被截断的尾部缓存块；开启延迟写入时连物理截断也延迟到后台刷盘时对齐，消除每文件 SMB set_len 往返！
                 let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, new_size);
                 let _ = st.engine.trim(voff, old_size - new_size);
+                if st.engine.is_defer_write_enabled() {
+                    st.backend.mark_deferred_truncate(slot_id, new_size);
+                } else if let Err(e) = st.backend.truncate_physical(slot_id, &h.full_path, new_size) {
+                    return io_err_to_ntstatus(e);
+                }
+            } else {
+                // 扩容预分配（如资源管理器复制新文件）直接在内存更新逻辑长度，零 SMB 往返！
+                st.backend.update_slot_size(slot_id, new_size, None, false);
             }
         }
         if !file_info.is_null() {
-            cb_get_file_info(fs, ctx, file_info)
-        } else {
-            STATUS_SUCCESS
+            h.snapshot_file_info(&mut *file_info);
         }
+        STATUS_SUCCESS
     }
 
     unsafe extern "system" fn cb_overwrite(
@@ -1204,21 +1524,39 @@ mod imp {
     unsafe extern "system" fn cb_set_basic_info(
         fs: *mut FspFileSystemHead,
         ctx: *mut c_void,
-        _attrs: u32,
-        _ctime: u64,
-        _atime: u64,
-        _wtime: u64,
-        _chtime: u64,
+        attrs: u32,
+        ctime: u64,
+        atime: u64,
+        wtime: u64,
+        chtime: u64,
         file_info: *mut FspFileInfo,
     ) -> i32 {
         if fs_state(fs).read_only {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
-        if !file_info.is_null() {
-            cb_get_file_info(fs, ctx, file_info)
-        } else {
-            STATUS_SUCCESS
+        let h = &*(ctx as *const OpenHandle);
+        {
+            let mut info = h.cached_info.lock().unwrap();
+            if attrs != 0 && attrs != u32::MAX {
+                info.file_attributes = attrs;
+            }
+            if ctime != 0 && ctime != u64::MAX {
+                info.creation_time = ctime;
+            }
+            if atime != 0 && atime != u64::MAX {
+                info.last_access_time = atime;
+            }
+            if wtime != 0 && wtime != u64::MAX {
+                info.last_write_time = wtime;
+            }
+            if chtime != 0 && chtime != u64::MAX {
+                info.change_time = chtime;
+            }
         }
+        if !file_info.is_null() {
+            h.snapshot_file_info(&mut *file_info);
+        }
+        STATUS_SUCCESS
     }
 
     unsafe extern "system" fn cb_can_delete(
@@ -1252,19 +1590,11 @@ mod imp {
         }
         let h = &*(ctx as *const OpenHandle);
         if (flags & FSP_CLEANUP_DELETE) != 0 || h.delete_on_close.load(Ordering::Relaxed) {
+            st.engine.notify_foreground_activity();
             drop(h.write_handle.lock().unwrap().take());
-            if let Some((old_slot, old_size)) = st.backend.invalidate_rel_path(&h.rel_key_lower) {
-                if old_size > 0 {
-                    let _ = st
-                        .engine
-                        .trim(VirtualFileSpaceBackend::virtual_offset(old_slot, 0), old_size);
-                }
-            }
-            if h.is_dir {
-                let _ = fs::remove_dir(&h.full_path);
-            } else {
-                let _ = fs::remove_file(&h.full_path);
-            }
+            st.invalidate_meta(&h.rel_key_lower);
+            st.backend
+                .delete_path_safely(&h.rel_key_lower, &h.full_path, h.is_dir, &st.engine);
         }
     }
 
@@ -1285,24 +1615,23 @@ mod imp {
         if new_full.exists() && replace_if_exists == 0 {
             return STATUS_OBJECT_NAME_COLLISION;
         }
-        let _ = st.engine.flush_all();
         drop(h.write_handle.lock().unwrap().take());
-        if let Some((old_slot, old_size)) = st.backend.invalidate_rel_path(&h.rel_key_lower) {
-            if old_size > 0 {
-                let _ = st
-                    .engine
-                    .trim(VirtualFileSpaceBackend::virtual_offset(old_slot, 0), old_size);
-            }
-        }
-        st.backend.invalidate_rel_path(&new_rel);
-        match fs::rename(&h.full_path, &new_full) {
+        st.invalidate_meta(&h.rel_key_lower);
+        st.invalidate_meta(&new_rel);
+        match st.backend.rename_path_safely(
+            &h.rel_key_lower,
+            &new_rel,
+            &h.full_path,
+            &new_full,
+            &st.engine,
+        ) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => io_err_to_ntstatus(e),
         }
     }
 
     unsafe extern "system" fn cb_read_directory(
-        _fs: *mut FspFileSystemHead,
+        fs: *mut FspFileSystemHead,
         ctx: *mut c_void,
         _pattern: *mut u16,
         marker: *mut u16,
@@ -1313,6 +1642,7 @@ mod imp {
         let Some(api) = load_winfsp_api() else {
             return STATUS_INVALID_DEVICE_REQUEST;
         };
+        let st = fs_state(fs);
         let h = &*(ctx as *const OpenHandle);
         if !h.is_dir {
             return STATUS_INVALID_DEVICE_REQUEST;
@@ -1323,6 +1653,7 @@ mod imp {
         let mut status = STATUS_SUCCESS;
 
         if (api.acquire_dir_buf)(&mut *db_ptr, reset, &mut status) != 0 {
+            st.engine.notify_foreground_activity();
             let mut dir_info = FspDirInfoBuf::new();
 
             if !h.rel_key_lower.is_empty() {
@@ -1351,7 +1682,23 @@ mod imp {
                     let Ok(meta) = entry.metadata() else {
                         continue;
                     };
+                    let fname_lower = entry.file_name().to_string_lossy().to_lowercase();
+                    let child_rel = if h.rel_key_lower.is_empty() {
+                        fname_lower
+                    } else {
+                        format!("{}\\{}", h.rel_key_lower, fname_lower)
+                    };
+                    // 顺手预热 1.2 秒属性短缓存，紧接着访问或覆盖该目录下文件时免去重复 SMB stat 往返！
+                    st.put_metadata_cache(&child_rel, meta.clone());
                     fill_file_info(&meta, &mut dir_info.file_info);
+                    if !meta.is_dir() {
+                        if let Some(logical) = st.backend.logical_size_by_rel(&child_rel) {
+                            if logical != dir_info.file_info.file_size {
+                                dir_info.file_info.file_size = logical;
+                                dir_info.file_info.allocation_size = (logical + 4095) & !4095;
+                            }
+                        }
+                    }
                     if dir_info.set_name(&entry.file_name()) {
                         if (api.fill_dir_buf)(
                             &mut *db_ptr,
@@ -1848,7 +2195,7 @@ mod imp {
             params.sector_size = 4096;
             params.sectors_per_allocation_unit = 1;
             params.max_component_length = 255;
-            params.file_info_timeout = 5000;
+            params.file_info_timeout = 1000;
             if let Some(serial) = volume_serial {
                 params.volume_serial_number = serial;
             }
@@ -1889,6 +2236,7 @@ mod imp {
                 backend: Arc::clone(&backend),
                 engine,
                 cached_space: Mutex::new(None),
+                meta_cache: Mutex::new(HashMap::new()),
             });
             let state_ptr = Box::into_raw(state_box);
             unsafe {

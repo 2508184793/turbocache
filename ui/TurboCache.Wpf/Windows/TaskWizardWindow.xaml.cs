@@ -70,6 +70,7 @@ namespace TurboCache.Wpf.Windows
                 SelectByTag(CmbBlockSize, _editing.block_size);
                 SelectByTag(CmbStrategy, _editing.strategy);
                 ChkL2Enabled.IsChecked = _editing.l2_enabled;
+                SelectByTag(CmbL2ReadRatio, _editing.l2_read_ratio_percent.ToString());
                 SelectByTag(CmbGather, _editing.l2_gather_interval);
                 ChkL2Trim.IsChecked = _editing.l2_trim_enabled;
                 if (_editing.defer_write != null)
@@ -178,6 +179,15 @@ namespace TurboCache.Wpf.Windows
             if (_initialized) UpdateCacheOptions();
         }
 
+        private int SelectedL2ReadRatio
+        {
+            get
+            {
+                var tag = (CmbL2ReadRatio.SelectedItem as ComboBoxItem)?.Tag?.ToString();
+                return int.TryParse(tag, out int r) ? r : 100;
+            }
+        }
+
         private void UpdateCacheOptions()
         {
             TxtL1Mb.IsEnabled = true;
@@ -186,14 +196,23 @@ namespace TurboCache.Wpf.Windows
             ChkL2Enabled.IsEnabled = true;
             var useL2 = ChkL2Enabled.IsChecked == true;
             CmbL2Volume.IsEnabled = useL2;
+            CmbL2ReadRatio.IsEnabled = useL2;
             CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
             TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
                 ? $"存储容量上限 {SelectedL2.size_mb} MB"
                 : "选择可用存储，或先在「管理 L2」中创建。";
             var hasL1 = long.TryParse(TxtL1Mb.Text, out long mb) && mb > 0;
+            var hasL2Write = useL2 && SelectedL2ReadRatio < 100;
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString();
-            ChkDeferEnabled.IsEnabled = hasL1 && strategy != "ReadOnly" && _editing?.l1_read_ratio_percent != 100;
+            bool canDefer = strategy != "ReadOnly"
+                && ((hasL1 && _editing?.l1_read_ratio_percent != 100) || hasL2Write);
+            bool wasDeferDisabled = !ChkDeferEnabled.IsEnabled;
+            ChkDeferEnabled.IsEnabled = canDefer;
+            if (canDefer && wasDeferDisabled && ChkDeferEnabled.IsChecked != true)
+            {
+                ChkDeferEnabled.IsChecked = true;
+            }
             ChkPrefetch.IsEnabled = ChkLockCache.IsEnabled = hasL1;
         }
 
@@ -332,9 +351,15 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ReadWrite";
-            if (l1Mb == 0 && (!l2Enabled || strategy == "WriteOnly"))
+            int l2ReadRatio = l2Enabled ? SelectedL2ReadRatio : 100;
+            if (l1Mb == 0 && !l2Enabled)
             {
-                MessageBox.Show("关闭 L1 时，请启用 L2 并选择包含读缓存的策略。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("L1 内存缓存和 L2 SSD 缓存不能同时关闭。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (l1Mb == 0 && strategy == "WriteOnly" && l2ReadRatio >= 100)
+            {
+                MessageBox.Show("纯 L2 仅写模式请将「L2 读写空间分配」设为包含写缓存（如 0% 读 / 100% 写 或 70% 读 / 30% 写）。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -401,7 +426,7 @@ namespace TurboCache.Wpf.Windows
                 l2_enabled = l2Enabled,
                 l2_storage_path = l2Enabled ? chosenL2.path : null,
                 l2_size_mb = l2Mb,
-                l2_read_ratio_percent = _editing?.l2_read_ratio_percent ?? 100,
+                l2_read_ratio_percent = l2ReadRatio,
                 l2_gather_interval = (CmbGather.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Fast",
                 l2_trim_enabled = ChkL2Trim.IsChecked == true,
                 defer_write = new DeferWriteConfig

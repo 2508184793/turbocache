@@ -59,6 +59,10 @@ pub struct MetricsSnapshot {
     pub l2_capacity_bytes: u64,
     pub l2_used_bytes: u64,
     pub l2_free_bytes: u64,
+    #[serde(default)]
+    pub l2_dirty_bytes: u64,
+    #[serde(default)]
+    pub l2_dirty_blocks: usize,
     pub l2_pending_gather_blocks: usize,
 
     pub paused: bool,
@@ -92,6 +96,8 @@ impl CacheMetrics {
         l1_dirty_blocks: usize,
         l2_cap: u64,
         l2_used: u64,
+        l2_dirty_bytes: u64,
+        l2_dirty_blocks: usize,
         l2_pending_gather: usize,
         paused: bool,
         system_idle: bool,
@@ -147,6 +153,8 @@ impl CacheMetrics {
             l2_capacity_bytes: l2_cap,
             l2_used_bytes: l2_used,
             l2_free_bytes: l2_cap.saturating_sub(l2_used),
+            l2_dirty_bytes,
+            l2_dirty_blocks,
             l2_pending_gather_blocks: l2_pending_gather,
 
             paused,

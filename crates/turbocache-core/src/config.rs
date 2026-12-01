@@ -239,10 +239,19 @@ impl CacheTaskConfig {
         {
             return Err("缓存容量超出支持范围".into());
         }
-        if self.l1_size_mb == 0 && self.strategy == CacheStrategy::WriteOnly {
-            return Err("仅 L2 模式需要启用读缓存".into());
+        let can_l2_write = self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent < 100;
+        if self.l1_size_mb == 0 && self.strategy == CacheStrategy::WriteOnly && !can_l2_write {
+            return Err("仅 L2 且仅写模式需要将 L2 读占比设为小于 100%（以分配 L2 写缓存空间）".into());
         }
         Ok(())
+    }
+
+    pub fn l1_write_capable(&self) -> bool {
+        self.l1_size_mb > 0 && self.l1_read_ratio_percent != Some(100)
+    }
+
+    pub fn l2_write_capable(&self) -> bool {
+        self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent < 100
     }
 
     pub(crate) fn normalize(&mut self) {
@@ -250,9 +259,8 @@ impl CacheTaskConfig {
             self.prefetch.prefetch_last_cache = false;
             self.prefetch.lock_cache_content = false;
         }
-        if self.l1_size_mb == 0
-            || self.l1_read_ratio_percent == Some(100)
-            || self.strategy == CacheStrategy::ReadOnly
+        if self.strategy == CacheStrategy::ReadOnly
+            || (!self.l1_write_capable() && !self.l2_write_capable())
         {
             self.defer_write.enabled = false;
         }

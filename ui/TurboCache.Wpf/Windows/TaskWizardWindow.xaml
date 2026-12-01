@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="新建 / 编辑缓存任务"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="660" Height="710" ResizeMode="NoResize"
+        Width="660" Height="745" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         Background="#F3F6FA">
     <Grid Margin="16">
@@ -109,7 +109,7 @@
                                 <ComboBoxItem Content="仅写缓存 (Write-Only)" Tag="WriteOnly"/>
                             </ComboBox>
 
-                            <CheckBox x:Name="ChkL2Enabled" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 L2 读取缓存" Checked="CacheOptions_Changed" Unchecked="CacheOptions_Changed" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkL2Enabled" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 L2 SSD 缓存" Checked="CacheOptions_Changed" Unchecked="CacheOptions_Changed" VerticalAlignment="Center"/>
 
                             <TextBlock Grid.Row="2" Grid.Column="0" Text="L2 存储卷：" VerticalAlignment="Center"/>
                             <DockPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,3">
@@ -128,11 +128,21 @@
                             <CheckBox x:Name="ChkL2Trim" Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 SSD TRIM 回收" IsChecked="True" VerticalAlignment="Center"/>
                         </Grid>
                         <DockPanel Margin="0,5,0,0">
-                            <TextBlock Width="135" Text="L2 任务容量 (MB)" VerticalAlignment="Center"/>
+                            <TextBlock Width="135" Text="L2 任务容量 (MB)：" VerticalAlignment="Center"/>
                             <TextBox x:Name="TxtL2Mb" DockPanel.Dock="Left" Width="85" VerticalContentAlignment="Center"/>
                             <TextBlock x:Name="TxtL2CapacityHint" Margin="10,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#5A6B82"/>
                         </DockPanel>
-                        <TextBlock Text="L1 填 0 可关闭内存缓存。仅 L2 时写入直通，延迟写入和 L1 预取停用。" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
+                        <DockPanel Margin="0,6,0,0">
+                            <TextBlock Width="135" Text="L2 读写空间分配：" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="CmbL2ReadRatio" SelectionChanged="CacheOptions_Changed" SelectedIndex="0">
+                                <ComboBoxItem Content="100% 仅读（无 L2 写缓存）" Tag="100"/>
+                                <ComboBoxItem Content="70% 读 / 30% 写（推荐，L1=0 也可开启写缓存）" Tag="70"/>
+                                <ComboBoxItem Content="50% 读 / 50% 写（读写均衡）" Tag="50"/>
+                                <ComboBoxItem Content="20% 读 / 80% 写（大文件写入优先）" Tag="20"/>
+                                <ComboBoxItem Content="0% 读 / 100% 写（纯 L2 SSD 写缓存）" Tag="0"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock Text="L1 填 0 可关闭内存缓存；将 L2 读写分配选为「70% 读 / 30% 写」等模式后，无需 L1 内存也能用本地 SSD 承接突发写入并后台刷回 NAS/机械盘！" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
                     </StackPanel>
                 </Border>
 

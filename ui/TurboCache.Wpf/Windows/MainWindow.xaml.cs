@@ -30,11 +30,35 @@ namespace TurboCache.Wpf.Windows
         public MainWindow()
         {
             InitializeComponent();
+            UpdateVersionFooter();
             InitTrayIcon();
             Loaded += MainWindow_Loaded;
             Closing += MainWindow_Closing;
             _timer.Interval = TimeSpan.FromSeconds(1);
             _timer.Tick += async (_, __) => await RefreshAllAsync();
+        }
+
+        private void UpdateVersionFooter()
+        {
+            try
+            {
+                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                var ver = asm.GetName().Version;
+                string verStr = ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v0.2.0";
+                string buildTag = "";
+                try
+                {
+                    var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                    if (!string.IsNullOrEmpty(exePath) && System.IO.File.Exists(exePath))
+                    {
+                        var dt = System.IO.File.GetLastWriteTime(exePath);
+                        buildTag = $" ({dt:MM-dd HH:mm})";
+                    }
+                }
+                catch { }
+                TxtVersionFooter.Text = $"TurboCache {verStr}{buildTag}  |  引擎 127.0.0.1:17890";
+            }
+            catch { }
         }
 
         private void InitTrayIcon()
@@ -402,14 +426,20 @@ namespace TurboCache.Wpf.Windows
             KpiHitSub.Text = $"L1: {FmtMbNum(m.l1_read_bytes)} MB | L2: {FmtMbNum(m.l2_read_bytes)} MB";
 
             KpiL1Usage.Text = m.l1_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
-            KpiDirtySub.Text = $"延迟写脏数据: {FmtMb(m.l1_dirty_bytes)} ({m.l1_dirty_blocks} 块)";
+            long totalDirtyBytes = m.l1_dirty_bytes + m.l2_dirty_bytes;
+            int totalDirtyBlocks = m.l1_dirty_blocks + m.l2_dirty_blocks;
+            KpiDirtySub.Text = m.l2_dirty_bytes > 0
+                ? $"待刷脏数据: {FmtMb(totalDirtyBytes)} (L2: {FmtMb(m.l2_dirty_bytes)})"
+                : $"延迟写脏数据: {FmtMb(totalDirtyBytes)} ({totalDirtyBlocks} 块)";
 
             KpiL2Usage.Text = t.IsWholeVolume && !t.IsWholeVolumeActive ? "待接管"
                 : (m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB");
             KpiL2Sub.Text = t.IsWholeVolume && !t.takeover_active
                 ? (t.native_volume_active ? "从原盘符读取 · 写入直通"
                     : (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB（待接管原盘）" : "仅 L1 模式（待接管原盘）"))
-                : $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}";
+                : (c.l2_read_ratio_percent < 100
+                    ? $"L2 写脏: {FmtMb(m.l2_dirty_bytes)} | 读/写: {c.l2_read_ratio_percent}%/{100 - c.l2_read_ratio_percent}%"
+                    : $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}");
 
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
             KpiWriteSub.Text = $"重复写修剪: {FmtMb(m.trimmed_write_bytes)}";

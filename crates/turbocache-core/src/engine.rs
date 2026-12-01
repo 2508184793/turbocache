@@ -6,10 +6,32 @@ use crate::l2::{pread_exact, L2SsdCache};
 use crate::metrics::{CacheMetrics, MetricsSnapshot};
 use crate::prefetch;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// 前台刚发生过 I/O 时，后台普通刷盘退让窗口（毫秒），防止后台刷盘抢占 NAS / 机械盘通道导致前台复制/读取掉速
+const FOREGROUND_YIELD_MS: u64 = 2500;
+/// 写缓存脏块占比达到该阈值时，后台不再退让，持续刷盘保底可用空间
+const FORCE_FLUSH_DIRTY_RATIO: f64 = 0.80;
+
+fn should_yield_to_foreground(
+    started_at: Instant,
+    last_fg_io_ms: &AtomicU64,
+    dirty_ratio: f64,
+    ignore_busy: bool,
+) -> bool {
+    if ignore_busy || dirty_ratio >= FORCE_FLUSH_DIRTY_RATIO {
+        return false;
+    }
+    let last = last_fg_io_ms.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now_ms = started_at.elapsed().as_millis() as u64;
+    now_ms.saturating_sub(last) < FOREGROUND_YIELD_MS
+}
 
 struct EngineInner {
     config: CacheTaskConfig,
@@ -33,6 +55,8 @@ pub struct CacheEngine {
     metrics: Arc<CacheMetrics>,
     paused: Arc<AtomicBool>,
     system_idle: Arc<AtomicBool>,
+    started_at: Instant,
+    last_fg_io_ms: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -68,6 +92,8 @@ impl CacheEngine {
             metrics: Arc::new(CacheMetrics::default()),
             paused: Arc::new(AtomicBool::new(false)),
             system_idle: Arc::new(AtomicBool::new(true)),
+            started_at: Instant::now(),
+            last_fg_io_ms: Arc::new(AtomicU64::new(0)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         };
@@ -87,8 +113,22 @@ impl CacheEngine {
         self.system_idle.store(idle, Ordering::Relaxed);
     }
 
+    /// 标记前台刚发生了读写或文件系统元数据操作，通知后台刷盘线程短暂退让，优先保障前台带宽
+    pub fn notify_foreground_activity(&self) {
+        let ms = self.started_at.elapsed().as_millis().max(1) as u64;
+        self.last_fg_io_ms.store(ms, Ordering::Relaxed);
+    }
+
     pub fn config(&self) -> CacheTaskConfig {
         self.inner.lock().unwrap().config.clone()
+    }
+
+    pub fn is_defer_write_enabled(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        !self.paused.load(Ordering::Relaxed)
+            && !matches!(g.config.strategy, CacheStrategy::ReadOnly)
+            && g.config.defer_write.enabled
+            && (g.config.l1_write_capable() || g.config.l2_write_capable())
     }
 
     fn open_l2(config: &CacheTaskConfig) -> io::Result<Option<L2SsdCache>> {
@@ -98,6 +138,7 @@ impl CacheEngine {
                 path,
                 config.l2_size_mb,
                 config.block_size.bytes(),
+                config.l2_read_ratio_percent,
                 config.l2_gather_interval,
                 config.l2_trim_enabled,
             ))
@@ -131,7 +172,11 @@ impl CacheEngine {
         if replace_l2 {
             guard.l2 = Self::open_l2(&new_cfg)?;
         } else if let Some(l2) = &mut guard.l2 {
-            l2.update_options(new_cfg.l2_gather_interval, new_cfg.l2_trim_enabled);
+            l2.update_options(
+                new_cfg.l2_read_ratio_percent,
+                new_cfg.l2_gather_interval,
+                new_cfg.l2_trim_enabled,
+            );
         }
         if replace_l1 {
             guard.l1 = L1RamCache::new(
@@ -218,7 +263,9 @@ impl CacheEngine {
                     let end_bid = (end_off.saturating_sub(1)) / block_size as u64;
                     let remaining_blocks = ((end_bid - block_id) as usize + 1).min(max_io_blocks);
 
-                    if allow_read_cache {
+                    let l2_can_serve = allow_read_cache
+                        || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(block_id));
+                    if l2_can_serve {
                         if let Some(ref mut l2) = g.l2 {
                             if let Some(run) = l2.plan_contiguous_read(block_id, remaining_blocks) {
                                 Step::L2Run { run, l1_enabled }
@@ -234,7 +281,13 @@ impl CacheEngine {
                                         break;
                                     }
                                     if (l1_enabled && g.l1.contains(bid))
-                                        || g.l2.as_ref().is_some_and(|l2| l2.contains_block(bid))
+                                        || g.l2.as_ref().is_some_and(|l2| {
+                                            if allow_read_cache {
+                                                l2.contains_block(bid)
+                                            } else {
+                                                l2.is_dirty(bid)
+                                            }
+                                        })
                                     {
                                         break;
                                     }
@@ -267,7 +320,10 @@ impl CacheEngine {
                         while probe_pos < buf.len() && batch_blocks < max_io_blocks {
                             let probe_off = offset + probe_pos as u64;
                             let bid = probe_off / block_size as u64;
-                            if bid != next_bid || (l1_enabled && g.l1.contains(bid)) {
+                            if bid != next_bid
+                                || (l1_enabled && g.l1.contains(bid))
+                                || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(bid))
+                            {
                                 break;
                             }
                             probe_pos += block_size.min(buf.len() - probe_pos);
@@ -327,6 +383,7 @@ impl CacheEngine {
                     pos += copy_len;
                 }
                 Step::ColdMiss { batch_blocks } => {
+                    self.notify_foreground_activity();
                     let mut big_buf = vec![0u8; batch_blocks * block_size];
                     self.backend
                         .read_at(block_id * block_size as u64, &mut big_buf)?;
@@ -375,6 +432,7 @@ impl CacheEngine {
         if data.is_empty() {
             return Ok(());
         }
+        self.notify_foreground_activity();
         self.metrics
             .total_write_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -396,14 +454,47 @@ impl CacheEngine {
             return Ok(());
         }
 
-        let (block_size, allow_write_cache, defer_enabled) = {
+        let (block_size, allow_write_cache, defer_enabled, l1_write_ok, l2_write_ok) = {
             let g = self.inner.lock().unwrap();
             (
                 g.config.block_size.bytes(),
                 !matches!(g.config.strategy, CacheStrategy::ReadOnly),
                 g.config.defer_write.enabled,
+                g.config.l1_write_capable() && g.l1.is_enabled(),
+                g.l2.as_ref().is_some_and(|l2| l2.is_write_enabled()),
             )
         };
+
+        // Write-Through 直通快路径：整段数据单次大 I/O 写入底层（避免按 16KB 拆碎产生多次 SMB/磁盘往返）
+        if !allow_write_cache || !defer_enabled || (!l1_write_ok && !l2_write_ok) {
+            self.backend.write_at(offset, data)?;
+            self.metrics
+                .normal_flushed_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            let bs = block_size as u64;
+            let start_bid = offset / bs;
+            let end_bid = (offset + data.len() as u64 - 1) / bs;
+            let mut g = self.inner.lock().unwrap();
+            for bid in start_bid..=end_bid {
+                let b_start = bid * bs;
+                let b_end = b_start + bs;
+                if offset <= b_start && offset + data.len() as u64 >= b_end {
+                    let s = (b_start - offset) as usize;
+                    g.l1.update_if_present(bid, &data[s..s + block_size]);
+                } else {
+                    g.l1.discard_block(bid);
+                }
+                if let Some(ref mut l2) = g.l2 {
+                    l2.invalidate_or_update(bid, None)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // L2 SSD 延迟写缓存快路径（当 L1 = 0 或未给 L1 写空间，而 L2 启用了写缓存占比时！）
+        if !l1_write_ok && l2_write_ok {
+            return self.write_to_l2_defer(offset, data, block_size);
+        }
 
         let mut pos = 0usize;
         let now = Instant::now();
@@ -424,85 +515,72 @@ impl CacheEngine {
                 existing
             };
 
-            if allow_write_cache && defer_enabled {
-                let mut urgent_needed = false;
-                {
-                    let mut g = self.inner.lock().unwrap();
-                    match g.l1.upsert_dirty(block_id, full_block.clone(), now) {
-                        Ok((was_already_dirty, evicted_clean)) => {
-                            g.scheduler.record_incoming_write(1, now);
-                            self.metrics
-                                .deferred_write_bytes
-                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                            if was_already_dirty {
-                                // 重复覆盖同一脏块：减少实际物理盘写入！
-                                self.metrics
-                                    .trimmed_write_bytes
-                                    .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                            }
-                            if let Some(ref mut l2) = g.l2 {
-                                l2.invalidate_or_update(block_id, None)?;
-                                if let Some((ev_bid, ev_data)) = evicted_clean {
-                                    l2.enqueue_gather(ev_bid, ev_data);
-                                }
-                            }
-                        }
-                        Err(()) => {
-                            urgent_needed = true;
-                        }
-                    }
-                }
-
-                if urgent_needed {
-                    // 写缓存已满 -> 触发紧急批量刷盘或直通写入物理盘
-                    let _ = self.flush_urgent_batch(32);
-                    let mut retry_ok = false;
-                    {
-                        let mut g = self.inner.lock().unwrap();
-                        if let Ok((was_dirty, evicted_clean)) = g.l1.upsert_dirty(block_id, full_block.clone(), now) {
-                            g.scheduler.record_incoming_write(1, now);
-                            if let Some(l2) = &mut g.l2 {
-                                l2.invalidate_or_update(block_id, None)?;
-                                if let Some((ev_bid, ev_data)) = evicted_clean {
-                                    l2.enqueue_gather(ev_bid, ev_data);
-                                }
-                            }
-                            retry_ok = true;
-                            self.metrics
-                                .deferred_write_bytes
-                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                            if was_dirty {
-                                self.metrics
-                                    .trimmed_write_bytes
-                                    .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    if !retry_ok {
-                        // 仍然满则紧急直通落盘
-                        self.backend
-                            .write_at(block_id * block_size as u64, &full_block)?;
+            let mut urgent_needed = false;
+            {
+                let mut g = self.inner.lock().unwrap();
+                match g.l1.upsert_dirty(block_id, full_block.clone(), now) {
+                    Ok((was_already_dirty, evicted_clean)) => {
+                        g.scheduler.record_incoming_write(1, now);
                         self.metrics
-                            .urgent_flushed_bytes
-                            .fetch_add(block_size as u64, Ordering::Relaxed);
-                        let mut g = self.inner.lock().unwrap();
-                        g.l1.update_if_present(block_id, &full_block);
+                            .deferred_write_bytes
+                            .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        if was_already_dirty {
+                            self.metrics
+                                .trimmed_write_bytes
+                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        }
                         if let Some(ref mut l2) = g.l2 {
                             l2.invalidate_or_update(block_id, None)?;
+                            if let Some((ev_bid, ev_data)) = evicted_clean {
+                                l2.enqueue_gather(ev_bid, ev_data);
+                            }
+                        }
+                    }
+                    Err(()) => {
+                        urgent_needed = true;
+                    }
+                }
+            }
+
+            if urgent_needed {
+                // 写缓存已满 -> 触发紧急批量顺序刷盘（一次刷最多 128~512 块，跑满 LAN/HDD 顺序写带宽）
+                let urgent_batch = (2 * 1024 * 1024 / block_size).clamp(32, 512);
+                let _ = self.flush_urgent_batch(urgent_batch);
+                let mut retry_ok = false;
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Ok((was_dirty, evicted_clean)) =
+                        g.l1.upsert_dirty(block_id, full_block.clone(), now)
+                    {
+                        g.scheduler.record_incoming_write(1, now);
+                        if let Some(l2) = &mut g.l2 {
+                            l2.invalidate_or_update(block_id, None)?;
+                            if let Some((ev_bid, ev_data)) = evicted_clean {
+                                l2.enqueue_gather(ev_bid, ev_data);
+                            }
+                        }
+                        retry_ok = true;
+                        self.metrics
+                            .deferred_write_bytes
+                            .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        if was_dirty {
+                            self.metrics
+                                .trimmed_write_bytes
+                                .fetch_add(chunk_len as u64, Ordering::Relaxed);
                         }
                     }
                 }
-            } else {
-                // Read-Only 或未开启 Defer-Write：写直通（Write-Through），同时同步更新缓存防止脏读
-                self.backend
-                    .write_at(block_id * block_size as u64, &full_block)?;
-                self.metrics
-                    .normal_flushed_bytes
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed);
-                let mut g = self.inner.lock().unwrap();
-                g.l1.update_if_present(block_id, &full_block);
-                if let Some(ref mut l2) = g.l2 {
-                    l2.invalidate_or_update(block_id, None)?;
+                if !retry_ok {
+                    self.backend
+                        .write_at(block_id * block_size as u64, &full_block)?;
+                    self.metrics
+                        .urgent_flushed_bytes
+                        .fetch_add(block_size as u64, Ordering::Relaxed);
+                    let mut g = self.inner.lock().unwrap();
+                    g.l1.update_if_present(block_id, &full_block);
+                    if let Some(ref mut l2) = g.l2 {
+                        l2.invalidate_or_update(block_id, None)?;
+                    }
                 }
             }
 
@@ -512,10 +590,104 @@ impl CacheEngine {
         Ok(())
     }
 
+    /// L2 SSD 延迟写缓存写入路径：无需 L1 内存，批量合并直写本地高速 SSD，后台 2MB 顺序聚合刷回 NAS/机械盘！
+    fn write_to_l2_defer(&self, offset: u64, data: &[u8], block_size: usize) -> io::Result<()> {
+        let now = Instant::now();
+        // 1. 组装本次写入覆盖的全部完整块（对齐块直接零拷贝切片，仅头尾非对齐块做 RMW）
+        let mut owned_blocks: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let cur_off = offset + pos as u64;
+            let bid = cur_off / block_size as u64;
+            let in_off = (cur_off % block_size as u64) as usize;
+            let chunk_len = (block_size - in_off).min(data.len() - pos);
+            let full = if in_off == 0 && chunk_len == block_size {
+                data[pos..pos + chunk_len].to_vec()
+            } else {
+                let mut existing = self.fetch_block_for_rmw(bid, block_size)?;
+                existing[in_off..in_off + chunk_len].copy_from_slice(&data[pos..pos + chunk_len]);
+                existing
+            };
+            owned_blocks.push((bid, full));
+            pos += chunk_len;
+        }
+
+        // 2. 向 L2 申请批量连续槽位（若写空间满则触发紧急顺序刷盘后再重试）
+        let refs: Vec<(u64, &[u8])> = owned_blocks
+            .iter()
+            .map(|(bid, buf)| (*bid, buf.as_slice()))
+            .collect();
+        let mut plan = {
+            let mut g = self.inner.lock().unwrap();
+            g.l2.as_mut().and_then(|l2| l2.prepare_dirty_write(&refs).ok())
+        };
+        if plan.is_none() {
+            let urgent_batch = (4 * 1024 * 1024 / block_size).clamp(64, 1024);
+            let _ = self.flush_l2_urgent_batch(urgent_batch);
+            let mut g = self.inner.lock().unwrap();
+            plan = g.l2.as_mut().and_then(|l2| l2.prepare_dirty_write(&refs).ok());
+        }
+
+        if let Some(plan) = plan {
+            // 3. 锁外全速顺序写入本地 NVMe/SATA SSD！
+            match L2SsdCache::execute_dirty_write(&plan) {
+                Ok(ssd_written) => {
+                    let mut g = self.inner.lock().unwrap();
+                    let (total_blks, trimmed_blks) = if let Some(ref mut l2) = g.l2 {
+                        l2.commit_dirty_write(plan, true, now)
+                    } else {
+                        (0, 0)
+                    };
+                    if total_blks > 0 {
+                        g.scheduler.record_incoming_write(total_blks, now);
+                        self.metrics
+                            .deferred_write_bytes
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        self.metrics
+                            .l2_written_bytes
+                            .fetch_add(ssd_written, Ordering::Relaxed);
+                        if trimmed_blks > 0 {
+                            self.metrics
+                                .trimmed_write_bytes
+                                .fetch_add((trimmed_blks * block_size) as u64, Ordering::Relaxed);
+                        }
+                    }
+                    // 同步刷新 L1 中可能存在的旧只读块，保证强一致性
+                    for (bid, buf) in &owned_blocks {
+                        g.l1.update_if_present(*bid, buf);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(ref mut l2) = g.l2 {
+                        let _ = l2.commit_dirty_write(plan, false, now);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // 兜底：若 L2 仍无空间，紧急直通写入底层盘
+        self.backend.write_at(offset, data)?;
+        self.metrics
+            .urgent_flushed_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap();
+        for (bid, buf) in &owned_blocks {
+            g.l1.update_if_present(*bid, buf);
+            if let Some(ref mut l2) = g.l2 {
+                l2.invalidate_or_update(*bid, None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 处理 TRIM / Discard 请求（释放 L1/L2 中已删除文件的脏/干净块，大幅削减无用写入）
     pub fn trim(&self, offset: u64, len: u64) -> io::Result<()> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
+        self.notify_foreground_activity();
         let block_size = self.inner.lock().unwrap().config.block_size.bytes() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + len + block_size - 1) / block_size;
@@ -549,15 +721,26 @@ impl CacheEngine {
     }
 
     fn flush_all_locked(&self) -> io::Result<usize> {
-        let (block_size, free_on_written, candidates) = {
+        let (block_size, free_on_written, l1_candidates, l2_job) = {
             let g = self.inner.lock().unwrap();
             let bs = g.config.block_size.bytes();
             let fow = g.config.defer_write.free_cache_on_written;
-            let ids = g.l1.collect_dirty_candidates(None, usize::MAX, Instant::now());
-            (bs, fow, ids)
+            let l1_ids = g.l1.collect_dirty_candidates(None, usize::MAX, Instant::now());
+            let l2_job = g.l2.as_ref().and_then(|l2| {
+                let items = l2.collect_dirty_flush_items(None, usize::MAX, Instant::now());
+                if items.is_empty() {
+                    None
+                } else {
+                    Some((l2.file_handle(), items))
+                }
+            });
+            (bs, fow, l1_ids, l2_job)
         };
 
-        let flushed = self.flush_block_ids(&candidates, block_size, free_on_written, false)?;
+        let mut flushed = self.flush_block_ids(&l1_candidates, block_size, free_on_written, false)?;
+        if let Some((l2_file, items)) = l2_job {
+            flushed += self.flush_l2_items(&l2_file, &items, block_size, free_on_written, false)?;
+        }
         self.backend.flush()?;
         Ok(flushed)
     }
@@ -595,11 +778,18 @@ impl CacheEngine {
     /// 获取实时性能指标快照
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
         let g = self.inner.lock().unwrap();
-        let (l2_cap, l2_used, l2_pending) = if let Some(ref l2) = g.l2 {
-            (l2.capacity_bytes(), l2.used_bytes(), l2.pending_gather_count())
-        } else {
-            (0, 0, 0)
-        };
+        let (l2_cap, l2_used, l2_dirty_bytes, l2_dirty_blocks, l2_pending) =
+            if let Some(ref l2) = g.l2 {
+                (
+                    l2.capacity_bytes(),
+                    l2.used_bytes(),
+                    l2.dirty_bytes(),
+                    l2.dirty_block_count(),
+                    l2.pending_gather_count(),
+                )
+            } else {
+                (0, 0, 0, 0, 0)
+            };
         self.metrics.snapshot(
             g.l1.capacity_bytes(),
             g.l1.used_bytes(),
@@ -607,6 +797,8 @@ impl CacheEngine {
             g.l1.dirty_block_count(),
             l2_cap,
             l2_used,
+            l2_dirty_bytes,
+            l2_dirty_blocks,
             l2_pending,
             self.paused.load(Ordering::Relaxed),
             self.system_idle.load(Ordering::Relaxed),
@@ -740,6 +932,98 @@ impl CacheEngine {
         self.flush_block_ids(&candidates, block_size, free_on_written, true)
     }
 
+    fn flush_l2_urgent_batch(&self, max_blocks: usize) -> io::Result<usize> {
+        let job = {
+            let g = self.inner.lock().unwrap();
+            let bs = g.config.block_size.bytes();
+            let fow = g.config.defer_write.free_cache_on_written;
+            g.l2.as_ref().and_then(|l2| {
+                let items = l2.collect_dirty_flush_items(None, max_blocks, Instant::now());
+                if items.is_empty() {
+                    None
+                } else {
+                    Some((l2.file_handle(), items, bs, fow))
+                }
+            })
+        };
+        if let Some((file, items, bs, fow)) = job {
+            self.flush_l2_items(&file, &items, bs, fow, true)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// 从 L2 SSD 批量顺序读出脏块并按 2MB 连续大块聚合刷回 NAS/机械盘（全程锁外 I/O）
+    fn flush_l2_items(
+        &self,
+        l2_file: &std::fs::File,
+        items: &[crate::l2::L2FlushItem],
+        block_size: usize,
+        free_on_written: bool,
+        urgent: bool,
+    ) -> io::Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let max_merge_blocks = (2 * 1024 * 1024 / block_size).clamp(64, 512);
+        let mut flushed_count = 0usize;
+        let mut i = 0usize;
+        while i < items.len() {
+            let start_bid = items[i].block_id;
+            let mut j = i + 1;
+            while j < items.len()
+                && items[j].block_id == items[j - 1].block_id + 1
+                && (j - i) < max_merge_blocks
+            {
+                j += 1;
+            }
+            let run_blocks = j - i;
+            let mut merged = vec![0u8; run_blocks * block_size];
+
+            // 合并读取 L2 SSD 中物理连续的槽位，减少 SSD 读系统调用
+            let mut k = 0usize;
+            while k < run_blocks {
+                let src_off = items[i + k].l2_file_offset;
+                let mut m = k + 1;
+                while m < run_blocks
+                    && items[i + m].l2_file_offset == items[i + m - 1].l2_file_offset + block_size as u64
+                {
+                    m += 1;
+                }
+                let dst_slice = &mut merged[k * block_size..m * block_size];
+                pread_exact(l2_file, src_off, dst_slice)?;
+                k = m;
+            }
+
+            self.backend
+                .write_at(start_bid * block_size as u64, &merged)?;
+
+            let written_bytes = merged.len() as u64;
+            if urgent {
+                self.metrics
+                    .urgent_flushed_bytes
+                    .fetch_add(written_bytes, Ordering::Relaxed);
+            } else {
+                self.metrics
+                    .normal_flushed_bytes
+                    .fetch_add(written_bytes, Ordering::Relaxed);
+            }
+
+            {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(ref mut l2) = g.l2 {
+                    for item in &items[i..j] {
+                        l2.mark_dirty_flushed(item.block_id, item.dirty_gen, free_on_written);
+                    }
+                }
+            }
+
+            flushed_count += run_blocks;
+            i = j;
+        }
+        Ok(flushed_count)
+    }
+
     /// 顺序聚合刷盘：将连续的 block_id 合并为单次大 I/O 写入物理盘，显著提升机械硬盘写吞吐
     fn flush_block_ids(
         &self,
@@ -763,18 +1047,21 @@ impl CacheEngine {
         }
 
         let mut flushed_count = 0usize;
+        let max_merge_blocks = (2 * 1024 * 1024 / block_size).clamp(64, 512);
         let mut i = 0usize;
         while i < blocks_to_write.len() {
             let start_bid = blocks_to_write[i].0;
-            let mut merged = blocks_to_write[i].1.clone();
             let mut j = i + 1;
-            // 最多合并 64 个连续块为一次顺序写
+            // 最多合并 2MB 连续块为一次顺序写（跑满 NAS 千兆网 / 机械盘顺序写带宽）
             while j < blocks_to_write.len()
                 && blocks_to_write[j].0 == blocks_to_write[j - 1].0 + 1
-                && (j - i) < 64
+                && (j - i) < max_merge_blocks
             {
-                merged.extend_from_slice(&blocks_to_write[j].1);
                 j += 1;
+            }
+            let mut merged = Vec::with_capacity((j - i) * block_size);
+            for k in i..j {
+                merged.extend_from_slice(&blocks_to_write[k].1);
             }
 
             self.backend
@@ -812,6 +1099,8 @@ impl CacheEngine {
         let metrics = Arc::clone(&self.metrics);
         let paused = Arc::clone(&self.paused);
         let system_idle = Arc::clone(&self.system_idle);
+        let started_at = self.started_at;
+        let last_fg_io_ms = Arc::clone(&self.last_fg_io_ms);
         let shutdown = Arc::clone(&self.shutdown_flag);
 
         let handle = thread::spawn(move || {
@@ -832,20 +1121,24 @@ impl CacheEngine {
                 let idle = system_idle.load(Ordering::Relaxed);
                 let now = Instant::now();
 
-                // 1. 延迟写入调度刷盘
+                // 1. L1 延迟写入调度刷盘（前台忙碌且脏比 < 80% 时自动退让，绝不抢占 NAS / 机械盘通道）
                 let flush_job = {
                     let g = inner.lock().unwrap();
                     let dirty_count = g.l1.dirty_block_count();
                     let dirty_ratio = g.l1.dirty_ratio();
-                    if let Some(plan) =
-                        g.scheduler
-                            .compute_plan(&g.config.defer_write, dirty_count, dirty_ratio, idle)
+                    let ignore_busy = g.config.defer_write.ignore_busy;
+                    if should_yield_to_foreground(started_at, &last_fg_io_ms, dirty_ratio, ignore_busy)
                     {
-                        let ids = g.l1.collect_dirty_candidates(
-                            plan.min_age_secs,
-                            plan.max_blocks,
-                            now,
-                        );
+                        None
+                    } else if let Some(plan) = g.scheduler.compute_plan(
+                        &g.config.defer_write,
+                        dirty_count,
+                        dirty_ratio,
+                        idle,
+                    ) {
+                        let bs = g.config.block_size.bytes();
+                        let batch_cap = plan.max_blocks.min((4 * 1024 * 1024 / bs).clamp(64, 1024));
+                        let ids = g.l1.collect_dirty_candidates(plan.min_age_secs, batch_cap, now);
                         if !ids.is_empty() {
                             let mut payload = Vec::with_capacity(ids.len());
                             for bid in ids {
@@ -854,8 +1147,10 @@ impl CacheEngine {
                                 }
                             }
                             Some((
-                                g.config.block_size.bytes(),
+                                bs,
                                 g.config.defer_write.free_cache_on_written,
+                                dirty_ratio,
+                                ignore_busy,
                                 payload,
                             ))
                         } else {
@@ -866,18 +1161,34 @@ impl CacheEngine {
                     }
                 };
 
-                if let Some((bs, free_on_written, payload)) = flush_job {
+                if let Some((bs, free_on_written, dirty_ratio, ignore_busy, payload)) = flush_job {
+                    // 后台普通刷盘采用 1MB 分片：既能跑满 SMB/HDD 顺序写带宽，又能保证前台介入时 ~50ms 内立即让路
+                    let max_merge = (1024 * 1024 / bs).clamp(32, 256);
                     let mut i = 0;
+                    let mut yielded = false;
                     while i < payload.len() {
+                        if shutdown.load(Ordering::Relaxed)
+                            || should_yield_to_foreground(
+                                started_at,
+                                &last_fg_io_ms,
+                                dirty_ratio,
+                                ignore_busy,
+                            )
+                        {
+                            yielded = true;
+                            break;
+                        }
                         let start_bid = payload[i].0;
-                        let mut merged = payload[i].1.clone();
                         let mut j = i + 1;
                         while j < payload.len()
                             && payload[j].0 == payload[j - 1].0 + 1
-                            && (j - i) < 64
+                            && (j - i) < max_merge
                         {
-                            merged.extend_from_slice(&payload[j].1);
                             j += 1;
+                        }
+                        let mut merged = Vec::with_capacity((j - i) * bs);
+                        for k in i..j {
+                            merged.extend_from_slice(&payload[k].1);
                         }
                         if backend.write_at(start_bid * bs as u64, &merged).is_ok() {
                             metrics
@@ -889,6 +1200,115 @@ impl CacheEngine {
                             }
                         }
                         i = j;
+                    }
+                    if !yielded {
+                        rapid_gather = true;
+                    }
+                }
+
+                // 1B. L2 SSD 延迟写入调度刷盘（按 1MB 连续大块顺序刷回 NAS / 机械盘，前台活跃时自动暂停让路！）
+                let l2_flush_job = {
+                    let g = inner.lock().unwrap();
+                    let ignore_busy = g.config.defer_write.ignore_busy;
+                    g.l2.as_ref().and_then(|l2| {
+                        let dirty_count = l2.dirty_block_count();
+                        let dirty_ratio = l2.dirty_ratio();
+                        if should_yield_to_foreground(
+                            started_at,
+                            &last_fg_io_ms,
+                            dirty_ratio,
+                            ignore_busy,
+                        ) {
+                            return None;
+                        }
+                        let plan = g.scheduler.compute_plan(
+                            &g.config.defer_write,
+                            dirty_count,
+                            dirty_ratio,
+                            idle,
+                        )?;
+                        let bs = g.config.block_size.bytes();
+                        let batch_cap = plan.max_blocks.min((4 * 1024 * 1024 / bs).clamp(64, 1024));
+                        let items = l2.collect_dirty_flush_items(plan.min_age_secs, batch_cap, now);
+                        if items.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                l2.file_handle(),
+                                bs,
+                                g.config.defer_write.free_cache_on_written,
+                                dirty_ratio,
+                                ignore_busy,
+                                items,
+                            ))
+                        }
+                    })
+                };
+
+                if let Some((l2_file, bs, free_on_written, dirty_ratio, ignore_busy, items)) =
+                    l2_flush_job
+                {
+                    let max_merge = (1024 * 1024 / bs).clamp(32, 256);
+                    let mut i = 0usize;
+                    let mut yielded = false;
+                    while i < items.len() {
+                        if shutdown.load(Ordering::Relaxed)
+                            || should_yield_to_foreground(
+                                started_at,
+                                &last_fg_io_ms,
+                                dirty_ratio,
+                                ignore_busy,
+                            )
+                        {
+                            yielded = true;
+                            break;
+                        }
+                        let start_bid = items[i].block_id;
+                        let mut j = i + 1;
+                        while j < items.len()
+                            && items[j].block_id == items[j - 1].block_id + 1
+                            && (j - i) < max_merge
+                        {
+                            j += 1;
+                        }
+                        let run_blocks = j - i;
+                        let mut merged = vec![0u8; run_blocks * bs];
+                        let mut read_ok = true;
+                        let mut k = 0usize;
+                        while k < run_blocks {
+                            let src_off = items[i + k].l2_file_offset;
+                            let mut m = k + 1;
+                            while m < run_blocks
+                                && items[i + m].l2_file_offset
+                                    == items[i + m - 1].l2_file_offset + bs as u64
+                            {
+                                m += 1;
+                            }
+                            if pread_exact(&l2_file, src_off, &mut merged[k * bs..m * bs]).is_err() {
+                                read_ok = false;
+                                break;
+                            }
+                            k = m;
+                        }
+                        if read_ok && backend.write_at(start_bid * bs as u64, &merged).is_ok() {
+                            metrics
+                                .normal_flushed_bytes
+                                .fetch_add(merged.len() as u64, Ordering::Relaxed);
+                            let mut g = inner.lock().unwrap();
+                            if let Some(ref mut l2) = g.l2 {
+                                for item in &items[i..j] {
+                                    l2.mark_dirty_flushed(
+                                        item.block_id,
+                                        item.dirty_gen,
+                                        free_on_written,
+                                    );
+                                }
+                            }
+                        }
+                        i = j;
+                    }
+                    if !yielded {
+                        rapid_gather = true;
                     }
                 }
 
@@ -1018,6 +1438,89 @@ mod tests {
         assert_eq!(read_back2, data2);
         assert!(engine2.metrics_snapshot().l1_read_bytes >= 4096);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_foreground_yield_pauses_then_resumes_background_flush() {
+        let dir = std::env::temp_dir().join("turbocache_core_test_fg_yield");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let disk_path = dir.join("disk.img");
+        let l2_path = dir.join("l2.cache");
+
+        let backend = Arc::new(FileBlockBackend::open_or_create(&disk_path, 4, 0).unwrap());
+        let cfg = CacheTaskConfig {
+            id: "test-fg-yield".into(),
+            name: "前台退让测试".into(),
+            target: TargetBackendConfig::FileImage {
+                path: disk_path.clone(),
+                size_mb: 4,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(l2_path.clone()),
+            l2_size_mb: 4,
+            l2_read_ratio_percent: 50,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig {
+                enabled: true,
+                latency_secs: 1,
+                mode: DeferWriteMode::Intelligent,
+                ignore_busy: false,
+                free_cache_on_written: false,
+                flush_on_sleep: true,
+                skip_flush_on_shutdown: false,
+            },
+            prefetch: PrefetchConfig {
+                prefetch_last_cache: false,
+                lock_cache_content: false,
+                snapshot_path: None,
+            },
+        };
+
+        let engine = CacheEngine::new(cfg, backend.clone()).unwrap();
+        let payload = vec![0x5Au8; 64 * 1024];
+        engine.write(0, &payload).unwrap();
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 4);
+
+        // 持续 1.4 秒模拟前台活跃（超过 latency_secs=1s，但因为前台忙碌且脏比远低于 80%，后台必须退让不刷盘）
+        for _ in 0..7 {
+            thread::sleep(Duration::from_millis(200));
+            engine.notify_foreground_activity();
+        }
+        assert_eq!(
+            engine.metrics_snapshot().l2_dirty_blocks,
+            4,
+            "前台持续活跃且脏比<80%时，后台刷盘应自动退让"
+        );
+
+        // 前台停手后（超过 2.5s 退让窗口），后台应自动恢复并将脏块全部刷回底层盘
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if engine.metrics_snapshot().l2_dirty_blocks == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            engine.metrics_snapshot().l2_dirty_blocks,
+            0,
+            "前台空闲超过退让窗口后，后台应自动完成刷盘"
+        );
+
+        let mut raw = vec![0u8; payload.len()];
+        backend.read_at(0, &mut raw).unwrap();
+        assert_eq!(raw, payload);
+
+        engine.shutdown().unwrap();
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

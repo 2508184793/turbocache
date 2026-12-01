@@ -1035,7 +1035,10 @@ impl AppState {
                 read_mb_s: ((d_read as f64 / 1_048_576.0) * 100.0).round() / 100.0,
                 write_mb_s: ((d_write as f64 / 1_048_576.0) * 100.0).round() / 100.0,
                 hit_rate_percent: snap.cache_hit_rate_percent,
-                dirty_mb: ((snap.l1_dirty_bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0,
+                dirty_mb: (((snap.l1_dirty_bytes + snap.l2_dirty_bytes) as f64 / 1_048_576.0)
+                    * 100.0)
+                    .round()
+                    / 100.0,
             };
             if task.history.len() >= 60 {
                 task.history.pop_front();
