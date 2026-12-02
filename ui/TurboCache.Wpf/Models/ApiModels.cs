@@ -212,12 +212,12 @@ namespace TurboCache.Wpf.Models
 
     public class BenchmarkReport
     {
-        public long simulated_hdd_latency_us { get; set; }
         public long data_size_mb { get; set; }
-        public int block_size_kb { get; set; }
+        public string direct_path { get; set; }
+        public string cached_path { get; set; }
         public List<BenchmarkMetricPair> results { get; set; } = new List<BenchmarkMetricPair>();
-        public double cache_hit_rate_percent { get; set; }
-        public double write_reduction_percent { get; set; }
+        public long l1_read_bytes { get; set; }
+        public long l2_read_bytes { get; set; }
         public long elapsed_total_ms { get; set; }
     }
 

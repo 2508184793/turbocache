@@ -327,16 +327,14 @@ namespace TurboCache.Wpf.Services
             }
         }
 
-        public async Task<BenchmarkReport> RunBenchmarkAsync(long latencyUs, long sizeMb, int blockKb, string mode)
+        public async Task<BenchmarkReport> RunTaskBenchmarkAsync(string taskId, long sizeMb)
         {
-            var raw = await SendJsonAsync(HttpMethod.Post, "/api/benchmark", new
+            var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
+            using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
             {
-                simulated_hdd_latency_us = latencyUs,
-                data_size_mb = sizeMb,
-                block_size_kb = blockKb,
-                defer_write_mode = mode
-            });
-            return _json.Deserialize<BenchmarkReport>(raw);
+                var raw = await SendJsonAsync(HttpMethod.Post, path, new { data_size_mb = sizeMb }, client);
+                return _json.Deserialize<BenchmarkReport>(raw);
+            }
         }
 
         private async Task<string> GetRawAsync(string path)
@@ -354,13 +352,14 @@ namespace TurboCache.Wpf.Services
             return text;
         }
 
-        private async Task<string> SendJsonAsync(HttpMethod method, string path, object body)
+        private async Task<string> SendJsonAsync(HttpMethod method, string path, object body, HttpClient client = null)
         {
+            client = client ?? _http;
             var json = body != null ? _json.Serialize(body) : null;
-            var resp = await _http.SendAsync(CreateRequest(method, path, json));
+            var resp = await client.SendAsync(CreateRequest(method, path, json));
             if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
-                resp = await _http.SendAsync(CreateRequest(method, path, json, forceReloadToken: true));
+                resp = await client.SendAsync(CreateRequest(method, path, json, forceReloadToken: true));
             }
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)

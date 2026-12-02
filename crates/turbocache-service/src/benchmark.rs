@@ -6,6 +6,9 @@ use turbocache_core::{
     DeferWriteMode, FileBlockBackend, GatherInterval, PrefetchConfig, TargetBackendConfig,
 };
 
+#[cfg(windows)]
+pub mod task;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BenchmarkRequest {
     /// 保留字段以兼容旧版 API（已移除人工延迟，恒按真实磁盘 0 延迟执行）
@@ -26,6 +29,19 @@ pub struct BenchmarkMetricPair {
     pub direct_value: f64,
     pub cached_value: f64,
     pub speedup_factor: f64,
+}
+
+impl BenchmarkMetricPair {
+    fn new(name: &str, unit: &str, direct: f64, cached: f64) -> Self {
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        Self {
+            name: name.into(),
+            unit: unit.into(),
+            direct_value: round(direct),
+            cached_value: round(cached),
+            speedup_factor: round(cached / direct.max(0.01)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,14 +210,7 @@ pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport
     drop(backend);
     let _ = std::fs::remove_dir_all(&bench_dir);
 
-    let round2 = |v: f64| (v * 100.0).round() / 100.0;
-    let pair = |name: &str, unit: &str, d: f64, c: f64| BenchmarkMetricPair {
-        name: name.to_string(),
-        unit: unit.to_string(),
-        direct_value: round2(d),
-        cached_value: round2(c),
-        speedup_factor: round2(c / d.max(0.01)),
-    };
+    let pair = BenchmarkMetricPair::new;
 
     Ok(BenchmarkReport {
         simulated_hdd_latency_us: latency_us,

@@ -410,6 +410,16 @@ fn route(
         }
 
         match (method, action) {
+            #[cfg(windows)]
+            ("POST", Some("benchmark")) if segs.len() == 2 => {
+                let Ok(req) = serde_json::from_str::<crate::benchmark::task::TaskBenchmarkRequest>(body) else {
+                    return (400, json!({ "error": "跑分参数无效" }));
+                };
+                return match state.benchmark_task(id, req.data_size_mb) {
+                    Ok(report) => (200, json!(report)),
+                    Err(error) => (400, json!({ "error": error })),
+                };
+            }
             ("GET", None) => match state.get_task_summary(id) {
                 Some(s) => return (200, serde_json::to_value(s).unwrap_or_default()),
                 None => return (404, json!({ "error": format!("任务 {} 不存在", id) })),

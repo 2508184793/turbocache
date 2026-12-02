@@ -894,7 +894,12 @@ namespace TurboCache.Wpf.Windows
 
         private void BtnBenchmark_Click(object sender, RoutedEventArgs e)
         {
-            var win = new BenchmarkWindow(_api) { Owner = this };
+            if (!(LstTasks.SelectedItem is TaskSummary task))
+            {
+                TxtStatus.Text = "请先选择要跑分的缓存任务";
+                return;
+            }
+            var win = new BenchmarkWindow(_api, task) { Owner = this };
             win.ShowDialog();
         }
 

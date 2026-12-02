@@ -589,6 +589,44 @@ impl AppState {
         g.get(id).map(ManagedTask::summary)
     }
 
+    #[cfg(windows)]
+    pub fn benchmark_task(
+        &self,
+        id: &str,
+        size_mb: u64,
+    ) -> Result<crate::benchmark::task::TaskBenchmarkReport, String> {
+        let _change = self
+            .config_change
+            .try_lock()
+            .map_err(|_| "任务配置正在变更或已有跑分在运行")?;
+        let (source, mount, engine) = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or("任务不存在")?;
+            let source = match task.engine.config().target {
+                TargetBackendConfig::DirectoryProxy { source_dir, .. } => source_dir,
+                TargetBackendConfig::WindowsVolume { .. } => task
+                    .volume_takeover
+                    .as_ref()
+                    .map(|guard| guard.source_root_path())
+                    .ok_or("当前原盘模式没有可用的直通测试路径")?,
+                TargetBackendConfig::FileImage { .. } => {
+                    return Err("文件镜像任务没有可用的加速文件路径".into());
+                }
+            };
+            let drive = task
+                .mounted_drive
+                .as_deref()
+                .filter(|_| task.winfsp_mount.is_some())
+                .ok_or("请先挂载所选加速任务")?;
+            let mount = PathBuf::from(format!("{}\\", drive.trim_end_matches('\\')));
+            (source, mount, Arc::clone(&task.engine))
+        };
+        if engine.metrics_snapshot().paused {
+            return Err("请先恢复所选任务的缓存".into());
+        }
+        crate::benchmark::task::run(&source, &mount, &engine, size_mb)
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
         // 删除前先刷盘校验：若仍有脏数据且目标盘/NAS 刷盘失败，中止删除以保留重试机会，避免数据丢失！
