@@ -25,8 +25,15 @@ namespace TurboCache.Wpf.Windows
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
 
+        private const int WM_DEVICECHANGE = 0x0219;
+        private const int DBT_DEVNODES_CHANGED = 0x0007;
+        private const int DBT_DEVICEARRIVAL = 0x8000;
+        private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+
         private readonly ApiClient _api = new ApiClient();
         private readonly DispatcherTimer _timer = new DispatcherTimer();
+        private readonly DispatcherTimer _deviceDebounce = new DispatcherTimer();
+        private readonly Dictionary<string, long> _seenDeviceEventSeq = new Dictionary<string, long>();
         private List<TaskSummary> _tasks = new List<TaskSummary>();
         private SystemInfo _sysInfo;
         private string _selectedTaskId;
@@ -48,6 +55,39 @@ namespace TurboCache.Wpf.Windows
             Closing += MainWindow_Closing;
             _timer.Interval = TimeSpan.FromSeconds(1);
             _timer.Tick += async (_, __) => await RefreshAllAsync();
+            _deviceDebounce.Interval = TimeSpan.FromMilliseconds(250);
+            _deviceDebounce.Tick += async (_, __) =>
+            {
+                _deviceDebounce.Stop();
+                if (_exiting) return;
+                try { await _api.CheckDevicesAsync(); } catch { }
+                await RefreshAllAsync();
+            };
+        }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            if (PresentationSource.FromVisual(this) is HwndSource source)
+            {
+                source.AddHook(WndProc);
+            }
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_DEVICECHANGE && !_exiting)
+            {
+                int evt = wParam.ToInt32();
+                if (evt == DBT_DEVICEARRIVAL
+                    || evt == DBT_DEVICEREMOVECOMPLETE
+                    || evt == DBT_DEVNODES_CHANGED)
+                {
+                    _deviceDebounce.Stop();
+                    _deviceDebounce.Start();
+                }
+            }
+            return IntPtr.Zero;
         }
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -327,21 +367,14 @@ namespace TurboCache.Wpf.Windows
                     }
                     catch (Exception flushEx)
                     {
-                        // 刷盘失败时绝不静默丢数据退出：保留重试机会！
-                        var choice = MessageBox.Show(
-                            $"退出前刷盘失败（目标盘或 NAS 可能暂时不可达）：\n{flushEx.Message}\n\n选择「是」取消退出并保留脏数据（建议待盘恢复后再试）；\n选择「否」仍强制退出（未刷数据将保存在 L2 崩溃恢复日志中）。",
-                            "刷盘失败 — 保护未落盘数据",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Warning);
-                        if (choice == MessageBoxResult.Yes)
-                        {
-                            _exiting = false;
-                            _forceExit = false;
-                            SystemEvents.PowerModeChanged += OnPowerModeChanged;
-                            _timer.Start();
-                            TxtStatus.Text = "已取消退出：脏数据仍安全保留在缓存中，待目标盘恢复后可重试刷盘";
-                            return;
-                        }
+                        MessageBox.Show(this, $"退出前刷盘失败，后台服务将继续保留缓存。请恢复原盘连接后重试。\n\n{flushEx.Message}",
+                            "刷盘失败，已取消退出", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        _exiting = false;
+                        _forceExit = false;
+                        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                        _timer.Start();
+                        TxtStatus.Text = "已取消退出，等待原盘恢复。";
+                        return;
                     }
                 }
 
@@ -465,6 +498,7 @@ namespace TurboCache.Wpf.Windows
             {
                 _sysInfo = await _api.GetSystemInfoAsync();
                 _tasks = await _api.GetTasksAsync();
+                ProcessDeviceAlerts();
                 UpdateSystemUi();
                 UpdateTaskListUi();
                 UpdateDetailUi();
@@ -476,6 +510,43 @@ namespace TurboCache.Wpf.Windows
             finally
             {
                 _refreshing = false;
+            }
+        }
+
+        private void ProcessDeviceAlerts()
+        {
+            foreach (var task in _tasks)
+            {
+                if (task?.config == null || task.device_event_seq <= 0 || string.IsNullOrWhiteSpace(task.device_alert))
+                    continue;
+                string id = task.config.id;
+                if (_seenDeviceEventSeq.TryGetValue(id, out long seen) && seen >= task.device_event_seq)
+                    continue;
+                _seenDeviceEventSeq[id] = task.device_event_seq;
+
+                long dirtyBytes = (task.metrics?.l1_dirty_bytes ?? 0) + (task.metrics?.l2_dirty_bytes ?? 0);
+                TxtStatus.Text = $"[{task.config.name}] {task.device_alert}";
+
+                if (task.device_offline)
+                {
+                    var icon = dirtyBytes > 0 ? Forms.ToolTipIcon.Error : Forms.ToolTipIcon.Warning;
+                    string title = dirtyBytes > 0
+                        ? $"TurboCache 警告 — 硬盘被拔出且有未落盘数据！"
+                        : $"TurboCache — 检测到硬盘已拔出";
+                    _trayIcon?.ShowBalloonTip(5000, title, task.device_alert, icon);
+
+                    if (dirtyBytes > 0 && IsVisible)
+                    {
+                        MessageBox.Show(this, task.device_alert, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
+                else
+                {
+                    string title = task.safely_detached
+                        ? "TurboCache — 已断开加速"
+                        : "TurboCache — 硬盘已重新连接";
+                    _trayIcon?.ShowBalloonTip(3500, title, task.device_alert, Forms.ToolTipIcon.Info);
+                }
             }
         }
 
@@ -542,8 +613,8 @@ namespace TurboCache.Wpf.Windows
         {
             var t = CurrentTask;
             bool hasTask = t != null;
-            bool cacheAvailable = hasTask && (!t.IsWholeVolume || t.takeover_active);
-            BtnEditTask.IsEnabled = hasTask;
+            bool cacheAvailable = hasTask && !t.device_offline && !t.safely_detached && (!t.IsWholeVolume || t.takeover_active);
+            BtnEditTask.IsEnabled = hasTask && !t.device_offline;
             BtnPauseResume.IsEnabled = hasTask;
             BtnFlush.IsEnabled = cacheAvailable;
             BtnClear.IsEnabled = cacheAvailable || t?.native_volume_active == true;
@@ -552,8 +623,14 @@ namespace TurboCache.Wpf.Windows
             BtnWorkload.IsEnabled = t?.IsImageTask == true;
 
             long allDirtyBytes = _tasks.Sum(x => (x.metrics?.l1_dirty_bytes ?? 0) + (x.metrics?.l2_dirty_bytes ?? 0));
+            var offlineTask = _tasks.FirstOrDefault(x => x.device_offline);
             var errTask = _tasks.FirstOrDefault(x => x.metrics != null && x.metrics.flush_error_count > 0);
-            if (errTask != null)
+            if (offlineTask != null)
+            {
+                TxtStatus.Text = $"硬件离线 [{offlineTask.config?.name}]：{offlineTask.device_alert ?? offlineTask.backend_mode}";
+                SetTrayTooltipSafe($"TurboCache — 硬盘已拔出 ({offlineTask.config?.name})");
+            }
+            else if (errTask != null)
             {
                 TxtStatus.Text = $"刷盘告警 [{errTask.config?.name}]：目标盘/NAS 暂不可达（{errTask.metrics.last_flush_error}），脏数据已安全暂存在缓存等待恢复";
                 SetTrayTooltipSafe("TurboCache — 目标盘暂不可达 (脏数据待恢复)");
@@ -570,6 +647,7 @@ namespace TurboCache.Wpf.Windows
             if (!hasTask)
             {
                 BtnOpenDrive.Visibility = Visibility.Collapsed;
+                BtnEject.Visibility = Visibility.Collapsed;
                 TxtSelectedTaskHeader.Text = "尚未创建缓存任务 — 点击左上角「+ 新建缓存任务」添加加速目标";
                 KpiHitRate.Text = "0.00%";
                 KpiHitSub.Text = "L1: 0.0 MB | L2: 0.0 MB";
@@ -586,7 +664,15 @@ namespace TurboCache.Wpf.Windows
 
             var m = t.metrics;
             var c = t.config;
-            if (t.IsWholeVolume && !t.IsWholeVolumeActive)
+            if (t.device_offline)
+            {
+                BtnPauseResume.Content = "重试恢复";
+            }
+            else if (t.safely_detached)
+            {
+                BtnPauseResume.Content = t.IsWholeVolume ? "重新接管" : "重新挂载";
+            }
+            else if (t.IsWholeVolume && !t.IsWholeVolumeActive)
             {
                 BtnPauseResume.Content = _sysInfo?.is_admin == true ? "重试接管" : "提权接管";
             }
@@ -595,7 +681,7 @@ namespace TurboCache.Wpf.Windows
                 BtnPauseResume.Content = m.paused ? "恢复缓存" : "暂停缓存";
             }
 
-            if ((!t.IsWholeVolume || t.takeover_active) && !string.IsNullOrEmpty(t.mounted_drive))
+            if (!t.device_offline && !t.safely_detached && (!t.IsWholeVolume || t.takeover_active) && !string.IsNullOrEmpty(t.mounted_drive))
             {
                 BtnOpenDrive.Content = t.takeover_active
                     ? $"打开 {t.mounted_drive} 原盘"
@@ -606,6 +692,8 @@ namespace TurboCache.Wpf.Windows
             {
                 BtnOpenDrive.Visibility = Visibility.Collapsed;
             }
+            BtnEject.Visibility = t.CanEject ? Visibility.Visible : Visibility.Collapsed;
+            BtnEject.IsEnabled = t.CanEject;
             TxtSelectedTaskHeader.Text = $"实时趋势 — {c.name} [{t.backend_mode}]";
 
             KpiHitRate.Text = $"{m.cache_hit_rate_percent:F2}%";
@@ -649,7 +737,14 @@ namespace TurboCache.Wpf.Windows
                 new StatRow { MetricName = "L2 累计写入量", MetricValue = FmtMb(m.l2_written_bytes), Description = $"L2 TRIM: {(c.l2_trim_enabled ? "启用" : "关闭")} | 收集间隔: {c.l2_gather_interval}" },
                 new StatRow { MetricName = "顺序预读 / 预取 / TRIM", MetricValue = $"{m.readahead_blocks} / {m.prefetched_blocks} / {m.trim_discarded_blocks} 块", Description = $"连续冷读自动预读 | 开机预取: {(c.prefetch?.prefetch_last_cache == true ? "启用" : "关闭")} | 锁定热块: {(c.prefetch?.lock_cache_content == true ? "启用" : "关闭")}" },
             };
-            GridStats.ItemsSource = rows;
+            GridStats.ItemsSource = t.mounted_drives?.Count > 1 && t.volume_stats != null
+                ? rows.Concat(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
+                {
+                    MetricName = $"{entry.Key} 分区读写",
+                    MetricValue = $"读 {FmtMb(entry.Value.read_bytes)} / 写 {FmtMb(entry.Value.write_bytes)}",
+                    Description = $"L1 命中 {FmtMb(entry.Value.l1_read_bytes)} / L2 命中 {FmtMb(entry.Value.l2_read_bytes)}"
+                })).ToArray()
+                : rows;
         }
 
         private void LstTasks_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -687,8 +782,8 @@ namespace TurboCache.Wpf.Windows
                 e.Handled = true;
                 return;
             }
-            bool cacheAvailable = !t.IsWholeVolume || t.takeover_active;
-            bool canOpenDrive = (!t.IsWholeVolume || t.takeover_active) && !string.IsNullOrEmpty(t.mounted_drive);
+            bool cacheAvailable = !t.device_offline && !t.safely_detached && (!t.IsWholeVolume || t.takeover_active);
+            bool canOpenDrive = !t.device_offline && !t.safely_detached && (!t.IsWholeVolume || t.takeover_active) && !string.IsNullOrEmpty(t.mounted_drive);
             MnuTaskOpenDrive.Visibility = canOpenDrive ? Visibility.Visible : Visibility.Collapsed;
             if (canOpenDrive)
             {
@@ -696,8 +791,20 @@ namespace TurboCache.Wpf.Windows
                     ? $"打开 {t.mounted_drive} 原盘"
                     : $"打开 {t.mounted_drive} 加速盘";
             }
+            MnuTaskEject.Visibility = t.CanEject ? Visibility.Visible : Visibility.Collapsed;
+            MnuTaskEject.Header = t.takeover_active
+                ? $"刷盘并停止接管 {t.DriveDisplay}"
+                : $"安全卸载加速盘 {t.mounted_drive}";
 
-            if (t.IsWholeVolume && !t.IsWholeVolumeActive)
+            if (t.device_offline)
+            {
+                MnuTaskPauseResume.Header = "重试恢复连接";
+            }
+            else if (t.safely_detached)
+            {
+                MnuTaskPauseResume.Header = t.IsWholeVolume ? "重新接管原盘" : "重新挂载加速盘";
+            }
+            else if (t.IsWholeVolume && !t.IsWholeVolumeActive)
             {
                 MnuTaskPauseResume.Header = _sysInfo?.is_admin == true ? "重试接管原盘" : "提权接管原盘";
             }
@@ -706,7 +813,7 @@ namespace TurboCache.Wpf.Windows
                 MnuTaskPauseResume.Header = t.metrics?.paused == true ? "恢复缓存" : "暂停缓存";
             }
 
-            MnuTaskEdit.IsEnabled = true;
+            MnuTaskEdit.IsEnabled = !t.device_offline;
             MnuTaskPauseResume.IsEnabled = true;
             MnuTaskFlush.IsEnabled = cacheAvailable;
             MnuTaskClear.IsEnabled = cacheAvailable || t.native_volume_active;
@@ -787,21 +894,61 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
 
-            bool pause = task.IsWholeVolume
+            bool needsReattach = task.device_offline || task.safely_detached || (task.IsWholeVolume && !task.IsWholeVolumeActive);
+            bool pause = !needsReattach && (task.IsWholeVolume
                 ? (task.takeover_active ? !task.metrics.paused : task.native_volume_active)
-                : !task.metrics.paused;
+                : !task.metrics.paused);
             try
             {
                 await _api.TaskActionAsync(task.config.id, pause ? "pause" : "resume");
-                TxtStatus.Text = task.IsWholeVolume && !task.takeover_active
-                    ? (pause ? "已暂停原盘 L2" : "原盘已成功接管并开始加速")
-                    : (pause ? "已安全刷盘并暂停缓存" : "已恢复缓存加速");
+                TxtStatus.Text = needsReattach
+                    ? (task.IsWholeVolume ? "原盘已成功重新接管并恢复加速" : "加速盘已重新挂载并恢复加速")
+                    : (task.IsWholeVolume && !task.takeover_active
+                        ? (pause ? "已暂停原盘 L2" : "原盘已成功接管并开始加速")
+                        : (pause ? "已安全刷盘并暂停缓存" : "已恢复缓存加速"));
                 await RefreshAllAsync();
             }
             catch (Exception ex)
             {
-                if (task.IsWholeVolume) await RefreshAllAsync();
+                await RefreshAllAsync();
                 MessageBox.Show(ex.Message, "操作失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async void BtnEject_Click(object sender, RoutedEventArgs e)
+        {
+            var task = CurrentTask;
+            if (task == null || !task.CanEject) return;
+
+            long dirtyBytes = (task.metrics?.l1_dirty_bytes ?? 0) + (task.metrics?.l2_dirty_bytes ?? 0);
+            string dirtyHint = dirtyBytes > 0
+                ? $"\n\n当前有 {FmtMb(dirtyBytes)} 待写数据。"
+                : "";
+            string msg = task.takeover_active
+                ? $"确定停止接管 {task.DriveDisplay}？程序会停止加速、刷盘并还原原盘符。\n\n如果要拔盘，请等 Windows 托盘确认可安全移除。{dirtyHint}"
+                : $"确定刷盘并关闭加速盘 {task.mounted_drive}？如果要拔盘，请等 Windows 托盘确认可安全移除。{dirtyHint}";
+
+            if (MessageBox.Show(this, msg, "刷盘并断开", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+
+            BtnEject.IsEnabled = false;
+            TxtStatus.Text = $"正在刷盘并安全卸载 {task.DriveDisplay ?? task.mounted_drive}，请稍候...";
+            try
+            {
+                var updated = await _api.EjectTaskAsync(task.config.id);
+                if (updated?.device_event_seq > 0)
+                {
+                    _seenDeviceEventSeq[task.config.id] = updated.device_event_seq;
+                }
+                string doneMsg = updated?.device_alert ?? "加速盘已关闭。如需拔盘，请先在 Windows 托盘安全弹出。";
+                TxtStatus.Text = doneMsg;
+                await RefreshAllAsync();
+                MessageBox.Show(this, doneMsg, "已断开加速", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                await RefreshAllAsync();
+                MessageBox.Show(this, ex.Message, "断开加速失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -880,7 +1027,24 @@ namespace TurboCache.Wpf.Windows
 
         private void BtnOpenDrive_Click(object sender, RoutedEventArgs e)
         {
-            var drv = CurrentTask?.mounted_drive;
+            var task = CurrentTask;
+            if (task?.mounted_drives?.Count > 1)
+            {
+                var menu = new System.Windows.Controls.ContextMenu { PlacementTarget = sender as UIElement };
+                foreach (var drive in task.mounted_drives)
+                {
+                    var item = new System.Windows.Controls.MenuItem { Header = $"打开 {drive}" };
+                    item.Click += (s, args) => OpenDrive(drive);
+                    menu.Items.Add(item);
+                }
+                menu.IsOpen = true;
+                return;
+            }
+            OpenDrive(task?.mounted_drive);
+        }
+
+        private void OpenDrive(string drv)
+        {
             if (string.IsNullOrEmpty(drv)) return;
             try
             {

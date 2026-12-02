@@ -38,7 +38,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="32"/>
                                 <RowDefinition Height="32"/>
-                                <RowDefinition Height="34"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
@@ -52,13 +52,58 @@
                                 <ComboBoxItem Content="虚拟块镜像文件（.img，免驱动立即可实测读写加速）" Tag="FileImage"/>
                             </ComboBox>
 
-                            <TextBlock x:Name="LblTarget" Grid.Row="2" Grid.Column="0" Text="选择硬盘分区：" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="LblTarget" Grid.Row="2" Grid.Column="0" Text="选择硬盘分区：" VerticalAlignment="Top" Margin="0,8,0,0"/>
 
-                            <!-- 模式 A：整盘逻辑卷可视化下拉选择器 -->
-                            <ComboBox x:Name="CmbVolumePicker" Grid.Row="2" Grid.Column="1" Margin="0,3" Visibility="Visible"/>
+                            <ListBox x:Name="CmbVolumePicker" Grid.Row="2" Grid.Column="1" Margin="0,3"
+                                     SelectionMode="Multiple" MinHeight="88" MaxHeight="160"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     SelectionChanged="VolumeSelectionChanged">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                        <Setter Property="Padding" Value="6,4"/>
+                                        <Setter Property="Cursor" Value="Hand"/>
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListBoxItem">
+                                                    <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                                            Padding="{TemplateBinding Padding}" CornerRadius="3" Margin="1">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <CheckBox IsHitTestVisible="False" Focusable="False"
+                                                                      VerticalAlignment="Center" Margin="0,0,8,0"
+                                                                      IsChecked="{Binding IsSelected, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"/>
+                                                            <ContentPresenter VerticalAlignment="Center"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsSelected" Value="True">
+                                                            <Setter TargetName="Bd" Property="Background" Value="#E6F2FC"/>
+                                                            <Setter Property="Foreground" Value="#0F548C"/>
+                                                        </Trigger>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="Bd" Property="Background" Value="#F0F5FA"/>
+                                                        </Trigger>
+                                                        <MultiTrigger>
+                                                            <MultiTrigger.Conditions>
+                                                                <Condition Property="IsSelected" Value="True"/>
+                                                                <Condition Property="IsMouseOver" Value="True"/>
+                                                            </MultiTrigger.Conditions>
+                                                            <Setter TargetName="Bd" Property="Background" Value="#D7EAF9"/>
+                                                        </MultiTrigger>
+                                                        <Trigger Property="IsEnabled" Value="False">
+                                                            <Setter Property="Foreground" Value="#9AA6B5"/>
+                                                            <Setter Property="Cursor" Value="Arrow"/>
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                            </ListBox>
 
                             <!-- 模式 B/C：路径输入框 + 点击浏览按钮 -->
-                            <DockPanel x:Name="PanelPathPicker" Grid.Row="2" Grid.Column="1" Margin="0,3" Visibility="Collapsed" LastChildFill="True">
+                            <DockPanel x:Name="PanelPathPicker" Grid.Row="2" Grid.Column="1" Height="28" Margin="0,3" Visibility="Collapsed" LastChildFill="True">
                                 <Button x:Name="BtnBrowseTarget" DockPanel.Dock="Right" Content="浏览..." Style="{StaticResource ToolbarBtn}" Margin="6,0,0,0" Padding="12,3" Click="BtnBrowseTarget_Click"/>
                                 <TextBox x:Name="TxtTargetPath" VerticalContentAlignment="Center"/>
                             </DockPanel>

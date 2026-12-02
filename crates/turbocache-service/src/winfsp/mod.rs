@@ -27,6 +27,8 @@ use turbocache_core::CacheEngine;
 
 struct FsState {
     source_dir: PathBuf,
+    slot_namespace: Option<String>,
+    stats: Arc<VolumeCounters>,
     volume_label: String,
     read_only: bool,
     backend: Arc<VirtualFileSpaceBackend>,
@@ -35,7 +37,30 @@ struct FsState {
     meta_cache: Mutex<HashMap<String, (std::time::Instant, fs::Metadata)>>,
 }
 
+#[derive(Default)]
+struct VolumeCounters {
+    read: AtomicU64,
+    write: AtomicU64,
+    l1: AtomicU64,
+    l2: AtomicU64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VolumeStats {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub l1_read_bytes: u64,
+    pub l2_read_bytes: u64,
+}
+
 impl FsState {
+    fn slot_key<'a>(&self, relative: &'a str) -> std::borrow::Cow<'a, str> {
+        match &self.slot_namespace {
+            Some(namespace) => format!("{namespace}\\{relative}").into(),
+            None => relative.into(),
+        }
+    }
+
     fn get_metadata_cached(&self, rel_lower: &str, full_path: &Path) -> io::Result<fs::Metadata> {
         {
             let cache = self.meta_cache.lock().unwrap();
@@ -305,7 +330,7 @@ unsafe extern "system" fn cb_open(
     fill_file_info(&meta, &mut info);
     let (slot_id, logical_size) = if !is_dir {
         let (id, sz) = st.backend.resolve_slot_for_open(
-            &rel_lower,
+            &st.slot_key(&rel_lower),
             &full_path,
             meta.file_size(),
             meta.last_write_time(),
@@ -390,7 +415,7 @@ unsafe extern "system" fn cb_create(
     let slot_id = if !is_dir {
         let id = st
             .backend
-            .resolve_slot(&rel_lower, &full_path, 0, meta.last_write_time());
+            .resolve_slot(&st.slot_key(&rel_lower), &full_path, 0, meta.last_write_time());
         if let Some(f) = created_file {
             st.backend.register_write_handle(id, f);
         }
@@ -475,8 +500,11 @@ unsafe extern "system" fn cb_read(
     let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
     let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
     let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, offset);
-    match st.engine.read(voff, slice) {
-        Ok(()) => {
+    match st.engine.read_with_breakdown(voff, slice) {
+        Ok(read) => {
+            st.stats.read.fetch_add(to_read as u64, Ordering::Relaxed);
+            st.stats.l1.fetch_add(read.l1_bytes, Ordering::Relaxed);
+            st.stats.l2.fetch_add(read.l2_bytes, Ordering::Relaxed);
             *p_bytes = to_read as u32;
             STATUS_SUCCESS
         }
@@ -543,6 +571,7 @@ unsafe extern "system" fn cb_write(
     if let Err(e) = st.engine.write(voff, slice) {
         return io_err_to_ntstatus(e);
     }
+    st.stats.write.fetch_add(write_len as u64, Ordering::Relaxed);
     *p_bytes = write_len as u32;
     if !file_info.is_null() {
         h.snapshot_file_info(&mut *file_info);
@@ -715,7 +744,7 @@ unsafe extern "system" fn cb_cleanup(
         drop(h.write_handle.lock().unwrap().take());
         st.invalidate_meta(&h.rel_key_lower);
         st.backend
-            .delete_path_safely(&h.rel_key_lower, &h.full_path, h.is_dir, &st.engine);
+            .delete_path_safely(&st.slot_key(&h.rel_key_lower), &h.full_path, h.is_dir, &st.engine);
     }
 }
 
@@ -741,10 +770,11 @@ unsafe extern "system" fn cb_rename(
     st.invalidate_meta(&h.rel_key_lower);
     st.invalidate_meta(&new_rel);
     match st.backend.rename_path_safely(
-        &h.rel_key_lower,
-        &new_rel,
+        &st.slot_key(&h.rel_key_lower),
+        &st.slot_key(&new_rel),
         &h.full_path,
         &new_full,
+        h.is_dir,
         &st.engine,
     ) {
         Ok(()) => STATUS_SUCCESS,
@@ -813,7 +843,7 @@ unsafe extern "system" fn cb_read_directory(
                 st.put_metadata_cache(&child_rel, meta.clone());
                 fill_file_info(&meta, &mut dir_info.file_info);
                 if !meta.is_dir() {
-                    if let Some(logical) = st.backend.logical_size_by_rel(&child_rel) {
+                    if let Some(logical) = st.backend.logical_size_by_rel(&st.slot_key(&child_rel)) {
                         if logical != dir_info.file_info.file_size {
                             dir_info.file_info.file_size = logical;
                             dir_info.file_info.allocation_size = (logical + 4095) & !4095;
@@ -872,6 +902,7 @@ pub struct WinFspMountHandle {
     state_ptr: *mut FsState,
     backend: Arc<VirtualFileSpaceBackend>,
     cross_session_link: Option<CrossSessionDriveLink>,
+    stats: Arc<VolumeCounters>,
 }
 
 unsafe impl Send for WinFspMountHandle {}
@@ -894,6 +925,7 @@ impl WinFspMountHandle {
             read_only_volume,
             None,
             None,
+            None,
         )
     }
 
@@ -906,6 +938,7 @@ impl WinFspMountHandle {
         read_only_volume: bool,
         volume_serial: Option<u32>,
         file_system_name: Option<&str>,
+        slot_namespace: Option<String>,
     ) -> Result<Self, String> {
         let Some(api) = load_winfsp_api() else {
             return Err("未检测到 WinFsp 运行时 (winfsp-x64.dll)，请先安装 WinFsp".into());
@@ -945,8 +978,11 @@ impl WinFspMountHandle {
             return Err(format!("FspFileSystemCreate 失败 (NTSTATUS=0x{:08X})", st as u32));
         }
 
+        let stats = Arc::new(VolumeCounters::default());
         let state_box = Box::new(FsState {
             source_dir,
+            slot_namespace,
+            stats: Arc::clone(&stats),
             volume_label,
             read_only: read_only_volume,
             backend: Arc::clone(&backend),
@@ -992,7 +1028,23 @@ impl WinFspMountHandle {
             state_ptr,
             backend,
             cross_session_link,
+            stats,
         })
+    }
+
+    pub fn stats(&self) -> VolumeStats {
+        VolumeStats {
+            read_bytes: self.stats.read.load(Ordering::Relaxed),
+            write_bytes: self.stats.write.load(Ordering::Relaxed),
+            l1_read_bytes: self.stats.l1.load(Ordering::Relaxed),
+            l2_read_bytes: self.stats.l2.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset_stats(&self) {
+        for counter in [&self.stats.read, &self.stats.write, &self.stats.l1, &self.stats.l2] {
+            counter.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn unmount_now(&mut self) {

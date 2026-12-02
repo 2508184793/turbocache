@@ -29,6 +29,7 @@
                     <Separator Margin="4,0,10,0" Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}"/>
                     <Button x:Name="BtnL2Mgr" Content="L2 存储管理" Style="{StaticResource ToolbarBtn}" Click="BtnL2Mgr_Click"/>
                     <Button x:Name="BtnOpenDrive" Content="打开加速盘" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="Bold" Visibility="Collapsed" Click="BtnOpenDrive_Click"/>
+                    <Button x:Name="BtnEject" Content="刷盘并断开" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentAmberBrush}" FontWeight="SemiBold" Visibility="Collapsed" ToolTip="停止加速并刷盘。拔盘前仍需在 Windows 托盘安全弹出。" Click="BtnEject_Click"/>
                     <Button x:Name="BtnBenchmark" Content="读写加速跑分" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Click="BtnBenchmark_Click"/>
                     <Button x:Name="BtnWorkload" Content="施加演示负载" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="SemiBold" Click="BtnWorkload_Click"/>
                 </StackPanel>
@@ -80,6 +81,7 @@
                             <ListBox.ContextMenu>
                                 <ContextMenu x:Name="CtxTaskMenu">
                                     <MenuItem x:Name="MnuTaskOpenDrive" Header="打开加速盘" FontWeight="SemiBold" Click="BtnOpenDrive_Click"/>
+                                    <MenuItem x:Name="MnuTaskEject" Header="刷盘并断开加速" Foreground="#B45309" FontWeight="SemiBold" Click="BtnEject_Click"/>
                                     <MenuItem x:Name="MnuTaskEdit" Header="编辑配置..." Click="BtnEditTask_Click"/>
                                     <MenuItem x:Name="MnuTaskPauseResume" Header="暂停缓存" Click="BtnPauseResume_Click"/>
                                     <Separator/>
@@ -94,8 +96,8 @@
                                 <DataTemplate>
                                     <Border Padding="8,7" Margin="0,0,0,5" CornerRadius="6" Background="#F7FAFE" BorderBrush="#DCE5F2" BorderThickness="1">
                                         <DockPanel>
-                                            <Border DockPanel.Dock="Right" Background="#E6F4EA" CornerRadius="4" Padding="6,2" Margin="6,0,0,0" VerticalAlignment="Top">
-                                                <TextBlock Text="{Binding StatusBadge, Mode=OneWay}" FontSize="10.5" Foreground="#10893E" FontWeight="SemiBold"/>
+                                            <Border DockPanel.Dock="Right" Background="{Binding StatusBadgeBg, Mode=OneWay}" CornerRadius="4" Padding="6,2" Margin="6,0,0,0" VerticalAlignment="Top">
+                                                <TextBlock Text="{Binding StatusBadge, Mode=OneWay}" FontSize="10.5" Foreground="{Binding StatusBadgeFg, Mode=OneWay}" FontWeight="SemiBold"/>
                                             </Border>
                                             <StackPanel>
                                                 <TextBlock Text="{Binding TitleText, Mode=OneWay}" FontWeight="SemiBold" FontSize="12.5" Foreground="#1B263B" TextTrimming="CharacterEllipsis"/>

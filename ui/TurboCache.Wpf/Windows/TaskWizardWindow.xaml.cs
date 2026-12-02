@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Collections;
 using System.Windows;
 using System.Windows.Controls;
 using TurboCache.Wpf.Models;
@@ -41,11 +43,11 @@ namespace TurboCache.Wpf.Windows
                         : isNet
                         ? $"{vol.DisplayLabel} [请选文件夹模式]"
                         : vol.DisplayLabel;
-                    var item = new ComboBoxItem
+                    var item = new ListBoxItem
                     {
                         Content = label,
                         Tag = vol.letter,
-                        IsEnabled = canPick || _editing != null
+                        IsEnabled = canPick
                     };
                     CmbVolumePicker.Items.Add(item);
                     if (canPick && firstSelectable < 0)
@@ -54,10 +56,14 @@ namespace TurboCache.Wpf.Windows
                     }
                 }
                 CmbVolumePicker.SelectedIndex = firstSelectable >= 0 ? firstSelectable : 0;
+                if (CmbVolumePicker.SelectedItem != null)
+                {
+                    CmbVolumePicker.ScrollIntoView(CmbVolumePicker.SelectedItem);
+                }
             }
             else
             {
-                CmbVolumePicker.Items.Add(new ComboBoxItem { Content = "F: (本地硬盘)", Tag = "F:" });
+                CmbVolumePicker.Items.Add(new ListBoxItem { Content = "F: (本地硬盘)", Tag = "F:" });
                 CmbVolumePicker.SelectedIndex = 0;
             }
 
@@ -90,7 +96,8 @@ namespace TurboCache.Wpf.Windows
                     ChkLockCache.IsChecked = _editing.prefetch.lock_cache_content;
                 }
                 CmbBackendType.IsEnabled = false;
-                CmbVolumePicker.IsEnabled = false;
+                CmbVolumePicker.IsEnabled = _editing.target?.ContainsKey("WindowsVolume") == true
+                    || _editing.target?.ContainsKey("WindowsVolumeGroup") == true;
                 TxtTargetPath.IsEnabled = false;
                 BtnBrowseTarget.IsEnabled = false;
                 PanelPresets.Visibility = Visibility.Collapsed;
@@ -107,11 +114,13 @@ namespace TurboCache.Wpf.Windows
             {
                 foreach (var target in _editing.target)
                 {
-                    SelectByTag(CmbBackendType, target.Key);
+                    SelectByTag(CmbBackendType, target.Key == "WindowsVolumeGroup" ? "WindowsVolume" : target.Key);
                     if (target.Value is Dictionary<string, object> fields)
                     {
                         if (fields.TryGetValue("volume_letter", out var letter))
-                            SelectByTag(CmbVolumePicker, letter?.ToString());
+                            SelectVolumes(new[] { letter });
+                        if (fields.TryGetValue("volume_letters", out var letters) && letters is IEnumerable values)
+                            SelectVolumes(values);
                         if (fields.TryGetValue("path", out var image))
                             TxtTargetPath.Text = image?.ToString();
                         if (fields.TryGetValue("source_dir", out var folder))
@@ -125,6 +134,14 @@ namespace TurboCache.Wpf.Windows
 
         private L2StorageVolume SelectedL2 => (CmbL2Volume.SelectedItem as ComboBoxItem)?.Tag as L2StorageVolume;
 
+        private long AvailableL2Mb(L2StorageVolume volume)
+        {
+            if (!volume.shared) return volume.size_mb;
+            long existing = string.Equals(_editing?.l2_storage_path, volume.path, StringComparison.OrdinalIgnoreCase)
+                ? _editing.l2_size_mb : 0;
+            return Math.Max(0, volume.size_mb - volume.allocated_mb + existing);
+        }
+
         private void LoadL2Volumes(List<L2StorageVolume> volumes, string selectedPath, string capacity)
         {
             CmbL2Volume.Items.Clear();
@@ -132,9 +149,10 @@ namespace TurboCache.Wpf.Windows
             {
                 var item = new ComboBoxItem
                 {
-                    Content = $"{volume.name} · {volume.size_mb} MB · {volume.path}",
+                    Content = $"{volume.name} · 可分配 {AvailableL2Mb(volume)} MiB · {volume.path}",
                     ToolTip = volume.StatusLabel,
-                    IsEnabled = string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id,
+                    IsEnabled = volume.shared ? AvailableL2Mb(volume) > 0
+                        : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id,
                     Tag = volume
                 };
                 CmbL2Volume.Items.Add(item);
@@ -175,13 +193,18 @@ namespace TurboCache.Wpf.Windows
         private void CmbL2Volume_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_initialized) return;
-            TxtL2Mb.Text = SelectedL2?.size_mb.ToString() ?? "";
+            TxtL2Mb.Text = SelectedL2 == null ? "" : AvailableL2Mb(SelectedL2).ToString();
             UpdateCacheOptions();
         }
 
         private void CacheOptions_Changed(object sender, RoutedEventArgs e)
         {
-            if (_initialized) UpdateCacheOptions();
+            if (!_initialized) return;
+            if (sender == ChkL2Enabled && ChkL2Enabled.IsChecked == true && SelectedL2 == null)
+            {
+                SelectFirstAvailableL2();
+            }
+            UpdateCacheOptions();
         }
 
         private int? SelectedL1ReadRatio
@@ -391,7 +414,7 @@ namespace TurboCache.Wpf.Windows
             CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
             TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
-                ? $"存储容量上限 {SelectedL2.size_mb} MB"
+                ? $"此任务可分配 {AvailableL2Mb(SelectedL2)} MiB"
                 : "选择可用存储，或先在「管理 L2」中创建。";
 
             long l1Mb = long.TryParse(TxtL1Mb.Text, out long mb1) && mb1 > 0 ? mb1 : 0;
@@ -448,7 +471,7 @@ namespace TurboCache.Wpf.Windows
             var hasL1Write = hasL1 && SelectedL1ReadRatio != 100;
             var hasL2Write = useL2 && SelectedL2ReadRatio != 100;
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString();
-            bool canDefer = strategy != "ReadOnly" && (hasL1Write || hasL2Write);
+            bool canDefer = !IsVolumeGroup && strategy != "ReadOnly" && (hasL1Write || hasL2Write);
             ChkDeferEnabled.IsEnabled = canDefer;
             if (!canDefer)
             {
@@ -592,7 +615,7 @@ namespace TurboCache.Wpf.Windows
             var btype = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "WindowsVolume";
             if (btype == "WindowsVolume")
             {
-                LblTarget.Text = "选择硬盘分区：";
+                LblTarget.Text = "硬盘分区（可多选）";
                 CmbVolumePicker.Visibility = Visibility.Visible;
                 PanelPathPicker.Visibility = Visibility.Collapsed;
                 LblMountPoint.Visibility = Visibility.Collapsed;
@@ -603,7 +626,9 @@ namespace TurboCache.Wpf.Windows
                 }
                 else
                 {
-                    TxtTargetHint.Text = "免内核签名直接接管原盘符（如 F:），所有游戏/软件/快捷方式保持原路径访问并享受 L1+L2 加速；退出软件或删除任务时自动无损还原原盘符（L2 须位于其他分区）。";
+                    TxtTargetHint.Text = _editing == null
+                        ? "选中的分区共用一份 L1 和 L2。L2 须放在目标分区之外，多盘任务使用直写。拔盘前请先「刷盘并断开」，再在 Windows 托盘安全弹出。"
+                        : "可保留原有分区并加入新盘，共用一份 L1 与 L2。保存时会短暂重新接管这些盘符。";
                 }
             }
             else if (btype == "DirectoryProxy")
@@ -636,6 +661,28 @@ namespace TurboCache.Wpf.Windows
                 }
                 TxtTargetHint.Text = "创建或指定一个本地 .img 块镜像文件，免安装任何驱动即可立即实测 L1+L2 读写加速与延迟写入效果。";
             }
+        }
+
+        private bool IsVolumeGroup =>
+            (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "WindowsVolume"
+            && CmbVolumePicker.SelectedItems.Count > 1;
+
+        private void VolumeSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_initialized) UpdateCacheOptions();
+        }
+
+        private void SelectVolumes(IEnumerable letters)
+        {
+            var selected = new HashSet<string>(letters.Cast<object>().Select(value => value?.ToString()), StringComparer.OrdinalIgnoreCase);
+            CmbVolumePicker.SelectedItems.Clear();
+            foreach (var item in CmbVolumePicker.Items.OfType<ListBoxItem>())
+            {
+                item.IsSelected = selected.Contains(item.Tag?.ToString());
+                selected.Remove(item.Tag?.ToString());
+            }
+            foreach (var letter in selected)
+                CmbVolumePicker.Items.Add(new ListBoxItem { Content = letter, Tag = letter, IsSelected = true });
         }
 
         private void BtnBrowseTarget_Click(object sender, RoutedEventArgs e)
@@ -709,9 +756,9 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
             long l2Mb = 0;
-            if (l2Enabled && (!long.TryParse(TxtL2Mb.Text, out l2Mb) || l2Mb < 1 || l2Mb > chosenL2.size_mb))
+            if (l2Enabled && (!long.TryParse(TxtL2Mb.Text, out l2Mb) || l2Mb < 1 || l2Mb > AvailableL2Mb(chosenL2)))
             {
-                MessageBox.Show($"L2 任务容量必须在 1 到 {chosenL2.size_mb} MB 之间。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show($"L2 任务容量必须在 1 到 {AvailableL2Mb(chosenL2)} MiB 之间。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ReadWrite";
@@ -729,7 +776,7 @@ namespace TurboCache.Wpf.Windows
             }
 
             Dictionary<string, object> targetObj;
-            if (_editing != null)
+            if (_editing != null && !CmbVolumePicker.IsEnabled)
             {
                 targetObj = _editing.target;
             }
@@ -750,19 +797,19 @@ namespace TurboCache.Wpf.Windows
                 }
                 else if (btype == "WindowsVolume")
                 {
-                    var selectedVolItem = CmbVolumePicker.SelectedItem as ComboBoxItem;
-                    if (selectedVolItem == null || !selectedVolItem.IsEnabled)
+                    var letters = CmbVolumePicker.SelectedItems.OfType<ListBoxItem>()
+                        .Where(item => item.IsEnabled)
+                        .Select(item => item.Tag.ToString()).ToArray();
+                    if (letters.Length == 0)
                     {
                         MessageBox.Show("请选择一个非系统盘的本地硬盘分区（如机械硬盘数据/游戏盘）。", "无法接管该分区", MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
-                    var volLetter = selectedVolItem.Tag?.ToString() ?? "F:";
                     targetObj = new Dictionary<string, object>
                     {
-                        ["WindowsVolume"] = new Dictionary<string, object>
-                        {
-                            ["volume_letter"] = volLetter
-                        }
+                        [letters.Length == 1 ? "WindowsVolume" : "WindowsVolumeGroup"] = letters.Length == 1
+                            ? new Dictionary<string, object> { ["volume_letter"] = letters[0] }
+                            : new Dictionary<string, object> { ["volume_letters"] = letters }
                     };
                 }
                 else
@@ -796,7 +843,7 @@ namespace TurboCache.Wpf.Windows
                 l2_trim_enabled = ChkL2Trim.IsChecked == true,
                 defer_write = new DeferWriteConfig
                 {
-                    enabled = ChkDeferEnabled.IsEnabled && ChkDeferEnabled.IsChecked == true,
+                    enabled = !IsVolumeGroup && ChkDeferEnabled.IsEnabled && ChkDeferEnabled.IsChecked == true,
                     latency_secs = latency,
                     mode = (CmbDeferMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Intelligent",
                     ignore_busy = ChkIgnoreBusy.IsChecked == true,

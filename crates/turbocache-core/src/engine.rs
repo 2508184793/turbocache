@@ -76,6 +76,12 @@ struct EngineInner {
     readahead: ReadAheadTracker,
 }
 
+#[derive(Default)]
+pub struct ReadBreakdown {
+    pub l1_bytes: u64,
+    pub l2_bytes: u64,
+}
+
 struct L2ReadPinGuard<'a> {
     inner: &'a Mutex<EngineInner>,
     start_slot: u32,
@@ -135,6 +141,7 @@ pub struct CacheEngine {
     operation: Arc<RwLock<()>>,
     metrics: Arc<CacheMetrics>,
     paused: Arc<AtomicBool>,
+    io_frozen: Arc<AtomicBool>,
     system_idle: Arc<AtomicBool>,
     started_at: Instant,
     last_fg_io_ms: Arc<AtomicU64>,
@@ -174,6 +181,7 @@ impl CacheEngine {
             operation: Arc::new(RwLock::new(())),
             metrics: Arc::new(CacheMetrics::default()),
             paused: Arc::new(AtomicBool::new(false)),
+            io_frozen: Arc::new(AtomicBool::new(false)),
             system_idle: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             last_fg_io_ms: Arc::new(AtomicU64::new(0)),
@@ -242,8 +250,8 @@ impl CacheEngine {
     fn open_l2(config: &CacheTaskConfig) -> io::Result<Option<L2SsdCache>> {
         config.l2_storage_path.as_ref().filter(|_| config.l2_enabled)
             .map(|path| L2SsdCache::open_or_create(
-                &config.id,
-                path,
+                &config.cache_identity(),
+                L2SsdCache::task_storage_path(path, &config.id),
                 config.l2_size_mb,
                 config.block_size.bytes(),
                 config.l2_read_ratio_percent,
@@ -304,10 +312,15 @@ impl CacheEngine {
 
     /// 透明块级读取（支持任意偏移和长度，并发无锁 L2 连续批量直读，彻底消除多线程/后台刷盘卡顿）
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_with_breakdown(offset, buf).map(|_| ())
+    }
+
+    pub fn read_with_breakdown(&self, offset: u64, buf: &mut [u8]) -> io::Result<ReadBreakdown> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
+        let mut breakdown = ReadBreakdown::default();
         if buf.is_empty() {
-            return Ok(());
+            return Ok(breakdown);
         }
         self.metrics
             .total_read_bytes
@@ -315,7 +328,9 @@ impl CacheEngine {
         self.metrics.read_ops.fetch_add(1, Ordering::Relaxed);
 
         if self.paused.load(Ordering::Relaxed) {
-            return self.backend.read_at(offset, buf);
+            self.backend.read_at(offset, buf)?;
+            self.metrics.origin_read_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            return Ok(breakdown);
         }
 
         let (block_size, allow_read_cache) = {
@@ -327,6 +342,7 @@ impl CacheEngine {
         };
         let max_io_blocks = (1024 * 1024 / block_size).clamp(1, 256);
 
+        let mut cold_scratch = Vec::new();
         let mut pos = 0usize;
         while pos < buf.len() {
             let cur_off = offset + pos as u64;
@@ -447,6 +463,7 @@ impl CacheEngine {
 
             match step {
                 Step::L1Copied { bytes, hits } => {
+                    breakdown.l1_bytes += bytes as u64;
                     self.metrics
                         .cached_read_bytes
                         .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -496,6 +513,7 @@ impl CacheEngine {
                     self.metrics
                         .l2_read_bytes
                         .fetch_add(copy_len as u64, Ordering::Relaxed);
+                    breakdown.l2_bytes += copy_len as u64;
                     self.metrics
                         .read_hits
                         .fetch_add(run.block_count as u64, Ordering::Relaxed);
@@ -503,15 +521,20 @@ impl CacheEngine {
                 }
                 Step::ColdMiss { batch_blocks } => {
                     self.notify_foreground_activity();
-                    let mut big_buf = vec![0u8; batch_blocks * block_size];
-                    self.backend
-                        .read_at(block_id * block_size as u64, &mut big_buf)?;
-
-                    let max_avail = batch_blocks * block_size - in_block_off;
-                    let copy_len = max_avail.min(buf.len() - pos);
-                    buf[pos..pos + copy_len]
-                        .copy_from_slice(&big_buf[in_block_off..in_block_off + copy_len]);
-                    pos += copy_len;
+                    let batch_len = batch_blocks * block_size;
+                    let copy_len = (batch_len - in_block_off).min(buf.len() - pos);
+                    let origin_offset = block_id * block_size as u64;
+                    let target = &mut buf[pos..pos + copy_len];
+                    let full_blocks: &[u8] = if copy_len == batch_len {
+                        self.backend.read_at(origin_offset, target)?;
+                        target
+                    } else {
+                        cold_scratch.resize(batch_len, 0);
+                        self.backend.read_at(origin_offset, &mut cold_scratch)?;
+                        target.copy_from_slice(&cold_scratch[in_block_off..in_block_off + copy_len]);
+                        &cold_scratch
+                    };
+                    self.metrics.origin_read_bytes.fetch_add(batch_len as u64, Ordering::Relaxed);
 
                     if allow_read_cache && self.write_epoch.load(Ordering::SeqCst) == epoch_before {
                         // 持锁二次校验 write_epoch：若回源期间发生过写入，绝不把旧数据回填污染 L1/L2！
@@ -521,7 +544,7 @@ impl CacheEngine {
                             for bi in 0..batch_blocks {
                                 let cur_bid = block_id + bi as u64;
                                 let s = bi * block_size;
-                                let full_block = big_buf[s..s + block_size].to_vec();
+                                let full_block = full_blocks[s..s + block_size].to_vec();
                                 let evicted = if l1_enabled {
                                     g.l1.insert_clean(cur_bid, full_block.clone())
                                 } else {
@@ -540,11 +563,12 @@ impl CacheEngine {
                             g.readahead.on_cold_read(block_id, batch_blocks, block_size);
                         }
                     }
+                    pos += copy_len;
                 }
             }
         }
 
-        Ok(())
+        Ok(breakdown)
     }
 
     /// 透明块级写入（支持 Write-Back Defer-Write 与 Write-Through，自动处理非对齐读-改-写）
@@ -883,6 +907,13 @@ impl CacheEngine {
         Ok(())
     }
 
+    /// Drain current I/O and prevent new requests and background write-back.
+    /// Explicit flush remains available after the device identity is verified.
+    pub fn freeze_io(&self) {
+        let _operation = self.operation.write().unwrap();
+        self.io_frozen.store(true, Ordering::Relaxed);
+    }
+
     /// 恢复缓存
     pub fn resume(&self) {
         self.paused.store(false, Ordering::Relaxed);
@@ -951,6 +982,9 @@ impl CacheEngine {
         if self.shutdown_flag.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "缓存任务已关闭"));
         }
+        if self.io_frozen.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "设备正在断开或等待原盘恢复"));
+        }
         Ok(())
     }
 
@@ -965,7 +999,7 @@ impl CacheEngine {
             (
                 g.config.defer_write.skip_flush_on_shutdown,
                 g.config.prefetch.clone(),
-                g.config.id.clone(),
+                g.config.cache_identity(),
                 g.config.block_size.bytes(),
                 g.l1.top_hot_blocks(1024),
             )
@@ -1002,7 +1036,7 @@ impl CacheEngine {
             }
             (
                 g.config.prefetch.snapshot_path.clone(),
-                g.config.id.clone(),
+                g.config.cache_identity(),
                 g.config.block_size.bytes(),
             )
         };
@@ -1248,6 +1282,7 @@ impl CacheEngine {
         let backend = Arc::clone(&self.backend);
         let metrics = Arc::clone(&self.metrics);
         let paused = Arc::clone(&self.paused);
+        let io_frozen = Arc::clone(&self.io_frozen);
         let system_idle = Arc::clone(&self.system_idle);
         let started_at = self.started_at;
         let last_fg_io_ms = Arc::clone(&self.last_fg_io_ms);
@@ -1269,7 +1304,7 @@ impl CacheEngine {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                if paused.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Relaxed) || io_frozen.load(Ordering::Relaxed) {
                     continue;
                 }
 
@@ -1560,9 +1595,11 @@ impl CacheEngine {
                         };
                         if fetch_count > 0 && !shutdown.load(Ordering::Relaxed) {
                             let mut ra_buf = vec![0u8; fetch_count * bs];
-                            if backend.read_at(start_off, &mut ra_buf).is_ok()
-                                && write_epoch.load(Ordering::SeqCst) == ra_epoch
-                            {
+                            let read_ok = backend.read_at(start_off, &mut ra_buf).is_ok();
+                            if read_ok {
+                                metrics.readahead_origin_bytes.fetch_add(ra_buf.len() as u64, Ordering::Relaxed);
+                            }
+                            if read_ok && write_epoch.load(Ordering::SeqCst) == ra_epoch {
                                 let mut g = inner.lock().unwrap();
                                 if write_epoch.load(Ordering::SeqCst) == ra_epoch {
                                     let l1_on = g.l1.is_enabled();

@@ -239,6 +239,17 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null);
         }
 
+        public async Task<TaskSummary> EjectTaskAsync(string taskId)
+        {
+            var raw = await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/eject", null);
+            return _json.Deserialize<TaskSummary>(raw);
+        }
+
+        public async Task CheckDevicesAsync()
+        {
+            await SendJsonAsync(HttpMethod.Post, "/api/device-check", null);
+        }
+
         public async Task SimulateWorkloadAsync(string taskId, int ops = 800)
         {
             await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/workload", new { ops });
@@ -251,13 +262,14 @@ namespace TurboCache.Wpf.Services
             return wrap?.storages ?? new List<L2StorageVolume>();
         }
 
-        public async Task<L2StorageVolume> CreateL2StorageAsync(string name, string path, long sizeMb)
+        public async Task<L2StorageVolume> CreateL2StorageAsync(string name, string path, long sizeMb, bool shared)
         {
             var raw = await SendJsonAsync(HttpMethod.Post, "/api/l2", new
             {
                 name,
                 path,
-                size_mb = sizeMb
+                size_mb = sizeMb,
+                shared
             });
             return _json.Deserialize<L2StorageVolume>(raw);
         }
@@ -327,12 +339,12 @@ namespace TurboCache.Wpf.Services
             }
         }
 
-        public async Task<BenchmarkReport> RunTaskBenchmarkAsync(string taskId, long sizeMb)
+        public async Task<BenchmarkReport> RunTaskBenchmarkAsync(string taskId, long sizeMb, string volumeLetter)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
             using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
             {
-                var raw = await SendJsonAsync(HttpMethod.Post, path, new { data_size_mb = sizeMb }, client);
+                var raw = await SendJsonAsync(HttpMethod.Post, path, new { data_size_mb = sizeMb, volume_letter = volumeLetter }, client);
                 return _json.Deserialize<BenchmarkReport>(raw);
             }
         }

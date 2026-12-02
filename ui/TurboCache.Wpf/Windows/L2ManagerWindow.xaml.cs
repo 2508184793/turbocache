@@ -55,6 +55,8 @@ namespace TurboCache.Wpf.Windows
             TxtL2Path.Text = vol.path;
             TxtL2Path.IsEnabled = false;
             BtnBrowseL2.IsEnabled = false;
+            ChkSharedL2.IsChecked = vol.shared;
+            ChkSharedL2.IsEnabled = false;
             BtnCreate.Content = "保存修改";
             BtnCancelEdit.Visibility = Visibility.Visible;
             TxtFormHint.Text = $"正在编辑「{vol.name}」：可直接修改名称或调整容量（MB），保存后立即生效。";
@@ -72,9 +74,11 @@ namespace TurboCache.Wpf.Windows
             TxtL2Path.Clear();
             TxtL2Path.IsEnabled = true;
             BtnBrowseL2.IsEnabled = true;
+            ChkSharedL2.IsEnabled = true;
+            ChkSharedL2.IsChecked = true;
             BtnCreate.Content = "创建";
             BtnCancelEdit.Visibility = Visibility.Collapsed;
-            TxtFormHint.Text = "在 SSD 上创建缓存文件，再到任务配置中选择该存储。右键下方列表项可直接编辑名称、调整容量、清空缓存或解绑任务。";
+            TxtFormHint.Text = "在 SSD 上创建 L2 存储。共享存储允许多个任务各分一段额度，分配总量受存储容量限制。";
             TxtFormHint.Foreground = new SolidColorBrush(Color.FromRgb(74, 85, 104));
             CardForm.BorderBrush = (Brush)FindResource("CardBorderBrush");
         }
@@ -110,7 +114,7 @@ namespace TurboCache.Wpf.Windows
                         MessageBox.Show(this, "请选择缓存文件所在的文件夹。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
-                    await _api.CreateL2StorageAsync(TxtL2Name.Text.Trim(), TxtL2Path.Text.Trim(), mb);
+                    await _api.CreateL2StorageAsync(TxtL2Name.Text.Trim(), TxtL2Path.Text.Trim(), mb, ChkSharedL2.IsChecked == true);
                     TxtL2Path.Clear();
                     await LoadAsync();
                 }
@@ -147,8 +151,10 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
             bool isBound = !string.IsNullOrEmpty(vol.used_by_task_id);
-            MenuUnbindL2.IsEnabled = isBound;
-            MenuUnbindL2.Header = isBound ? $"解除任务绑定 ({vol.used_by_task_id})" : "解除任务绑定（当前未绑定）";
+            bool multiple = vol.used_by_task_ids.Count > 1;
+            MenuUnbindL2.IsEnabled = isBound && !multiple;
+            MenuUnbindL2.Header = multiple ? "请在对应任务中解绑此存储"
+                : isBound ? $"解除任务绑定 ({vol.used_by_task_id})" : "解除任务绑定（当前未绑定）";
             MenuDeleteL2.IsEnabled = !isBound;
         }
 
@@ -208,6 +214,8 @@ namespace TurboCache.Wpf.Windows
             {
                 if (File.Exists(vol.path))
                     Process.Start("explorer.exe", $"/select,\"{vol.path}\"");
+                else if (Directory.Exists(vol.path))
+                    Process.Start("explorer.exe", $"\"{vol.path}\"");
                 else if (Directory.Exists(Path.GetDirectoryName(vol.path)))
                     Process.Start("explorer.exe", $"\"{Path.GetDirectoryName(vol.path)}\"");
             }

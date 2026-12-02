@@ -111,15 +111,21 @@ fn main() {
     #[cfg(windows)]
     install_console_ctrl_handler(Arc::clone(&shutdown_flag));
 
-    // 启动 1 秒周期监控采样线程（CPU 忙闲检测 + 实时吞吐曲线记录）
+    // 启动 1 秒周期监控采样线程（CPU 忙闲检测 + 实时吞吐曲线记录 + 硬盘拔出/重插巡检）
     {
         let st = Arc::clone(&state);
         let sf = Arc::clone(&shutdown_flag);
         thread::spawn(move || {
             let mut cpu_mon = CpuIdleMonitor::default();
+            let mut tick_count: u64 = 0;
             while !sf.load(Ordering::Relaxed) {
                 let busy = cpu_mon.sample_busy_percent();
                 st.tick_sample(busy);
+                tick_count = tick_count.wrapping_add(1);
+                #[cfg(windows)]
+                if tick_count % 2 == 0 {
+                    st.check_device_health();
+                }
                 thread::sleep(Duration::from_secs(1));
             }
         });

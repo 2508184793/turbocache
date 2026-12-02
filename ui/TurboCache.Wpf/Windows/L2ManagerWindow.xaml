@@ -19,7 +19,7 @@
                     <Button x:Name="BtnCancelEdit" DockPanel.Dock="Right" Content="取消编辑" Style="{StaticResource ToolbarBtn}"
                             Padding="10,2" Margin="8,0,0,0" Visibility="Collapsed" Click="BtnCancelEdit_Click"/>
                     <TextBlock x:Name="TxtFormHint"
-                               Text="在 SSD 上创建缓存文件，再到任务配置中选择该存储。右键下方列表项可直接编辑名称、调整容量、清空缓存或解绑任务。"
+                               Text="在 SSD 上创建 L2 存储。共享存储允许多个任务各分一段额度，分配总量受存储容量限制。"
                                TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4A5568"/>
                 </DockPanel>
                 <Grid>
@@ -37,11 +37,12 @@
                     <TextBox x:Name="TxtL2Name" Grid.Column="1" Text="L2 缓存" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
                     <TextBlock Grid.Column="2" Text="容量 (MB)" VerticalAlignment="Center"/>
                     <TextBox x:Name="TxtL2Size" Grid.Column="3" Text="256" VerticalContentAlignment="Center" Margin="0,2"/>
-                    <TextBlock Grid.Row="1" Grid.Column="0" Text="缓存文件" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="存储路径" VerticalAlignment="Center"/>
                     <TextBox x:Name="TxtL2Path" Grid.Row="1" Grid.Column="1" VerticalContentAlignment="Center" Margin="0,2,10,2"/>
                     <Button x:Name="BtnBrowseL2" Grid.Row="1" Grid.Column="2" Content="选择文件夹…" Style="{StaticResource ToolbarBtn}" Margin="0,2,8,2" Click="BtnBrowseL2_Click"/>
                     <Button x:Name="BtnCreate" Grid.Row="1" Grid.Column="3" Content="创建" Style="{StaticResource PrimaryBtn}" Margin="0,2" Click="BtnCreate_Click"/>
                 </Grid>
+                <CheckBox x:Name="ChkSharedL2" Content="允许多个任务分别分配容量" IsChecked="True" Margin="0,6,0,0"/>
             </StackPanel>
         </Border>
 
@@ -54,7 +55,7 @@
                 <DataGrid.ContextMenu>
                     <ContextMenu x:Name="CtxL2Menu">
                         <MenuItem x:Name="MenuEditL2" Header="编辑名称 / 调整容量" FontWeight="SemiBold" Click="MenuEditL2_Click"/>
-                        <MenuItem x:Name="MenuClearL2" Header="清空缓存数据（格式化 L2）" Click="MenuClearL2_Click"/>
+                        <MenuItem x:Name="MenuClearL2" Header="清空缓存数据" Click="MenuClearL2_Click"/>
                         <MenuItem x:Name="MenuUnbindL2" Header="解除任务绑定" Click="MenuUnbindL2_Click"/>
                         <Separator/>
                         <MenuItem x:Name="MenuOpenFolder" Header="在资源管理器中显示文件" Click="MenuOpenFolder_Click"/>

@@ -147,25 +147,62 @@ namespace TurboCache.Wpf.Models
         public bool native_volume_active { get; set; }
         public bool takeover_active { get; set; }
         public string mounted_drive { get; set; }
+        public List<string> mounted_drives { get; set; } = new List<string>();
+        public Dictionary<string, VolumeStats> volume_stats { get; set; } = new Dictionary<string, VolumeStats>();
+        public bool device_offline { get; set; }
+        public bool safely_detached { get; set; }
+        public string device_alert { get; set; }
+        public long device_event_seq { get; set; }
 
         public bool IsWholeVolumeActive => takeover_active || native_volume_active;
+        public bool CanEject => !IsImageTask && !device_offline && !safely_detached
+            && (takeover_active || (!IsWholeVolume && !string.IsNullOrEmpty(mounted_drive)));
+        public string DriveDisplay => mounted_drives?.Count > 1 ? string.Join("、", mounted_drives) : mounted_drive;
 
         public string TitleText => takeover_active && !string.IsNullOrEmpty(mounted_drive)
-            ? $"[{mounted_drive} 原盘] {config?.name ?? "(未命名任务)"}"
+            ? $"[{DriveDisplay} 原盘] {config?.name ?? "(未命名任务)"}"
             : IsWholeVolume || string.IsNullOrEmpty(mounted_drive)
             ? (config?.name ?? "(未命名任务)")
             : $"[{mounted_drive}] {config?.name ?? "(未命名任务)"}";
-        public string SubText =>
-            $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
+        public string SubText => device_offline
+            ? "⚠ 硬盘已拔出/离线，等待重新插回"
+            : safely_detached
+            ? "已断开加速，可手动重新接管"
+            : $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
         public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
-        public bool IsWholeVolume => config?.target?.ContainsKey("WindowsVolume") == true;
-        public string StatusBadge => IsWholeVolume
+        public bool IsWholeVolume => config?.target?.ContainsKey("WindowsVolume") == true
+            || config?.target?.ContainsKey("WindowsVolumeGroup") == true;
+        public string StatusBadge => device_offline
+            ? "硬件已拔出"
+            : safely_detached
+            ? "已断开"
+            : IsWholeVolume
             ? (takeover_active
                 ? (metrics?.paused == true ? "已暂停" : $"原盘加速 {mounted_drive}")
                 : (native_volume_active ? "原盘 L2 运行中" : (metrics?.paused == true ? "已暂停" : "原盘待接管")))
             : !IsImageTask && string.IsNullOrEmpty(mounted_drive)
             ? "未挂载"
             : (metrics?.paused == true ? "已暂停" : (IsImageTask ? "镜像测试" : $"已挂载 {mounted_drive}"));
+
+        public string StatusBadgeBg => device_offline
+            ? "#FDE8E8"
+            : (safely_detached || metrics?.paused == true || (IsWholeVolume && !IsWholeVolumeActive))
+            ? "#FEF3C7"
+            : "#E6F4EA";
+
+        public string StatusBadgeFg => device_offline
+            ? "#C42B1C"
+            : (safely_detached || metrics?.paused == true || (IsWholeVolume && !IsWholeVolumeActive))
+            ? "#B45309"
+            : "#10893E";
+    }
+
+    public class VolumeStats
+    {
+        public long read_bytes { get; set; }
+        public long write_bytes { get; set; }
+        public long l1_read_bytes { get; set; }
+        public long l2_read_bytes { get; set; }
     }
 
     public class TaskListResponse
@@ -184,7 +221,12 @@ namespace TurboCache.Wpf.Models
     public class L2StorageVolume
     {
         public string used_by_task_id { get; set; }
-        public string StatusLabel => string.IsNullOrEmpty(used_by_task_id) ? "可用" : $"已分配 · {used_by_task_id}";
+        public bool shared { get; set; }
+        public List<string> used_by_task_ids { get; set; } = new List<string>();
+        public long allocated_mb { get; set; }
+        public string StatusLabel => shared
+            ? $"共享 · {used_by_task_ids.Count} 个任务 · 剩 {Math.Max(0, size_mb - allocated_mb)} MiB"
+            : string.IsNullOrEmpty(used_by_task_id) ? "可用" : $"已分配 · {used_by_task_id}";
         public string id { get; set; }
         public string name { get; set; }
         public string path { get; set; }
@@ -215,9 +257,14 @@ namespace TurboCache.Wpf.Models
         public long data_size_mb { get; set; }
         public string direct_path { get; set; }
         public string cached_path { get; set; }
+        public bool unbuffered_reads { get; set; }
         public List<BenchmarkMetricPair> results { get; set; } = new List<BenchmarkMetricPair>();
         public long l1_read_bytes { get; set; }
         public long l2_read_bytes { get; set; }
+        public long first_read_task_bytes { get; set; }
+        public long first_read_origin_bytes { get; set; }
+        public long first_read_readahead_bytes { get; set; }
+        public long first_read_l2_bytes { get; set; }
         public long elapsed_total_ms { get; set; }
     }
 

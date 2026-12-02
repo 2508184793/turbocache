@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use turbocache_core::{CacheTaskConfig, TargetBackendConfig};
+use turbocache_core::CacheTaskConfig;
 
 /// 为本地控制接口生成每次启动独立的 256-bit 随机鉴权令牌，并落盘到当前用户私有的 `<data_dir>/service.token`
 pub fn init_auth_token(data_dir: &Path) -> String {
@@ -79,6 +79,8 @@ struct CreateL2Req {
     name: String,
     path: String,
     size_mb: u64,
+    #[serde(default)]
+    shared: bool,
 }
 
 #[derive(Deserialize)]
@@ -247,7 +249,12 @@ fn route(
         }
     }
 
-    // 2. 缓存任务 CRUD
+    // 2. 缓存任务 CRUD 与设备健康即时检测
+    #[cfg(windows)]
+    if method == "POST" && path == "/api/device-check" {
+        let events = state.check_device_health();
+        return (200, json!({ "ok": true, "events": events }));
+    }
     if method == "GET" && path == "/api/tasks" {
         let list = state.list_tasks();
         return (200, json!({ "tasks": list }));
@@ -268,7 +275,11 @@ fn route(
     }
     if method == "POST" && path == "/api/l2" {
         return match serde_json::from_str::<CreateL2Req>(body) {
-            Ok(req) => match state.create_l2_storage(req.name, PathBuf::from(req.path), req.size_mb) {
+            Ok(req) => match if req.shared {
+                state.create_l2_storage_with_mode(req.name, PathBuf::from(req.path), req.size_mb, true)
+            } else {
+                state.create_l2_storage(req.name, PathBuf::from(req.path), req.size_mb)
+            } {
                 Ok(vol) => (201, serde_json::to_value(vol).unwrap_or_default()),
                 Err(e) => (400, json!({ "error": e })),
             },
@@ -359,6 +370,9 @@ fn route(
         };
     }
     if method == "POST" && path == "/api/shutdown" {
+        if !state.can_shutdown_with_offline_devices() {
+            return (409, json!({ "error": "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务" }));
+        }
         shutdown_flag.store(true, Ordering::Relaxed);
         return (200, json!({ "ok": true, "message": "已收到退出指令，正在安全刷盘并卸载加速盘" }));
     }
@@ -373,20 +387,21 @@ fn route(
         if method == "POST"
             && matches!(action, Some("pause" | "resume" | "flush" | "clear" | "reset"))
         {
-            let (is_kernel_native, is_pending_takeover) = {
+            let (is_kernel_native, needs_reattach, is_offline, is_detached) = {
                 let tasks = state.tasks.lock().unwrap();
                 match tasks.get(id) {
                     Some(task) => {
-                        let is_vol = matches!(
-                            task.engine.config().target,
-                            TargetBackendConfig::WindowsVolume { .. }
-                        );
+                        let is_vol = task.engine.config().target.is_windows_volume();
+                        let pending_takeover =
+                            is_vol && !task.is_kernel_native() && !task.is_winfsp_takeover_active();
                         (
                             task.is_kernel_native(),
-                            is_vol && !task.is_kernel_native() && !task.is_winfsp_takeover_active(),
+                            pending_takeover || task.device_offline || task.safely_detached,
+                            task.device_offline,
+                            task.safely_detached,
                         )
                     }
-                    None => (false, false),
+                    None => (false, false, false, false),
                 }
             };
             if is_kernel_native {
@@ -395,27 +410,38 @@ fn route(
                     Err(error) => (400, json!({ "error": error })),
                 };
             }
-            if is_pending_takeover {
+            if needs_reattach {
                 if action == Some("resume") {
-                    return match state.retry_volume_takeover(id) {
+                    return match state.reattach_task(id) {
                         Ok(summary) => (200, serde_json::to_value(summary).unwrap_or_default()),
                         Err(error) => (400, json!({ "error": error })),
                     };
                 }
-                return (
-                    400,
-                    json!({ "error": "原盘尚未接管，请先以管理员身份点击「重试接管」" }),
-                );
+                let hint = if is_offline {
+                    "目标硬盘当前已拔出/离线，请重新插回硬盘后重试恢复"
+                } else if is_detached {
+                    "该任务已安全弹出，请先点击「重新接管/重新挂载」"
+                } else {
+                    "原盘尚未接管，请先以管理员身份点击「重试接管」"
+                };
+                return (400, json!({ "error": hint }));
             }
         }
 
         match (method, action) {
             #[cfg(windows)]
+            ("POST", Some("eject")) if segs.len() == 2 => {
+                return match state.eject_task(id) {
+                    Ok(summary) => (200, serde_json::to_value(summary).unwrap_or_default()),
+                    Err(error) => (400, json!({ "error": error })),
+                };
+            }
+            #[cfg(windows)]
             ("POST", Some("benchmark")) if segs.len() == 2 => {
                 let Ok(req) = serde_json::from_str::<crate::benchmark::task::TaskBenchmarkRequest>(body) else {
                     return (400, json!({ "error": "跑分参数无效" }));
                 };
-                return match state.benchmark_task(id, req.data_size_mb) {
+                return match state.benchmark_task(id, req.data_size_mb, req.volume_letter.as_deref()) {
                     Ok(report) => (200, json!(report)),
                     Err(error) => (400, json!({ "error": error })),
                 };
@@ -476,11 +502,11 @@ fn route(
                 };
             }
             ("POST", Some("reset")) => {
-                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
-                let Some(eng) = eng else {
+                let tasks = state.tasks.lock().unwrap();
+                let Some(task) = tasks.get(id) else {
                     return (404, json!({ "error": "任务不存在" }));
                 };
-                eng.reset_metrics();
+                task.reset_metrics();
                 return (200, json!({ "ok": true }));
             }
             ("POST", Some("workload")) => {

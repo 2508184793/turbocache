@@ -50,7 +50,7 @@ struct PersistedSlotTable {
 }
 
 /// 延迟落盘的文件基础元数据（时间戳与只读/隐藏/归档属性），避免前台复制/游戏更新时同步打 SMB
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PendingBasicInfo {
     pub attrs: Option<u32>,
     pub ctime: Option<u64>,
@@ -194,28 +194,31 @@ fn seek_write_all(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<(
     Ok(())
 }
 
-fn apply_basic_info_to_disk(path: &Path, info: &PendingBasicInfo, rw_file: Option<&File>) {
+fn apply_basic_info_to_disk(path: &Path, info: &PendingBasicInfo, rw_file: Option<&File>) -> io::Result<()> {
     // 1. 若有时间戳变更，优先使用已打开的可写句柄（或短开句柄）调用 Win32 SetFileTime
     if info.ctime.is_some() || info.atime.is_some() || info.wtime.is_some() {
         let owned;
         let target_file = match rw_file {
-            Some(f) => Some(f),
+            Some(f) => f,
             None => {
-                owned = OpenOptions::new().write(true).open(path).ok();
-                owned.as_ref()
+                owned = OpenOptions::new().write(true).open(path)?;
+                &owned
             }
         };
-        if let Some(f) = target_file {
+        {
             let ct = info.ctime.map(FileTime::from_u64);
             let at = info.atime.map(FileTime::from_u64);
             let wt = info.wtime.map(FileTime::from_u64);
-            unsafe {
+            let ok = unsafe {
                 SetFileTime(
-                    f.as_raw_handle() as isize,
+                    target_file.as_raw_handle() as isize,
                     ct.as_ref().map_or(std::ptr::null(), |v| v as *const FileTime),
                     at.as_ref().map_or(std::ptr::null(), |v| v as *const FileTime),
                     wt.as_ref().map_or(std::ptr::null(), |v| v as *const FileTime),
-                );
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
             }
         }
     }
@@ -225,11 +228,12 @@ fn apply_basic_info_to_disk(path: &Path, info: &PendingBasicInfo, rw_file: Optio
         let sanitized = raw_attrs & (0x01 | 0x02 | 0x04 | 0x20 | 0x80);
         if sanitized != 0 {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                SetFileAttributesW(wide.as_ptr(), sanitized);
+            if unsafe { SetFileAttributesW(wide.as_ptr(), sanitized) } == 0 {
+                return Err(io::Error::last_os_error());
             }
         }
     }
+    Ok(())
 }
 
 /// 多文件虚拟块空间后端（将目录/NAS/原盘中所有文件映射到 CacheEngine 64 位块空间）
@@ -246,6 +250,25 @@ pub struct VirtualFileSpaceBackend {
 
 impl VirtualFileSpaceBackend {
     pub fn new(source_dir: PathBuf, slot_table_path: PathBuf) -> Self {
+        Self::open_slots(slot_table_path, false, |key| Some(join_rel_path(&source_dir, key)))
+            .expect("single-root slot loading is infallible")
+    }
+
+    pub fn new_group(
+        roots: &HashMap<String, PathBuf>,
+        slot_table_path: PathBuf,
+    ) -> io::Result<Self> {
+        Self::open_slots(slot_table_path, true, |key| {
+            let (namespace, rel) = key.split_once('\\')?;
+            roots.get(namespace).map(|root| join_rel_path(root, rel))
+        })
+    }
+
+    fn open_slots(
+        slot_table_path: PathBuf,
+        strict: bool,
+        resolve: impl Fn(&str) -> Option<PathBuf>,
+    ) -> io::Result<Self> {
         let (bin_path, legacy_json_path) = if slot_table_path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -266,10 +289,15 @@ impl VirtualFileSpaceBackend {
         // 优先加载紧凑二进制槽位表 (*.bin)，兼容回退读取旧版 *.json
         let loaded = Self::load_binary_slots(&bin_path)
             .or_else(|| Self::load_legacy_json_slots(&legacy_json_path));
+        if strict && loaded.is_none() && (bin_path.exists() || legacy_json_path.exists()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "共享缓存的文件索引无法读取"));
+        }
         if let Some(table) = loaded {
             reg.next_slot_id = table.next_slot_id.max(1);
             for s in table.slots {
-                let full_path = join_rel_path(&source_dir, &s.rel_key);
+                let full_path = resolve(&s.rel_key).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "共享缓存的原卷已变化")
+                })?;
                 reg.by_fingerprint
                     .insert((s.rel_key.clone(), s.file_size, s.last_write_time), s.slot_id);
                 reg.by_rel_key.insert(s.rel_key.clone(), s.slot_id);
@@ -292,7 +320,7 @@ impl VirtualFileSpaceBackend {
             }
         }
 
-        Self {
+        Ok(Self {
             slot_table_bin_path: bin_path,
             legacy_slot_table_json_path: legacy_json_path,
             registry: RwLock::new(reg),
@@ -301,7 +329,7 @@ impl VirtualFileSpaceBackend {
             io_gate: RwLock::new(()),
             dirty_table: AtomicBool::new(false),
             last_slot_save: Mutex::new(std::time::Instant::now()),
-        }
+        })
     }
 
     fn load_binary_slots(path: &Path) -> Option<PersistedSlotTable> {
@@ -628,22 +656,46 @@ impl VirtualFileSpaceBackend {
         new_rel_lower: &str,
         old_full: &Path,
         new_full: &Path,
+        is_dir: bool,
         engine: &CacheEngine,
     ) -> io::Result<()> {
-        let _ = engine.flush_all();
-        if let Some((old_slot, old_size)) = self.invalidate_rel_path(old_rel_lower) {
-            if old_size > 0 {
-                let _ = engine.trim(
-                    VirtualFileSpaceBackend::virtual_offset(old_slot, 0),
-                    old_size,
-                );
+        // WinFsp serializes namespace changes and guards I/O on the file being
+        // renamed. Snapshot the slots without holding the registry during flush.
+        let affected_slots = {
+            let registry = self.registry.read().unwrap();
+            [old_rel_lower, new_rel_lower].map(|key| {
+                let &id = registry.by_rel_key.get(key)?;
+                let entry = registry.by_id.get(&id)?;
+                Some((id, entry.file_size, entry.pending_truncate || entry.pending_basic.is_some()))
+            })
+        };
+        let needs_flush = is_dir || affected_slots.iter().flatten().any(|&(id, size, pending)| {
+            let start = Self::virtual_offset(id, 0);
+            pending || engine.has_dirty_in_range(start, start.saturating_add(size))
+        });
+        if needs_flush {
+            engine.flush_all()?;
+        }
+
+        let invalidated = {
+            let _gate = self.io_gate.write().unwrap();
+            if is_dir {
+                self.release_all_handles();
+            } else {
+                for &(id, _, _) in affected_slots.iter().flatten() {
+                    self.read_pool.lock().unwrap().evict_slot(id);
+                    self.write_pool.lock().unwrap().evict_slot(id);
+                }
+            }
+            fs::rename(old_full, new_full)?;
+            [old_rel_lower, new_rel_lower].map(|key| self.invalidate_rel_path(key))
+        };
+        for (slot, size) in invalidated.into_iter().flatten() {
+            if size > 0 {
+                let _ = engine.trim(Self::virtual_offset(slot, 0), size);
             }
         }
-        self.invalidate_rel_path(new_rel_lower);
-        let _gate = self.io_gate.write().unwrap();
-        self.read_pool.lock().unwrap().clear();
-        self.write_pool.lock().unwrap().clear();
-        fs::rename(old_full, new_full)
+        Ok(())
     }
 
     pub fn release_write_handle(&self, slot_id: u32) {
@@ -739,7 +791,7 @@ impl VirtualFileSpaceBackend {
         ((slot_id as u64) << SLOT_SHIFT) | (file_offset & SLOT_OFFSET_MASK)
     }
 
-    fn sync_pending_items(&self, flush_all_truncates: bool) {
+    fn sync_pending_items(&self, flush_all_truncates: bool) -> io::Result<()> {
         let _gate = self.io_gate.read().unwrap();
         let pending_truncs: Vec<(u32, PathBuf, u64)> = {
             let reg = self.registry.read().unwrap();
@@ -753,26 +805,23 @@ impl VirtualFileSpaceBackend {
                 .collect()
         };
         for (slot_id, path, sz) in pending_truncs {
-            if let Ok(f) = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path) {
-                if f.set_len(sz).is_ok() {
-                    let mut reg = self.registry.write().unwrap();
-                    if let Some(entry) = reg.by_id.get_mut(&slot_id) {
-                        if entry.file_size == sz {
-                            entry.pending_truncate = false;
-                            entry.persisted_size = sz;
-                        }
-                    }
+            let file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
+            file.set_len(sz)?;
+            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+                if entry.file_size == sz {
+                    entry.pending_truncate = false;
+                    entry.persisted_size = sz;
                 }
             }
         }
 
         let pending_basics: Vec<(u32, PathBuf, PendingBasicInfo)> = {
-            let mut reg = self.registry.write().unwrap();
+            let reg = self.registry.read().unwrap();
             let mut list = Vec::new();
-            for (&id, e) in reg.by_id.iter_mut() {
-                if let Some(info) = e.pending_basic.take() {
+            for (&id, e) in reg.by_id.iter() {
+                if let Some(info) = &e.pending_basic {
                     if !info.is_empty() {
-                        list.push((id, e.full_path.clone(), info));
+                        list.push((id, e.full_path.clone(), info.clone()));
                     }
                 }
             }
@@ -780,8 +829,14 @@ impl VirtualFileSpaceBackend {
         };
         for (slot_id, path, info) in pending_basics {
             let rw = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path).ok();
-            apply_basic_info_to_disk(&path, &info, rw.as_deref());
+            apply_basic_info_to_disk(&path, &info, rw.as_deref())?;
+            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+                if entry.pending_basic.as_ref() == Some(&info) {
+                    entry.pending_basic = None;
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -836,7 +891,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
             let reg = self.registry.read().unwrap();
             match reg.by_id.get(&slot_id) {
                 Some(e) => (e.full_path.clone(), e.file_size, e.pending_truncate),
-                None => return Ok(()),
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, "无法定位待写数据的源文件槽位")),
             }
         };
         if file_off >= max_len {
@@ -876,7 +931,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
     }
 
     fn sync_pending_metadata(&self) -> io::Result<()> {
-        self.sync_pending_items(false);
+        self.sync_pending_items(false)?;
         // 回收空闲超过 2 秒的写句柄与超过 5 秒的读句柄，防止其他设备/程序访问 NAS 或本地文件时发生句柄占用冲突！
         self.write_pool
             .lock()
@@ -891,7 +946,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.sync_pending_items(true);
+        self.sync_pending_items(true)?;
         self.write_pool.lock().unwrap().clear();
         self.save_slot_table();
         Ok(())
@@ -907,6 +962,87 @@ impl Drop for VirtualFileSpaceBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_volumes_share_capacity_without_sharing_block_identity() {
+        use turbocache_core::{BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig,
+            GatherInterval, PrefetchConfig, TargetBackendConfig};
+        let dir = std::env::temp_dir().join(format!("turbocache-group-slots-{}", std::process::id()));
+        let first = dir.join("first");
+        let second = dir.join("second");
+        let roots = HashMap::from([("first".to_owned(), first.clone()), ("second".to_owned(), second.clone())]);
+        for (path, byte) in [(&first, 0x31), (&second, 0xb2)] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("same.bin"), vec![byte; 4096]).unwrap();
+        }
+        let table = dir.join("group.bin");
+        let vfs = Arc::new(VirtualFileSpaceBackend::new_group(&roots, table.clone()).unwrap());
+        let first_slot = vfs.resolve_slot("first\\same.bin", &first.join("same.bin"), 4096, 0);
+        let second_slot = vfs.resolve_slot("second\\same.bin", &second.join("same.bin"), 4096, 0);
+        assert_ne!(first_slot, second_slot);
+
+        let cfg = CacheTaskConfig {
+            id: "group-test".into(), name: "Group".into(),
+            target: TargetBackendConfig::WindowsVolumeGroup { volume_letters: vec!["Y:".into(), "Z:".into()] },
+            block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 1, l1_read_ratio_percent: Some(100),
+            l2_enabled: true, l2_storage_path: Some(dir.join("shared.tcl2")), l2_size_mb: 2,
+            l2_read_ratio_percent: Some(100), l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true, defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+        let reads = [(first_slot, 0x31), (second_slot, 0xb2)];
+        for (slot, expected) in reads {
+            let mut data = [0; 4096];
+            let offset = VirtualFileSpaceBackend::virtual_offset(slot, 0);
+            engine.read(offset, &mut data).unwrap();
+            assert_eq!(engine.read_with_breakdown(offset, &mut data).unwrap().l1_bytes, 4096);
+            assert_eq!(data, [expected; 4096]);
+        }
+        let stats = engine.metrics_snapshot();
+        assert_eq!(stats.l1_capacity_bytes, 1_048_576);
+        assert_eq!(stats.l2_capacity_bytes, 2 * 1_048_576);
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(vfs);
+        assert!(VirtualFileSpaceBackend::new_group(&HashMap::new(), table.clone()).is_err());
+        let vfs = Arc::new(VirtualFileSpaceBackend::new_group(&roots, table).unwrap());
+        let engine = Arc::new(CacheEngine::new(
+            CacheTaskConfig { l1_size_mb: 0, ..cfg },
+            Arc::clone(&vfs) as Arc<dyn BlockBackend>,
+        ).unwrap());
+        for (slot, expected) in reads {
+            let mut data = [0; 4096];
+            let read = engine.read_with_breakdown(VirtualFileSpaceBackend::virtual_offset(slot, 0), &mut data).unwrap();
+            assert_eq!(read.l2_bytes, 4096);
+            assert_eq!(data, [expected; 4096]);
+        }
+        if std::env::var_os("TURBOCACHE_TEST_WINFSP_MOUNTS").is_some() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetLogicalDrives() -> u32;
+            }
+            let mask = unsafe { GetLogicalDrives() };
+            assert_ne!(mask, 0);
+            let mut free = (3u8..26).rev().filter(|index| mask & (1 << index) == 0);
+            let mut mounts = Vec::new();
+            for (root, namespace, expected) in [(first, "first", 0x31), (second, "second", 0xb2)] {
+                let drive = format!("{}:", char::from(b'A' + free.next().expect("available test drive")));
+                let mount = super::super::WinFspMountHandle::mount_with_options(
+                    root, drive.clone(), "TurboCache test".into(), Arc::clone(&vfs),
+                    Arc::clone(&engine), false, None, None, Some(namespace.into()),
+                ).unwrap();
+                assert_eq!(fs::read(format!("{drive}\\same.bin")).unwrap(), [expected; 4096]);
+                assert!(mount.stats().read_bytes >= 4096);
+                mounts.push(mount);
+            }
+        }
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(vfs);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_binary_slot_table_roundtrip_and_legacy_json_migration() {

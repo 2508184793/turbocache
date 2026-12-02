@@ -171,6 +171,14 @@ pub struct L2SsdCache {
 }
 
 impl L2SsdCache {
+    pub fn task_storage_path(path: &Path, task_id: &str) -> PathBuf {
+        if !path.is_dir() {
+            return path.to_owned();
+        }
+        let encoded: String = task_id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        path.join(format!("task-{encoded}.tcl2"))
+    }
+
     fn compute_max_write_slots(max_slots: usize, read_ratio_percent: Option<u8>) -> usize {
         if max_slots == 0 {
             return 0;

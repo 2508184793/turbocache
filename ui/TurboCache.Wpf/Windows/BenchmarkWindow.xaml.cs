@@ -17,6 +17,13 @@ namespace TurboCache.Wpf.Windows
             _taskId = task.config.id;
             TxtTask.Text = task.TitleText;
             SetPaths(task.backend_mode);
+            if (task.mounted_drives?.Count > 1)
+            {
+                CmbBenchmarkVolume.ItemsSource = task.mounted_drives;
+                CmbBenchmarkVolume.SelectedIndex = 0;
+                CmbBenchmarkVolume.Visibility = Visibility.Visible;
+                CmbBenchmarkVolume.ToolTip = "选择要对比的原盘符";
+            }
         }
 
         private async void BtnRun_Click(object sender, RoutedEventArgs e)
@@ -32,11 +39,16 @@ namespace TurboCache.Wpf.Windows
             TxtSummary.Text = "正在比较所选任务的源路径和加速路径，请稍候…";
             try
             {
-                var rep = await _api.RunTaskBenchmarkAsync(_taskId, mb);
+                var rep = await _api.RunTaskBenchmarkAsync(_taskId, mb, CmbBenchmarkVolume.SelectedItem as string);
                 GridBench.ItemsSource = rep.results;
                 SetPaths($"源路径 {rep.direct_path}  →  加速路径 {rep.cached_path}");
+                TxtReadMode.Text = rep.unbuffered_reads
+                    ? "两条路径均使用无缓冲读。TurboCache 和磁盘硬件缓存仍可生效。"
+                    : "读速包含 Windows 和共享端文件缓存的影响。";
                 TxtSummary.Text = $"每条路径 {rep.data_size_mb} MiB，耗时 {rep.elapsed_total_ms / 1000.0:F1} 秒。"
-                    + $"读取期间任务命中量  L1 {rep.l1_read_bytes / 1048576.0:F2} MiB  /  L2 {rep.l2_read_bytes / 1048576.0:F2} MiB";
+                    + $" 全部读测试命中量  L1 {FormatMib(rep.l1_read_bytes)} / L2 {FormatMib(rep.l2_read_bytes)}"
+                    + $"\n首读任务请求 {FormatMib(rep.first_read_task_bytes)}，前台回源 {FormatMib(rep.first_read_origin_bytes)}"
+                    + $"，预读回源 {FormatMib(rep.first_read_readahead_bytes)}，L2 命中 {FormatMib(rep.first_read_l2_bytes)}";
             }
             catch (Exception ex)
             {
@@ -47,6 +59,8 @@ namespace TurboCache.Wpf.Windows
                 BtnRun.IsEnabled = true;
             }
         }
+
+        private static string FormatMib(long bytes) => $"{bytes / 1048576.0:F2} MiB";
 
         private void SetPaths(string text)
         {

@@ -183,6 +183,24 @@ pub enum TargetBackendConfig {
     WindowsVolume {
         volume_letter: String,
     },
+    /// Multiple original volumes using the same task-level L1 and L2.
+    WindowsVolumeGroup {
+        volume_letters: Vec<String>,
+    },
+}
+
+impl TargetBackendConfig {
+    pub fn volume_letters(&self) -> &[String] {
+        match self {
+            Self::WindowsVolume { volume_letter } => std::slice::from_ref(volume_letter),
+            Self::WindowsVolumeGroup { volume_letters } => volume_letters,
+            _ => &[],
+        }
+    }
+
+    pub fn is_windows_volume(&self) -> bool {
+        matches!(self, Self::WindowsVolume { .. } | Self::WindowsVolumeGroup { .. })
+    }
 }
 
 fn default_l2_read_ratio() -> Option<u8> {
@@ -219,7 +237,23 @@ pub struct CacheTaskConfig {
 }
 
 impl CacheTaskConfig {
+    pub(crate) fn cache_identity(&self) -> String {
+        if matches!(self.target, TargetBackendConfig::WindowsVolumeGroup { .. }) {
+            format!("volume-group:{}", self.id)
+        } else {
+            self.id.clone()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let TargetBackendConfig::WindowsVolumeGroup { volume_letters } = &self.target {
+            if volume_letters.len() < 2 {
+                return Err("共享缓存任务至少需要两个盘符".into());
+            }
+            if self.defer_write.enabled {
+                return Err("共享原盘任务当前使用直写，请关闭延迟写入".into());
+            }
+        }
         if self.name.trim().is_empty() {
             return Err("任务名称不能为空".into());
         }

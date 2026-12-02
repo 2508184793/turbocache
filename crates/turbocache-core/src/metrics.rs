@@ -9,6 +9,8 @@ pub struct CacheMetrics {
     pub cached_read_bytes: AtomicU64,
     pub l1_read_bytes: AtomicU64,
     pub l2_read_bytes: AtomicU64,
+    pub origin_read_bytes: AtomicU64,
+    pub readahead_origin_bytes: AtomicU64,
     pub read_ops: AtomicU64,
     pub read_hits: AtomicU64,
 
@@ -36,6 +38,10 @@ pub struct MetricsSnapshot {
     pub cached_read_bytes: u64,
     pub l1_read_bytes: u64,
     pub l2_read_bytes: u64,
+    #[serde(default)]
+    pub origin_read_bytes: u64,
+    #[serde(default)]
+    pub readahead_origin_bytes: u64,
     pub read_ops: u64,
     pub read_hits: u64,
     pub cache_hit_rate_percent: f64,
@@ -85,6 +91,8 @@ impl CacheMetrics {
         self.cached_read_bytes.store(0, Ordering::Relaxed);
         self.l1_read_bytes.store(0, Ordering::Relaxed);
         self.l2_read_bytes.store(0, Ordering::Relaxed);
+        self.origin_read_bytes.store(0, Ordering::Relaxed);
+        self.readahead_origin_bytes.store(0, Ordering::Relaxed);
         self.read_ops.store(0, Ordering::Relaxed);
         self.read_hits.store(0, Ordering::Relaxed);
         self.total_write_bytes.store(0, Ordering::Relaxed);
@@ -151,6 +159,8 @@ impl CacheMetrics {
             cached_read_bytes: cached_read,
             l1_read_bytes: self.l1_read_bytes.load(Ordering::Relaxed),
             l2_read_bytes: self.l2_read_bytes.load(Ordering::Relaxed),
+            origin_read_bytes: self.origin_read_bytes.load(Ordering::Relaxed),
+            readahead_origin_bytes: self.readahead_origin_bytes.load(Ordering::Relaxed),
             read_ops: self.read_ops.load(Ordering::Relaxed),
             read_hits: self.read_hits.load(Ordering::Relaxed),
             cache_hit_rate_percent: (hit_rate * 100.0).round() / 100.0,

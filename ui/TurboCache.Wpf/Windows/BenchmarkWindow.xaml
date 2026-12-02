@@ -22,6 +22,7 @@
                     <Label Content="每条路径的测试数据量（MiB）" Target="{Binding ElementName=TxtSizeMb}"
                            Padding="0" VerticalAlignment="Center"/>
                     <TextBox x:Name="TxtSizeMb" Width="64" Text="32" VerticalContentAlignment="Center" Margin="8,0,16,0"/>
+                    <ComboBox x:Name="CmbBenchmarkVolume" Width="76" Margin="0,0,12,0" Visibility="Collapsed"/>
                     <Button x:Name="BtnRun" Content="开始对比" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnRun_Click"/>
                 </StackPanel>
             </StackPanel>
@@ -45,7 +46,7 @@
 
         <DockPanel Grid.Row="2" Margin="0,10,0,0" LastChildFill="True">
             <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
-            <TextBlock Text="速度包含 Windows 和共享端缓存的影响。命中量来自任务计数器。"
+            <TextBlock x:Name="TxtReadMode" Text="命中量来自任务计数器。"
                        TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
         </DockPanel>
     </Grid>
