@@ -131,7 +131,8 @@ pub struct DeferWriteConfig {
 impl Default for DeferWriteConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // 默认关闭延迟写入以优先保障原盘强落盘一致性；用户可按需开启（L2 延迟写已配备崩溃 WAL 恢复）
+            enabled: false,
             latency_secs: 10,
             mode: DeferWriteMode::Intelligent,
             ignore_busy: false,

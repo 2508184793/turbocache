@@ -6,10 +6,73 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use turbocache_core::{CacheTaskConfig, TargetBackendConfig};
+
+/// 为本地控制接口生成每次启动独立的 256-bit 随机鉴权令牌，并落盘到当前用户私有的 `<data_dir>/service.token`
+pub fn init_auth_token(data_dir: &Path) -> String {
+    let mut bytes = [0u8; 32];
+    fill_random_bytes(&mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let token_path = data_dir.join("service.token");
+    if let Ok(mut f) = std::fs::File::create(&token_path) {
+        let _ = f.write_all(hex.as_bytes());
+        let _ = f.sync_all();
+    }
+    hex
+}
+
+fn fill_random_bytes(out: &mut [u8]) {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                hAlgorithm: isize,
+                pbBuffer: *mut u8,
+                cbBuffer: u32,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let st = unsafe {
+            BCryptGenRandom(0, out.as_mut_ptr(), out.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if st == 0 {
+            return;
+        }
+    }
+    // 跨平台兜底熵源
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        ^ (std::process::id() as u64).rotate_left(17);
+    for b in out.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xFF) as u8;
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[derive(Deserialize)]
 struct CreateL2Req {
@@ -33,6 +96,7 @@ pub fn handle_connection(
     mut stream: TcpStream,
     state: Arc<AppState>,
     shutdown_flag: Arc<AtomicBool>,
+    auth_token: Arc<String>,
 ) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -52,6 +116,7 @@ pub fn handle_connection(
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     let mut content_length = 0usize;
+    let mut provided_token: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -64,6 +129,8 @@ pub fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("X-TurboCache-Token") {
+                provided_token = Some(v.trim().to_string());
             }
         }
     }
@@ -74,18 +141,32 @@ pub fn handle_connection(
     }
     let body_str = String::from_utf8_lossy(&body);
 
-    let (status_code, response_json) = route(method, path, &body_str, &state, &shutdown_flag);
+    // 仅 /api/health 免鉴权供启动器探测端口；其余所有控制与查询接口均强制校验本地随机令牌（禁止未授权调用与浏览器跨域访问）
+    let (status_code, response_json) = if !(method == "GET" && path == "/api/health")
+        && !provided_token
+            .as_deref()
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), auth_token.as_bytes()))
+    {
+        (
+            401,
+            json!({ "error": "未授权访问：缺少或无效的 X-TurboCache-Token 本地控制令牌" }),
+        )
+    } else {
+        route(method, path, &body_str, &state, &shutdown_flag)
+    };
     let payload = response_json.to_string();
     let status_text = match status_code {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         _ => "Internal Server Error",
     };
 
+    // 严格移除 Access-Control-Allow-Origin: *，阻断任意网页对本地 127.0.0.1 控制端口的跨站访问
     let http_resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status_code,
         status_text,
         payload.len(),
@@ -404,4 +485,67 @@ fn route(
     }
 
     (404, json!({ "error": format!("未找到接口: {} {}", method, path) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn test_local_api_requires_token_and_has_no_wildcard_cors() {
+        let dir = std::env::temp_dir().join("turbocache_api_auth_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = Arc::new(AppState::init(dir.clone()));
+        let token = Arc::new(init_auth_token(&dir));
+        assert_eq!(token.len(), 64);
+        let sf = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let st = Arc::clone(&state);
+        let tok = Arc::clone(&token);
+        let sf_bg = Arc::clone(&sf);
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                handle_connection(stream, Arc::clone(&st), Arc::clone(&sf_bg), Arc::clone(&tok));
+            }
+        });
+
+        let r1 = send_raw(addr, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r1.starts_with("HTTP/1.1 200 OK"));
+        assert!(!r1.contains("Access-Control-Allow-Origin"), "不应返回通配 CORS 头");
+
+        let r2 = send_raw(addr, "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r2.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let r3 = send_raw(
+            addr,
+            "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TurboCache-Token: wrong\r\n\r\n",
+        );
+        assert!(r3.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let r4 = send_raw(
+            addr,
+            &format!(
+                "GET /api/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TurboCache-Token: {}\r\n\r\n",
+                token
+            ),
+        );
+        assert!(r4.starts_with("HTTP/1.1 200 OK"));
+
+        server.join().unwrap();
+        state.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

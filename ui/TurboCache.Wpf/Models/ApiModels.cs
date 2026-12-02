@@ -51,7 +51,7 @@ namespace TurboCache.Wpf.Models
 
     public class DeferWriteConfig
     {
-        public bool enabled { get; set; } = true;
+        public bool enabled { get; set; } = false;
         public long latency_secs { get; set; } = 10;
         public string mode { get; set; } = "Intelligent";
         public bool ignore_busy { get; set; }

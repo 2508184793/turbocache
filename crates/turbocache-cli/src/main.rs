@@ -80,17 +80,32 @@ fn print_help() {
     );
 }
 
+fn load_service_token() -> String {
+    let token_path = if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        std::path::PathBuf::from(local)
+            .join("TurboCache")
+            .join("service.token")
+    } else {
+        std::path::PathBuf::from("data").join("service.token")
+    };
+    std::fs::read_to_string(token_path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 fn http_json(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
     let mut stream = TcpStream::connect(DEFAULT_ADDR)
         .map_err(|_| format!("无法连接 TurboCache 后台服务 ({})，请先启动 turbocache-service.exe", DEFAULT_ADDR))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
 
+    let token = load_service_token();
     let payload = body.unwrap_or("");
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nX-TurboCache-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         method,
         path,
         DEFAULT_ADDR,
+        token,
         payload.len(),
         payload
     );

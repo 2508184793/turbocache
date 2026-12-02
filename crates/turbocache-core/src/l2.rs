@@ -3,13 +3,17 @@ use crate::eviction::AdaptiveLruLfu;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const L2_INDEX_MAGIC: &str = "TURBOCACHE_L2_INDEX_V1";
 const L2_BIN_INDEX_MAGIC: &[u8; 8] = b"TCL2IDX2";
+const L2_WAL_FRAME_MAGIC: &[u8; 4] = b"TCWL";
+const WAL_OP_DIRTY: u8 = 1;
+const WAL_OP_CLEAN: u8 = 2;
+const WAL_OP_DISCARD: u8 = 3;
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -67,9 +71,10 @@ pub(crate) fn pwrite_all(file: &File, mut offset: u64, mut data: &[u8]) -> io::R
     }
 }
 
-/// 锁外批量连续读计划（单次最多 1 MB 连续槽位直读，零锁竞争）
+/// 锁外批量连续读计划（已 pin 住对应物理槽位，保证读取期间绝不会被淘汰或覆写复用！）
 pub struct L2ReadRun {
     pub file: Arc<File>,
+    pub start_slot: u32,
     pub file_offset: u64,
     pub block_count: usize,
 }
@@ -87,7 +92,7 @@ pub struct L2GatherBatch {
     pub chunks: Vec<L2GatherWriteChunk>,
 }
 
-/// L2 SSD 延迟写缓存：锁外批量顺序写入计划
+/// L2 SSD 延迟写缓存：锁外批量顺序写入计划（采用 Copy-on-Write 写私有新槽位，零撕裂读！）
 pub struct L2DirtyWriteChunk {
     pub file_offset: u64,
     pub data: Vec<u8>,
@@ -97,14 +102,15 @@ pub struct L2DirtyWritePlan {
     pub file: Arc<File>,
     pub clear_generation: u64,
     pub chunks: Vec<L2DirtyWriteChunk>,
-    /// (slot_index, block_id, was_already_dirty)
+    /// (new_slot_index, block_id, was_already_dirty)
     pub items: Vec<(u32, u64, bool)>,
 }
 
-/// L2 SSD 脏块刷回底层盘时的读出定位项
+/// L2 SSD 脏块刷回底层盘时的读出定位项（已 pin 住槽位，刷完后统一 unpin）
 pub struct L2FlushItem {
     pub block_id: u64,
     pub dirty_gen: u64,
+    pub slot: u32,
     pub l2_file_offset: u64,
 }
 
@@ -115,17 +121,15 @@ struct L2IndexFile {
     block_size: usize,
     max_slots: usize,
     clean_shutdown: bool,
-    /// block_id -> slot_index
     mapping: Vec<(u64, usize)>,
 }
 
 /// 二级 SSD 持久化缓存（L2 SSD Cache）
 ///
-/// 对应 PrimoCache 核心特性：
-/// - 专用高速 SSD 缓存文件/卷，支持重启持久化保留热数据
-/// - 崩溃一致性检查（clean_shutdown 标志校验）
-/// - Gather Queue + Gather Interval（空闲收集，避免高负载时写入 L2 抢占带宽）
-/// - TRIM / Discard 槽位回收
+/// 核心保障：
+/// - **按需分配槽位**：不再预分配几百万元素的槽位数组/空闲队列，20 GiB + 4 KiB 空缓存初始内存 ~0 MiB；
+/// - **并发槽位 Pin + Copy-on-Write**：正在被前台读取或后台刷盘读取的槽位绝不会被淘汰或覆写复用，根除错块与撕裂读；
+/// - **紧凑二进制索引 + 脏块崩溃 WAL**：`*.idx.bin` 毫秒级启停，`*.dirty.wal` 支持硬断电/强杀后自动恢复未落盘脏块。
 pub struct L2SsdCache {
     task_id: String,
     data_path: PathBuf,
@@ -140,11 +144,17 @@ pub struct L2SsdCache {
     trim_enabled: bool,
 
     file: Arc<File>,
+    wal_file: File,
     /// block_id -> slot_index (u32 节省 64 位内存占用一半，最高支持 42 亿槽位)
     block_to_slot: HashMap<u64, u32>,
-    /// slot_index -> block_id
-    slot_to_block: Vec<Option<u64>>,
+    /// 懒分配水位线：尚未首次分配过的槽位区间为 [next_fresh_slot .. max_slots)
+    next_fresh_slot: u32,
+    /// 仅存放已释放待复用的槽位（空缓存启动时长度为 0，彻底消除 100 MiB 预分配内存！）
     free_slots: VecDeque<u32>,
+    /// 正在被锁外并发读取/刷盘读取的槽位引用计数（pin > 0 时禁止淘汰/复用）
+    pinned_slots: HashMap<u32, u32>,
+    /// 逻辑上已被覆盖/释放但尚有并发读者 pin 住的槽位，待 pin 归零后自动归还 free_slots
+    deferred_free_slots: HashSet<u32>,
     evictor: AdaptiveLruLfu,
     /// L2 脏块映射：block_id -> (首次变脏时间, 写入代号防并发覆写竞态)
     dirty_blocks: HashMap<u64, (Instant, u64)>,
@@ -166,7 +176,6 @@ impl L2SsdCache {
             return 0;
         }
         match read_ratio_percent {
-            // 自动动态共享模式：读和写可按需动态共享全部 L2 空间（写突增时自动淘汰干净读块，刷盘后读缓存自然回收空间）
             None => max_slots,
             Some(r) => {
                 let ratio = r.min(100);
@@ -202,6 +211,10 @@ impl L2SsdCache {
         json_os.push(".idx.json");
         let legacy_json_index_path = PathBuf::from(json_os);
 
+        let mut wal_os = data_path.as_os_str().to_os_string();
+        wal_os.push(".dirty.wal");
+        let wal_path = PathBuf::from(wal_os);
+
         let total_bytes = size_mb.max(1) * 1024 * 1024;
         let max_slots = ((total_bytes / block_size as u64).min(u32::MAX as u64) as usize).max(1);
 
@@ -216,36 +229,72 @@ impl L2SsdCache {
         }
 
         let mut block_to_slot: HashMap<u64, u32> = HashMap::new();
-        let mut slot_to_block = vec![None; max_slots];
+        let mut used_slots: HashSet<u32> = HashSet::new();
         let mut evictor = AdaptiveLruLfu::new(max_slots);
+        let mut dirty_blocks: HashMap<u64, (Instant, u64)> = HashMap::new();
+        let mut dirty_gen_seq: u64 = 0;
 
-        // 优先加载紧凑二进制索引 (*.idx.bin)；若不存在则无缝兼容读取旧版 *.idx.json
+        // 1. 若上次安全关闭，优先加载紧凑二进制索引 (*.idx.bin)，兼容回退旧版 *.idx.json
         let restored_pairs =
             Self::load_binary_index(&index_path, task_id, block_size, max_slots).or_else(|| {
                 Self::load_legacy_json_index(&legacy_json_index_path, task_id, block_size, max_slots)
             });
         if let Some(pairs) = restored_pairs {
             block_to_slot.reserve(pairs.len());
+            used_slots.reserve(pairs.len());
             for (bid, slot) in pairs {
-                let slot_usize = slot as usize;
-                if slot_usize < max_slots && slot_to_block[slot_usize].is_none() {
-                    slot_to_block[slot_usize] = Some(bid);
+                if (slot as usize) < max_slots && used_slots.insert(slot) {
                     block_to_slot.insert(bid, slot);
                     evictor.insert(bid, false);
                 }
             }
         }
 
-        let mut free_slots = VecDeque::new();
-        for (slot, occ) in slot_to_block.iter().enumerate() {
-            if occ.is_none() {
-                free_slots.push_back(slot as u32);
+        // 2. 无论上次是否异常断电，始终重放 *.dirty.wal，恢复 SSD 中尚未刷回原盘的脏块！
+        let recovered_dirty = Self::replay_dirty_wal(&wal_path, max_slots);
+        if !recovered_dirty.is_empty() {
+            // 标记为已过期，使后台线程启动后立刻把恢复的脏块安全刷回原盘
+            let expired_ts = Instant::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or_else(Instant::now);
+            for (bid, slot) in recovered_dirty {
+                if let Some(old_slot) = block_to_slot.insert(bid, slot) {
+                    if old_slot != slot {
+                        used_slots.remove(&old_slot);
+                    }
+                }
+                used_slots.insert(slot);
+                if !evictor.contains(bid) {
+                    evictor.insert(bid, false);
+                }
+                dirty_gen_seq = dirty_gen_seq.wrapping_add(1).max(1);
+                dirty_blocks.insert(bid, (expired_ts, dirty_gen_seq));
             }
         }
 
+        // 3. 懒分配水位线计算：仅将 [0..next_fresh_slot) 内的空洞放入 free_slots，空缓存初始占用 0 字节！
+        let mut next_fresh_slot: u32 = 0;
+        let mut free_slots = VecDeque::new();
+        if !used_slots.is_empty() {
+            let max_used = used_slots.iter().copied().max().unwrap_or(0);
+            next_fresh_slot = max_used.saturating_add(1).min(max_slots as u32);
+            for s in 0..next_fresh_slot {
+                if !used_slots.contains(&s) {
+                    free_slots.push_back(s);
+                }
+            }
+        }
+
+        let wal_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .append(true)
+            .open(&wal_path)?;
+
         let normalized_ratio = read_ratio_percent.map(|r| r.min(100));
         let max_write_slots = Self::compute_max_write_slots(max_slots, normalized_ratio);
-        let cache = Self {
+        let mut cache = Self {
             task_id: task_id.to_string(),
             data_path,
             index_path,
@@ -257,12 +306,15 @@ impl L2SsdCache {
             gather_interval,
             trim_enabled,
             file: Arc::new(file),
+            wal_file,
             block_to_slot,
-            slot_to_block,
+            next_fresh_slot,
             free_slots,
+            pinned_slots: HashMap::new(),
+            deferred_free_slots: HashSet::new(),
             evictor,
-            dirty_blocks: HashMap::new(),
-            dirty_gen_seq: 0,
+            dirty_blocks,
+            dirty_gen_seq,
             gather_queue: VecDeque::new(),
             gather_queued_ids: HashSet::new(),
             last_gather_flush: Instant::now(),
@@ -270,7 +322,12 @@ impl L2SsdCache {
             in_flight_invalidated: None,
         };
 
-        // 启动时写入 clean_shutdown = false 标记，若异常断电则下次启动自动校验失效
+        // 如果 WAL 无残留脏块，清空旧 WAL；若恢复出了脏块，保留 WAL 直到全部刷盘完成
+        if cache.dirty_blocks.is_empty() {
+            let _ = cache.truncate_wal();
+        }
+
+        // 启动时写入 clean_shutdown = false 标记，若异常断电则下次启动仅信任 WAL 脏块并废弃旧干净索引
         cache.persist_index(false)?;
         Ok(cache)
     }
@@ -297,6 +354,15 @@ impl L2SsdCache {
 
     pub fn is_dirty(&self, block_id: u64) -> bool {
         self.dirty_blocks.contains_key(&block_id)
+    }
+
+    pub fn has_dirty_in_range(&self, start_bid: u64, end_bid: u64) -> bool {
+        if self.dirty_blocks.is_empty() {
+            return false;
+        }
+        self.dirty_blocks
+            .keys()
+            .any(|&bid| bid >= start_bid && bid <= end_bid)
     }
 
     pub fn dirty_block_count(&self) -> usize {
@@ -346,10 +412,54 @@ impl L2SsdCache {
         self.last_gather_flush.elapsed().as_millis() >= interval_ms as u128
     }
 
-    /// 规划一段连续 L2 槽位批量读取（调用方解锁后通过 `pread_exact` 并发直读，彻底消除锁竞争与逐块 Seek）
+    fn pin_slot(&mut self, slot: u32) {
+        *self.pinned_slots.entry(slot).or_insert(0) += 1;
+    }
+
+    fn unpin_slot(&mut self, slot: u32) {
+        let should_remove = if let Some(cnt) = self.pinned_slots.get_mut(&slot) {
+            if *cnt <= 1 {
+                true
+            } else {
+                *cnt -= 1;
+                false
+            }
+        } else {
+            false
+        };
+        if should_remove {
+            self.pinned_slots.remove(&slot);
+            if self.deferred_free_slots.remove(&slot) {
+                self.free_slots.push_back(slot);
+            }
+        }
+    }
+
+    pub fn unpin_contiguous(&mut self, start_slot: u32, block_count: usize) {
+        for i in 0..block_count {
+            self.unpin_slot(start_slot + i as u32);
+        }
+    }
+
+    pub fn unpin_slot_list(&mut self, slots: &[u32]) {
+        for &s in slots {
+            self.unpin_slot(s);
+        }
+    }
+
+    fn release_slot(&mut self, slot: u32) {
+        if self.pinned_slots.contains_key(&slot) {
+            self.deferred_free_slots.insert(slot);
+        } else {
+            self.free_slots.push_back(slot);
+        }
+    }
+
+    /// 规划一段连续 L2 槽位批量读取并立即 pin 住槽位（调用方读完后必须调用 `unpin_contiguous`！）
     pub fn plan_contiguous_read(&mut self, start_block_id: u64, max_blocks: usize) -> Option<L2ReadRun> {
         let &start_slot = self.block_to_slot.get(&start_block_id)?;
         self.evictor.touch(start_block_id);
+        self.pin_slot(start_slot);
         let cap = max_blocks.min((1024 * 1024 / self.block_size).max(1));
         let mut count = 1usize;
         while count < cap {
@@ -357,6 +467,7 @@ impl L2SsdCache {
             match self.block_to_slot.get(&next_bid) {
                 Some(&slot) if slot as usize == start_slot as usize + count => {
                     self.evictor.touch(next_bid);
+                    self.pin_slot(slot);
                     count += 1;
                 }
                 _ => break,
@@ -364,12 +475,13 @@ impl L2SsdCache {
         }
         Some(L2ReadRun {
             file: Arc::clone(&self.file),
+            start_slot,
             file_offset: (start_slot as u64) * (self.block_size as u64),
             block_count: count,
         })
     }
 
-    /// 从 L2 读取缓存块
+    /// 从 L2 读取缓存块（持有 EngineInner 锁期间调用，用于 RMW 或测试）
     pub fn read_block(&mut self, block_id: u64) -> io::Result<Option<Vec<u8>>> {
         let Some(&slot) = self.block_to_slot.get(&block_id) else {
             return Ok(None);
@@ -381,7 +493,7 @@ impl L2SsdCache {
         Ok(Some(buf))
     }
 
-    /// 零分配从 L2 直读指定块区间（纯 L2 模式下大幅减少堆分配开销）
+    /// 零分配从 L2 直读指定块区间（供原盘 broker 与单测调用）
     pub fn read_block_slice(&mut self, block_id: u64, in_block_off: usize, dst: &mut [u8]) -> io::Result<bool> {
         let Some(&slot) = self.block_to_slot.get(&block_id) else {
             return Ok(false);
@@ -392,7 +504,7 @@ impl L2SsdCache {
         Ok(true)
     }
 
-    /// 将块加入 Gather 队列等待异步落入 L2（扩容至最高 128 MB 缓冲，防止大文件/大模型高速读丢块）
+    /// 将块加入 Gather 队列等待异步落入 L2
     pub fn enqueue_gather(&mut self, block_id: u64, data: Vec<u8>) {
         if self.read_ratio_percent == Some(0) {
             return;
@@ -413,7 +525,7 @@ impl L2SsdCache {
         self.gather_queue.push_back((block_id, data));
     }
 
-    /// 如果 L2 中已存在某块且底层被写入了新数据，立即更新或失效以保持强一致性
+    /// 如果 L2 中已存在某块且底层被写入了新数据，立即失效以保持强一致性（若旧槽位正被并发读则延迟回收）
     pub fn invalidate_or_update(&mut self, block_id: u64, new_data: Option<&[u8]>) -> io::Result<()> {
         if let Some(ref mut set) = self.in_flight_invalidated {
             set.insert(block_id);
@@ -423,17 +535,27 @@ impl L2SsdCache {
         }
         if let Some(&slot) = self.block_to_slot.get(&block_id) {
             if let Some(data) = new_data {
-                let offset = (slot as u64) * (self.block_size as u64);
-                pwrite_all(&self.file, offset, data)?;
-                self.evictor.touch(block_id);
+                if self.pinned_slots.contains_key(&slot) {
+                    // 旧槽位正被并发读取，改用 Copy-on-Write 新槽位
+                    self.remove_slot(block_id, slot);
+                    self.write_block_now(block_id, data)?;
+                } else {
+                    let offset = (slot as u64) * (self.block_size as u64);
+                    pwrite_all(&self.file, offset, data)?;
+                    self.evictor.touch(block_id);
+                }
             } else {
+                let was_dirty = self.dirty_blocks.contains_key(&block_id);
                 self.remove_slot(block_id, slot);
+                if was_dirty {
+                    let _ = self.record_wal_removed(&[block_id], WAL_OP_DISCARD);
+                }
             }
         }
         Ok(())
     }
 
-    /// 第一阶段（极短持锁）：从 Gather 队列取出一批块，预留物理槽位并合并连续 2MB 大块写计划
+    /// 第一阶段（极短持锁）：从 Gather 队列取出一批块，预留私有槽位并合并连续 2MB 大块写计划
     pub fn begin_gather_batch(
         &mut self,
         system_idle: bool,
@@ -537,19 +659,16 @@ impl L2SsdCache {
         for (items, bytes, ok) in results {
             if !ok {
                 for (slot, _) in items {
-                    self.slot_to_block[slot as usize] = None;
-                    self.free_slots.push_back(slot);
+                    self.release_slot(slot);
                 }
                 continue;
             }
             written += bytes;
             for (slot, block_id) in items {
                 if invalidated.contains(&block_id) || self.block_to_slot.contains_key(&block_id) {
-                    self.slot_to_block[slot as usize] = None;
-                    self.free_slots.push_back(slot);
+                    self.release_slot(slot);
                 } else {
                     self.block_to_slot.insert(block_id, slot);
-                    self.slot_to_block[slot as usize] = Some(block_id);
                     self.evictor.insert(block_id, false);
                 }
             }
@@ -567,22 +686,32 @@ impl L2SsdCache {
         Ok(self.commit_gather_batch(gen, results))
     }
 
+    /// 懒分配一个未被映射且未被任何读者 pin 住的空闲槽位（必要时淘汰最冷的非脏、非 pin 块）
     fn reserve_slot_uncommitted(&mut self) -> Option<u32> {
-        if let Some(free) = self.free_slots.pop_front() {
-            Some(free)
-        } else if let Some(victim_bid) = self
-            .evictor
-            .select_victim(false, |bid| !self.dirty_blocks.contains_key(&bid))
-        {
-            let victim_slot = self.block_to_slot.remove(&victim_bid)?;
-            self.slot_to_block[victim_slot as usize] = None;
-            Some(victim_slot)
-        } else {
-            None
+        while let Some(free) = self.free_slots.pop_front() {
+            if !self.pinned_slots.contains_key(&free) {
+                return Some(free);
+            }
+            self.deferred_free_slots.insert(free);
         }
+        if (self.next_fresh_slot as usize) < self.max_slots {
+            let slot = self.next_fresh_slot;
+            self.next_fresh_slot += 1;
+            return Some(slot);
+        }
+        let dirty = &self.dirty_blocks;
+        let b2s = &self.block_to_slot;
+        let pinned = &self.pinned_slots;
+        let victim_bid = self.evictor.select_victim(false, |bid| {
+            !dirty.contains_key(&bid)
+                && b2s
+                    .get(&bid)
+                    .is_some_and(|s| !pinned.contains_key(s))
+        })?;
+        self.block_to_slot.remove(&victim_bid)
     }
 
-    /// L2 SSD 延迟写缓存：阶段 1（短暂持锁预留槽位并合并连续块写计划）；空间不足返回 Err(()) 触发紧急刷盘
+    /// L2 SSD 延迟写缓存：阶段 1（Copy-on-Write 预留私有新槽位并合并连续写计划，绝不覆盖正在并发读取的旧槽位！）
     pub fn prepare_dirty_write(
         &mut self,
         blocks: &[(u64, &[u8])],
@@ -590,7 +719,6 @@ impl L2SsdCache {
         if self.max_write_slots == 0 || blocks.is_empty() {
             return Err(());
         }
-        // 统计本次将新增多少个脏块，校验不超过 L2 写缓存配额
         let mut new_dirty_needed = 0usize;
         for &(bid, _) in blocks {
             if !self.dirty_blocks.contains_key(&bid) {
@@ -601,6 +729,7 @@ impl L2SsdCache {
             return Err(());
         }
 
+        // 总是分配私有新槽位执行 Copy-on-Write，彻底杜绝锁外写 SSD 期间并发读者读到半写/错块！
         let mut assigned: Vec<(u32, u64, bool, usize)> = Vec::with_capacity(blocks.len());
         for (idx, &(bid, _)) in blocks.iter().enumerate() {
             if let Some(ref mut set) = self.in_flight_invalidated {
@@ -610,25 +739,15 @@ impl L2SsdCache {
                 self.gather_queue.retain(|(qid, _)| *qid != bid);
             }
             let was_dirty = self.dirty_blocks.contains_key(&bid);
-            let slot = if let Some(&existing) = self.block_to_slot.get(&bid) {
-                existing
-            } else {
-                let Some(s) = self.reserve_slot_uncommitted() else {
-                    // 回退前面已预留但尚未提交的新槽位
-                    for (prev_slot, prev_bid, _, _) in assigned {
-                        if !self.block_to_slot.contains_key(&prev_bid) {
-                            self.slot_to_block[prev_slot as usize] = None;
-                            self.free_slots.push_back(prev_slot);
-                        }
-                    }
-                    return Err(());
-                };
-                s
+            let Some(slot) = self.reserve_slot_uncommitted() else {
+                for (prev_slot, _, _, _) in assigned {
+                    self.release_slot(prev_slot);
+                }
+                return Err(());
             };
             assigned.push((slot, bid, was_dirty, idx));
         }
 
-        // 按物理槽位排序合并连续槽位，把多块写入合并为单次 SSD 顺序写！
         let mut sorted = assigned.clone();
         sorted.sort_unstable_by_key(|(slot, _, _, _)| *slot);
 
@@ -669,7 +788,7 @@ impl L2SsdCache {
         })
     }
 
-    /// L2 SSD 延迟写缓存：阶段 2（锁外全速写入本地 SSD）
+    /// L2 SSD 延迟写缓存：阶段 2（锁外全速写入本地 SSD，并在提交 WAL 前保证数据落盘）
     pub fn execute_dirty_write(plan: &L2DirtyWritePlan) -> io::Result<u64> {
         let mut written = 0u64;
         for chunk in &plan.chunks {
@@ -679,7 +798,7 @@ impl L2SsdCache {
         Ok(written)
     }
 
-    /// L2 SSD 延迟写缓存：阶段 3（提交脏块映射与时间戳；写盘失败则归还预留槽位）
+    /// L2 SSD 延迟写缓存：阶段 3（原子切换 CoW 槽位 + 追加脏块崩溃恢复 WAL；失败则归还预留槽位）
     pub fn commit_dirty_write(
         &mut self,
         plan: L2DirtyWritePlan,
@@ -690,22 +809,23 @@ impl L2SsdCache {
             return (0, 0);
         }
         if !ok {
-            for (slot, bid, _) in plan.items {
-                if self.block_to_slot.get(&bid).copied() != Some(slot) {
-                    self.slot_to_block[slot as usize] = None;
-                    self.free_slots.push_back(slot);
-                }
+            for (slot, _, _) in plan.items {
+                self.release_slot(slot);
             }
             return (0, 0);
         }
 
         let mut total_blocks = 0usize;
         let mut trimmed_blocks = 0usize;
-        for (slot, bid, was_dirty) in plan.items {
-            self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1);
+        let mut wal_pairs: Vec<(u64, u32)> = Vec::with_capacity(plan.items.len());
+        for (new_slot, bid, was_dirty) in plan.items {
+            self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1).max(1);
             let gen = self.dirty_gen_seq;
-            self.block_to_slot.insert(bid, slot);
-            self.slot_to_block[slot as usize] = Some(bid);
+            if let Some(old_slot) = self.block_to_slot.insert(bid, new_slot) {
+                if old_slot != new_slot {
+                    self.release_slot(old_slot);
+                }
+            }
             if self.evictor.contains(bid) {
                 self.evictor.touch(bid);
             } else {
@@ -717,17 +837,19 @@ impl L2SsdCache {
                 .map(|(ts, _)| *ts)
                 .unwrap_or(now);
             self.dirty_blocks.insert(bid, (first_ts, gen));
+            wal_pairs.push((bid, new_slot));
             total_blocks += 1;
             if was_dirty {
                 trimmed_blocks += 1;
             }
         }
+        let _ = self.append_wal_dirty(&wal_pairs);
         (total_blocks, trimmed_blocks)
     }
 
-    /// 收集满足刷盘条件的 L2 脏块（按 block_id 升序排列以便顺序聚合刷回 NAS/机械盘）
+    /// 收集满足刷盘条件的 L2 脏块并立即 pin 住对应槽位（调用方刷完后必须调用 `unpin_slot_list`！）
     pub fn collect_dirty_flush_items(
-        &self,
+        &mut self,
         min_age_secs: Option<u64>,
         max_blocks: usize,
         now: Instant,
@@ -747,6 +869,7 @@ impl L2SsdCache {
                 Some(L2FlushItem {
                     block_id: bid,
                     dirty_gen: gen,
+                    slot,
                     l2_file_offset: (slot as u64) * (self.block_size as u64),
                 })
             })
@@ -755,50 +878,69 @@ impl L2SsdCache {
         if items.len() > max_blocks {
             items.truncate(max_blocks);
         }
+        for item in &items {
+            self.pin_slot(item.slot);
+        }
         items
     }
 
-    /// 脏块成功刷回底层盘后清理脏标记（校验代号，防止刷盘期间的新覆写被误清）
-    pub fn mark_dirty_flushed(&mut self, block_id: u64, expected_gen: u64, free_on_written: bool) {
-        if let Some(&(_, cur_gen)) = self.dirty_blocks.get(&block_id) {
-            if cur_gen != expected_gen {
-                return;
-            }
-            self.dirty_blocks.remove(&block_id);
-            if free_on_written || self.read_ratio_percent == Some(0) {
-                if let Some(&slot) = self.block_to_slot.get(&block_id) {
-                    self.remove_slot(block_id, slot);
+    /// 脏块成功刷回底层盘后批量清理脏标记并更新/截断 WAL（校验代号，防止刷盘期间的新覆写被误清）
+    pub fn mark_dirty_flushed_batch(
+        &mut self,
+        items: &[(u64, u64)],
+        free_on_written: bool,
+    ) {
+        let mut cleaned = Vec::new();
+        for &(block_id, expected_gen) in items {
+            if let Some(&(_, cur_gen)) = self.dirty_blocks.get(&block_id) {
+                if cur_gen != expected_gen {
+                    continue;
+                }
+                self.dirty_blocks.remove(&block_id);
+                cleaned.push(block_id);
+                if free_on_written || self.read_ratio_percent == Some(0) {
+                    if let Some(&slot) = self.block_to_slot.get(&block_id) {
+                        self.remove_slot(block_id, slot);
+                    }
                 }
             }
+        }
+        if !cleaned.is_empty() {
+            let _ = self.record_wal_removed(&cleaned, WAL_OP_CLEAN);
         }
     }
 
     /// 直接写入 L2（用于 Instant 模式或测试）
     pub fn write_block_now(&mut self, block_id: u64, data: &[u8]) -> io::Result<()> {
-        let slot = if let Some(&existing_slot) = self.block_to_slot.get(&block_id) {
-            existing_slot
-        } else if let Some(free) = self.free_slots.pop_front() {
-            self.block_to_slot.insert(block_id, free);
-            self.slot_to_block[free as usize] = Some(block_id);
-            self.evictor.insert(block_id, false);
-            free
-        } else if let Some(victim_bid) = self
-            .evictor
-            .select_victim(false, |bid| !self.dirty_blocks.contains_key(&bid))
-        {
-            let victim_slot = self.block_to_slot.remove(&victim_bid).unwrap_or(0);
-            self.block_to_slot.insert(block_id, victim_slot);
-            self.slot_to_block[victim_slot as usize] = Some(block_id);
-            self.evictor.insert(block_id, false);
-            victim_slot
+        let existing_unpinned = self
+            .block_to_slot
+            .get(&block_id)
+            .copied()
+            .filter(|s| !self.pinned_slots.contains_key(s));
+        let (slot, is_new) = if let Some(s) = existing_unpinned {
+            (s, false)
+        } else if let Some(s) = self.reserve_slot_uncommitted() {
+            (s, true)
         } else {
             return Ok(());
         };
 
         let offset = (slot as u64) * (self.block_size as u64);
         if let Err(err) = pwrite_all(&self.file, offset, data) {
-            self.remove_slot(block_id, slot);
+            if is_new {
+                self.release_slot(slot);
+            }
             return Err(err);
+        }
+        if is_new {
+            if let Some(old_slot) = self.block_to_slot.insert(block_id, slot) {
+                if old_slot != slot {
+                    self.release_slot(old_slot);
+                }
+            }
+            if !self.evictor.contains(block_id) {
+                self.evictor.insert(block_id, false);
+            }
         }
         self.evictor.touch(block_id);
         Ok(())
@@ -813,6 +955,9 @@ impl L2SsdCache {
             self.gather_queue.retain(|(queued_id, _)| *queued_id != block_id);
         }
         let was_dirty = self.dirty_blocks.remove(&block_id).is_some();
+        if was_dirty {
+            let _ = self.record_wal_removed(&[block_id], WAL_OP_DISCARD);
+        }
         if !was_dirty && !self.trim_enabled {
             return false;
         }
@@ -827,15 +972,28 @@ impl L2SsdCache {
         self.clear_generation = self.clear_generation.wrapping_add(1);
         self.in_flight_invalidated = None;
         self.block_to_slot.clear();
-        self.slot_to_block.fill(None);
         self.dirty_blocks.clear();
         self.free_slots.clear();
-        for i in 0..self.max_slots {
-            self.free_slots.push_back(i as u32);
+        self.deferred_free_slots.clear();
+        // 若仍有并发读者 pin 住的旧槽位，继续保护直到 unpin；无 pin 时直接重置懒分配水位到 0！
+        if self.pinned_slots.is_empty() {
+            self.next_fresh_slot = 0;
+        } else {
+            let max_pinned = self.pinned_slots.keys().copied().max().unwrap_or(0);
+            self.next_fresh_slot = max_pinned.saturating_add(1).min(self.max_slots as u32);
+            for &s in self.pinned_slots.keys() {
+                self.deferred_free_slots.insert(s);
+            }
+            for s in 0..self.next_fresh_slot {
+                if !self.pinned_slots.contains_key(&s) {
+                    self.free_slots.push_back(s);
+                }
+            }
         }
         self.evictor.clear();
         self.gather_queue.clear();
         self.gather_queued_ids.clear();
+        let _ = self.truncate_wal();
         self.persist_index(false)?;
         Ok(())
     }
@@ -844,6 +1002,9 @@ impl L2SsdCache {
     pub fn shutdown_cleanly(&mut self) -> io::Result<()> {
         let _ = self.process_gather(true, true, 1024);
         self.file.sync_data()?;
+        if self.dirty_blocks.is_empty() {
+            let _ = self.truncate_wal();
+        }
         self.persist_index(true)
     }
 
@@ -851,13 +1012,133 @@ impl L2SsdCache {
         &self.data_path
     }
 
+    /// 供测试验证懒分配内存开销：返回当前空闲队列实际元素数
+    #[cfg(test)]
+    pub(crate) fn free_slots_len(&self) -> usize {
+        self.free_slots.len()
+    }
+
     fn remove_slot(&mut self, block_id: u64, slot: u32) {
         self.block_to_slot.remove(&block_id);
         self.dirty_blocks.remove(&block_id);
-        self.slot_to_block[slot as usize] = None;
-        self.free_slots.push_back(slot);
+        self.release_slot(slot);
         self.evictor.remove(block_id);
     }
+
+    // -------------------------------------------------------------------------
+    // 崩溃恢复 Dirty WAL（*.dirty.wal）：硬断电后重启自动恢复未落盘脏块
+    // -------------------------------------------------------------------------
+
+    fn append_wal_dirty(&mut self, pairs: &[(u64, u32)]) -> io::Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(pairs.len() * 12);
+        for &(bid, slot) in pairs {
+            payload.extend_from_slice(&bid.to_le_bytes());
+            payload.extend_from_slice(&slot.to_le_bytes());
+        }
+        self.write_wal_frame(WAL_OP_DIRTY, pairs.len() as u32, &payload)
+    }
+
+    fn record_wal_removed(&mut self, bids: &[u64], op: u8) -> io::Result<()> {
+        if self.dirty_blocks.is_empty() {
+            return self.truncate_wal();
+        }
+        if bids.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(bids.len() * 8);
+        for &bid in bids {
+            payload.extend_from_slice(&bid.to_le_bytes());
+        }
+        self.write_wal_frame(op, bids.len() as u32, &payload)
+    }
+
+    fn write_wal_frame(&mut self, op: u8, count: u32, payload: &[u8]) -> io::Result<()> {
+        let crc = crc32_ieee(payload);
+        let mut frame = Vec::with_capacity(13 + payload.len());
+        frame.extend_from_slice(L2_WAL_FRAME_MAGIC);
+        frame.push(op);
+        frame.extend_from_slice(&count.to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.wal_file.write_all(&frame)?;
+        self.wal_file.flush()
+    }
+
+    /// 将 L2 数据文件与脏块 WAL 刷至 SSD 物理介质（由后台定时或显式刷盘触发，兼顾 600MB/s 写吞吐与断电恢复）
+    pub fn sync_dirty_wal(&self) -> io::Result<()> {
+        if !self.dirty_blocks.is_empty() {
+            self.file.sync_data()?;
+            self.wal_file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn truncate_wal(&mut self) -> io::Result<()> {
+        self.wal_file.set_len(0)?;
+        self.wal_file.sync_data()
+    }
+
+    fn replay_dirty_wal(path: &Path, max_slots: usize) -> HashMap<u64, u32> {
+        let mut dirty = HashMap::new();
+        let Ok(bytes) = std::fs::read(path) else {
+            return dirty;
+        };
+        let mut off = 0usize;
+        while off + 13 <= bytes.len() {
+            if &bytes[off..off + 4] != L2_WAL_FRAME_MAGIC {
+                break;
+            }
+            let op = bytes[off + 4];
+            let count = u32::from_le_bytes(bytes[off + 5..off + 9].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_le_bytes(bytes[off + 9..off + 13].try_into().unwrap());
+            let entry_len = match op {
+                WAL_OP_DIRTY => 12usize,
+                WAL_OP_CLEAN | WAL_OP_DISCARD => 8usize,
+                _ => break,
+            };
+            let Some(payload_len) = count.checked_mul(entry_len) else {
+                break;
+            };
+            let payload_start = off + 13;
+            let Some(payload_end) = payload_start.checked_add(payload_len) else {
+                break;
+            };
+            if payload_end > bytes.len() {
+                break;
+            }
+            let payload = &bytes[payload_start..payload_end];
+            if crc32_ieee(payload) != expected_crc {
+                break;
+            }
+            match op {
+                WAL_OP_DIRTY => {
+                    for chunk in payload.chunks_exact(12) {
+                        let bid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                        let slot = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                        if (slot as usize) < max_slots {
+                            dirty.insert(bid, slot);
+                        }
+                    }
+                }
+                WAL_OP_CLEAN | WAL_OP_DISCARD => {
+                    for chunk in payload.chunks_exact(8) {
+                        let bid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                        dirty.remove(&bid);
+                    }
+                }
+                _ => break,
+            }
+            off = payload_end;
+        }
+        dirty
+    }
+
+    // -------------------------------------------------------------------------
+    // 紧凑二进制索引持久化（*.idx.bin + 兼容旧 *.idx.json）
+    // -------------------------------------------------------------------------
 
     fn load_binary_index(
         path: &Path,
@@ -866,7 +1147,6 @@ impl L2SsdCache {
         expected_max_slots: usize,
     ) -> Option<Vec<(u64, u32)>> {
         let bytes = std::fs::read(path).ok()?;
-        // 最小头部: magic(8) + block_size(4) + max_slots(4) + clean(1) + id_len(2) + count(8) + crc32(4) = 31
         if bytes.len() < 31 || &bytes[0..8] != L2_BIN_INDEX_MAGIC {
             return None;
         }
@@ -878,7 +1158,7 @@ impl L2SsdCache {
         }
         let id_len = u16::from_le_bytes(bytes[17..19].try_into().ok()?) as usize;
         let id_end = 19usize.checked_add(id_len)?;
-        let header_end = id_end.checked_add(12)?; // count(8) + crc32(4)
+        let header_end = id_end.checked_add(12)?;
         if bytes.len() < header_end {
             return None;
         }
@@ -930,7 +1210,6 @@ impl L2SsdCache {
         }
     }
 
-    /// 紧凑二进制持久化（每条映射仅 12 字节 + IEEE CRC32 校验 + 原子临时文件替换），20GB L2 启停从秒级降至毫秒级！
     fn persist_index(&self, clean_shutdown: bool) -> io::Result<()> {
         let id_bytes = self.task_id.as_bytes();
         let id_len = id_bytes.len().min(u16::MAX as usize);
@@ -962,12 +1241,17 @@ impl L2SsdCache {
         let mut tmp_os = self.index_path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
-        std::fs::write(&tmp_path, &buf)?;
+        {
+            let mut tf = File::create(&tmp_path)?;
+            tf.write_all(&buf)?;
+            tf.sync_all()?;
+        }
         if std::fs::rename(&tmp_path, &self.index_path).is_err() {
-            std::fs::write(&self.index_path, &buf)?;
+            let mut f = File::create(&self.index_path)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
             let _ = std::fs::remove_file(&tmp_path);
         }
-        // 成功写入新版二进制索引后，清理已迁移的旧版 JSON 索引释放磁盘空间
         if clean_shutdown && self.legacy_json_index_path.exists() {
             let _ = std::fs::remove_file(&self.legacy_json_index_path);
         }

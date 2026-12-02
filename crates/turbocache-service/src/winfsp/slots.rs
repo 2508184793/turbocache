@@ -100,7 +100,7 @@ struct SlotRegistry {
 
 struct HandlePool {
     max_handles: usize,
-    entries: Vec<(u32, Arc<File>)>,
+    entries: Vec<(u32, Arc<File>, std::time::Instant)>,
 }
 
 impl HandlePool {
@@ -112,8 +112,10 @@ impl HandlePool {
     }
 
     fn get_or_open(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
-        if let Some(idx) = self.entries.iter().position(|(id, _)| *id == slot_id) {
-            let entry = self.entries.remove(idx);
+        let now = std::time::Instant::now();
+        if let Some(idx) = self.entries.iter().position(|(id, _, _)| *id == slot_id) {
+            let mut entry = self.entries.remove(idx);
+            entry.2 = now;
             let arc = Arc::clone(&entry.1);
             self.entries.push(entry);
             return Ok(arc);
@@ -122,13 +124,15 @@ impl HandlePool {
         if self.entries.len() >= self.max_handles {
             self.entries.remove(0);
         }
-        self.entries.push((slot_id, Arc::clone(&f)));
+        self.entries.push((slot_id, Arc::clone(&f), now));
         Ok(f)
     }
 
     fn get_or_open_rw(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
-        if let Some(idx) = self.entries.iter().position(|(id, _)| *id == slot_id) {
-            let entry = self.entries.remove(idx);
+        let now = std::time::Instant::now();
+        if let Some(idx) = self.entries.iter().position(|(id, _, _)| *id == slot_id) {
+            let mut entry = self.entries.remove(idx);
+            entry.2 = now;
             let arc = Arc::clone(&entry.1);
             self.entries.push(entry);
             return Ok(arc);
@@ -137,20 +141,24 @@ impl HandlePool {
         if self.entries.len() >= self.max_handles {
             self.entries.remove(0);
         }
-        self.entries.push((slot_id, Arc::clone(&f)));
+        self.entries.push((slot_id, Arc::clone(&f), now));
         Ok(f)
     }
 
     fn insert_existing(&mut self, slot_id: u32, file: Arc<File>) {
-        self.entries.retain(|(id, _)| *id != slot_id);
+        self.entries.retain(|(id, _, _)| *id != slot_id);
         if self.entries.len() >= self.max_handles {
             self.entries.remove(0);
         }
-        self.entries.push((slot_id, file));
+        self.entries.push((slot_id, file, std::time::Instant::now()));
     }
 
     fn evict_slot(&mut self, slot_id: u32) {
-        self.entries.retain(|(id, _)| *id != slot_id);
+        self.entries.retain(|(id, _, _)| *id != slot_id);
+    }
+
+    fn evict_idle(&mut self, max_idle: std::time::Duration) {
+        self.entries.retain(|(_, _, ts)| ts.elapsed() < max_idle);
     }
 
     fn clear(&mut self) {
@@ -340,42 +348,66 @@ impl VirtualFileSpaceBackend {
         serde_json::from_str::<PersistedSlotTable>(&raw).ok()
     }
 
+    /// 解析打开文件对应的虚拟槽位：
+    /// - 若该文件在缓存中仍有未刷盘脏块或延迟截断，则保留当前槽位以保护本地未落盘修改；
+    /// - 若该文件已干净（无脏块）但底层磁盘的 `file_size` 或 `last_write_time` 发生变化（例如其他设备修改了 NAS 文件），
+    ///   立即失效旧槽位的全部干净缓存块并分配新槽位，杜绝返回旧缓存内容！
     pub fn resolve_slot_for_open(
         &self,
         rel_key_lower: &str,
         full_path: &Path,
         disk_file_size: u64,
         last_write_time: u64,
+        engine: &CacheEngine,
     ) -> (u32, u64) {
+        let mut stale_to_trim: Option<(u32, u64)> = None;
         {
             let mut reg = self.registry.write().unwrap();
             if let Some(&existing_id) = reg.by_rel_key.get(rel_key_lower) {
                 if let Some(entry) = reg.by_id.get_mut(&existing_id) {
-                    if entry.pending_truncate
-                        || (entry.written_locally && disk_file_size <= entry.file_size)
-                        || entry.file_size > disk_file_size
-                        || (entry.file_size == disk_file_size
-                            && entry.last_write_time == last_write_time)
-                    {
+                    let check_len = entry.file_size.max(disk_file_size);
+                    let vstart = Self::virtual_offset(existing_id, 0);
+                    let vend = Self::virtual_offset(existing_id, check_len);
+                    let has_local_dirty =
+                        entry.pending_truncate || engine.has_dirty_in_range(vstart, vend);
+
+                    if has_local_dirty {
                         let sz = if entry.pending_truncate {
                             entry.file_size
                         } else {
                             entry.file_size.max(disk_file_size)
                         };
-                        if entry.last_write_time != last_write_time {
-                            let old_fp = (
-                                entry.rel_key.clone(),
-                                entry.file_size,
-                                entry.last_write_time,
-                            );
-                            entry.last_write_time = last_write_time;
-                            let new_fp = (entry.rel_key.clone(), entry.file_size, last_write_time);
-                            reg.by_fingerprint.remove(&old_fp);
-                            reg.by_fingerprint.insert(new_fp, existing_id);
-                        }
                         return (existing_id, sz);
                     }
+
+                    // 本地无未刷脏块：清理历史 written_locally 标记，严格校验 (size, mtime)
+                    entry.written_locally = false;
+                    if entry.file_size == disk_file_size
+                        && entry.last_write_time == last_write_time
+                    {
+                        return (existing_id, disk_file_size);
+                    }
+
+                    // 外部设备或本机旁路改动了底层文件 -> 立即撤除旧槽位并准备 TRIM 旧干净缓存！
+                    let old_size = entry.file_size;
+                    if let Some(removed) = reg.by_id.remove(&existing_id) {
+                        reg.by_rel_key.remove(rel_key_lower);
+                        reg.by_fingerprint.remove(&(
+                            removed.rel_key,
+                            removed.file_size,
+                            removed.last_write_time,
+                        ));
+                    }
+                    self.read_pool.lock().unwrap().evict_slot(existing_id);
+                    self.write_pool.lock().unwrap().evict_slot(existing_id);
+                    self.dirty_table.store(true, Ordering::Relaxed);
+                    stale_to_trim = Some((existing_id, old_size));
                 }
+            }
+        }
+        if let Some((old_slot, old_size)) = stale_to_trim {
+            if old_size > 0 {
+                let _ = engine.trim(Self::virtual_offset(old_slot, 0), old_size);
             }
         }
         let id = self.resolve_slot(rel_key_lower, full_path, disk_file_size, last_write_time);
@@ -614,6 +646,10 @@ impl VirtualFileSpaceBackend {
         fs::rename(old_full, new_full)
     }
 
+    pub fn release_write_handle(&self, slot_id: u32) {
+        self.write_pool.lock().unwrap().evict_slot(slot_id);
+    }
+
     pub fn release_all_handles(&self) {
         self.read_pool.lock().unwrap().clear();
         self.write_pool.lock().unwrap().clear();
@@ -841,6 +877,15 @@ impl BlockBackend for VirtualFileSpaceBackend {
 
     fn sync_pending_metadata(&self) -> io::Result<()> {
         self.sync_pending_items(false);
+        // 回收空闲超过 2 秒的写句柄与超过 5 秒的读句柄，防止其他设备/程序访问 NAS 或本地文件时发生句柄占用冲突！
+        self.write_pool
+            .lock()
+            .unwrap()
+            .evict_idle(std::time::Duration::from_secs(2));
+        self.read_pool
+            .lock()
+            .unwrap()
+            .evict_idle(std::time::Duration::from_secs(5));
         self.save_slot_table_throttled();
         Ok(())
     }
@@ -898,6 +943,113 @@ mod tests {
         assert_eq!(vfs2.logical_size_by_rel("games\\a.pak"), Some(123456));
         assert_eq!(vfs2.logical_size_by_rel("games\\b.pak"), Some(654321));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_nas_modification_invalidates_clean_cache() {
+        use std::os::windows::fs::MetadataExt;
+        use turbocache_core::{
+            BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig, DeferWriteMode,
+            GatherInterval, PrefetchConfig, TargetBackendConfig,
+        };
+
+        let dir = std::env::temp_dir().join("turbocache_nas_ext_mod_test");
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("nas_share");
+        fs::create_dir_all(&src).unwrap();
+
+        let file_path = src.join("shared.bin");
+        fs::write(&file_path, vec![0xAAu8; 32768]).unwrap();
+
+        let vfs = Arc::new(VirtualFileSpaceBackend::new(
+            src.clone(),
+            dir.join("slots.bin"),
+        ));
+        let cfg = CacheTaskConfig {
+            id: "nas-test".into(),
+            name: "NAS 一致性测试".into(),
+            target: TargetBackendConfig::DirectoryProxy {
+                source_dir: src.clone(),
+                mount_point: None,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 1,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(dir.join("l2.tcl2")),
+            l2_size_mb: 2,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig {
+                enabled: true,
+                latency_secs: 10,
+                mode: DeferWriteMode::Intelligent,
+                ignore_busy: false,
+                free_cache_on_written: false,
+                flush_on_sleep: true,
+                skip_flush_on_shutdown: false,
+            },
+            prefetch: PrefetchConfig {
+                prefetch_last_cache: false,
+                lock_cache_content: false,
+                snapshot_path: None,
+            },
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+
+        // 1. 本机写入并刷盘（模拟曾经 written_locally=true 后刷盘变干净的场景）
+        let meta1 = fs::metadata(&file_path).unwrap();
+        let (slot1, _) = vfs.resolve_slot_for_open(
+            "shared.bin",
+            &file_path,
+            meta1.file_size(),
+            meta1.last_write_time(),
+            &engine,
+        );
+        vfs.update_slot_size(slot1, 32768, Some(meta1.last_write_time()), false);
+        engine
+            .write(VirtualFileSpaceBackend::virtual_offset(slot1, 0), &vec![0xAAu8; 32768])
+            .unwrap();
+        engine.flush_all().unwrap();
+
+        let mut buf = vec![0u8; 32768];
+        engine
+            .read(VirtualFileSpaceBackend::virtual_offset(slot1, 0), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![0xAAu8; 32768]);
+
+        // 2. 模拟另一台电脑直接覆盖 NAS 文件（相同大小 32KB，内容变为 0xBB，时间戳递增！）
+        fs::write(&file_path, vec![0xBBu8; 32768]).unwrap();
+        let meta2 = fs::metadata(&file_path).unwrap();
+        let bumped_mtime = meta1.last_write_time().saturating_add(20_000_000);
+        let (slot2, sz2) =
+            vfs.resolve_slot_for_open("shared.bin", &file_path, meta2.file_size(), bumped_mtime, &engine);
+        assert_ne!(slot2, slot1, "外部设备修改文件后必须失效旧槽位并分配新槽位");
+        assert_eq!(sz2, 32768);
+        engine
+            .read(VirtualFileSpaceBackend::virtual_offset(slot2, 0), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![0xBBu8; 32768], "绝不能返回旧缓存 0xAA！");
+
+        // 3. 模拟另一台电脑把文件截断并重写为 16KB 0xCC
+        fs::write(&file_path, vec![0xCCu8; 16384]).unwrap();
+        let meta3 = fs::metadata(&file_path).unwrap();
+        let bumped_mtime3 = bumped_mtime.saturating_add(20_000_000);
+        let (slot3, sz3) =
+            vfs.resolve_slot_for_open("shared.bin", &file_path, meta3.file_size(), bumped_mtime3, &engine);
+        assert_ne!(slot3, slot2);
+        assert_eq!(sz3, 16384);
+        let mut buf16 = vec![0u8; 16384];
+        engine
+            .read(VirtualFileSpaceBackend::virtual_offset(slot3, 0), &mut buf16)
+            .unwrap();
+        assert_eq!(buf16, vec![0xCCu8; 16384]);
+
+        engine.shutdown().unwrap();
+        drop(engine);
         let _ = fs::remove_dir_all(&dir);
     }
 }

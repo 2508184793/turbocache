@@ -449,11 +449,10 @@ namespace TurboCache.Wpf.Windows
             var hasL2Write = useL2 && SelectedL2ReadRatio != 100;
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString();
             bool canDefer = strategy != "ReadOnly" && (hasL1Write || hasL2Write);
-            bool wasDeferDisabled = !ChkDeferEnabled.IsEnabled;
             ChkDeferEnabled.IsEnabled = canDefer;
-            if (canDefer && wasDeferDisabled && ChkDeferEnabled.IsChecked != true)
+            if (!canDefer)
             {
-                ChkDeferEnabled.IsChecked = true;
+                ChkDeferEnabled.IsChecked = false;
             }
             ChkPrefetch.IsEnabled = ChkLockCache.IsEnabled = hasL1;
             UpdateMetaRamHint();

@@ -591,6 +591,27 @@ impl AppState {
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
+        // 删除前先刷盘校验：若仍有脏数据且目标盘/NAS 刷盘失败，中止删除以保留重试机会，避免数据丢失！
+        let pre_engine = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            #[cfg(windows)]
+            let skip_flush = task.is_kernel_native();
+            #[cfg(not(windows))]
+            let skip_flush = false;
+            let snap = task.engine.metrics_snapshot();
+            if !skip_flush && (snap.l1_dirty_blocks > 0 || snap.l2_dirty_blocks > 0) {
+                Some(Arc::clone(&task.engine))
+            } else {
+                None
+            }
+        };
+        if let Some(eng) = pre_engine {
+            eng.flush_all().map_err(|e| {
+                format!("删除任务前刷盘失败（已保留任务以便重试，防止脏数据丢失）：{e}")
+            })?;
+        }
+
         let mut tasks = self.tasks.lock().unwrap();
         let Some(mut task) = tasks.remove(id) else {
             return Err(format!("任务 {} 不存在", id));

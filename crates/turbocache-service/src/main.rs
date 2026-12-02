@@ -106,6 +106,7 @@ fn main() {
     }
 
     let state = Arc::new(AppState::init(data_dir.clone()));
+    let auth_token = Arc::new(api::init_auth_token(&data_dir));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     install_console_ctrl_handler(Arc::clone(&shutdown_flag));
@@ -138,8 +139,9 @@ fn main() {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
                 let st = Arc::clone(&state);
                 let sf = Arc::clone(&shutdown_flag);
+                let tok = Arc::clone(&auth_token);
                 thread::spawn(move || {
-                    api::handle_connection(stream, st, sf);
+                    api::handle_connection(stream, st, sf, tok);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {

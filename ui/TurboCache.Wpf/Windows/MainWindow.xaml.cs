@@ -321,7 +321,28 @@ namespace TurboCache.Wpf.Windows
                         TxtStatus.Text = $"正在安全刷盘，剩余 {remMb:F1} MB...";
                         SetTrayTooltipSafe($"TurboCache — 退出前刷盘中 ({remMb:F1} MB)");
                     }
-                    try { await flushTask; } catch { }
+                    try
+                    {
+                        await flushTask;
+                    }
+                    catch (Exception flushEx)
+                    {
+                        // 刷盘失败时绝不静默丢数据退出：保留重试机会！
+                        var choice = MessageBox.Show(
+                            $"退出前刷盘失败（目标盘或 NAS 可能暂时不可达）：\n{flushEx.Message}\n\n选择「是」取消退出并保留脏数据（建议待盘恢复后再试）；\n选择「否」仍强制退出（未刷数据将保存在 L2 崩溃恢复日志中）。",
+                            "刷盘失败 — 保护未落盘数据",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Warning);
+                        if (choice == MessageBoxResult.Yes)
+                        {
+                            _exiting = false;
+                            _forceExit = false;
+                            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                            _timer.Start();
+                            TxtStatus.Text = "已取消退出：脏数据仍安全保留在缓存中，待目标盘恢复后可重试刷盘";
+                            return;
+                        }
+                    }
                 }
 
                 TxtStatus.Text = "正在卸载加速盘并安全关闭引擎...";

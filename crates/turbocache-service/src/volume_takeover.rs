@@ -69,6 +69,11 @@ mod imp {
             lpTotalNumberOfBytes: *mut u64,
             lpTotalNumberOfFreeBytes: *mut u64,
         ) -> i32;
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -267,14 +272,39 @@ mod imp {
     }
 
     fn save_journal_locked(data_dir: &Path, journal: &TakeoverJournal) -> Result<(), String> {
+        use std::io::Write;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
         let _ = std::fs::create_dir_all(data_dir);
         let p = journal_path(data_dir);
         let tmp = data_dir.join("takeover_journal.json.tmp");
         let json = serde_json::to_string_pretty(journal).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, json).map_err(|e| format!("写入接管日志失败: {e}"))?;
-        if let Err(_) = std::fs::rename(&tmp, &p) {
-            std::fs::write(&p, serde_json::to_string_pretty(journal).unwrap_or_default())
+        // 严格 sync_all() 刷至物理磁盘后再通过 MOVEFILE_WRITE_THROUGH 原子替换，防止刚解绑原盘符即断电丢失恢复记录！
+        {
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("创建临时接管日志失败: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("写入接管日志失败: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("同步接管日志至物理盘失败: {e}"))?;
+        }
+        let tmp_w = to_wide_z(&tmp.to_string_lossy());
+        let dst_w = to_wide_z(&p.to_string_lossy());
+        let moved = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let mut f = std::fs::File::create(&p)
                 .map_err(|e| format!("保存接管日志失败: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("保存接管日志失败: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("同步接管日志失败: {e}"))?;
             let _ = std::fs::remove_file(&tmp);
         }
         Ok(())

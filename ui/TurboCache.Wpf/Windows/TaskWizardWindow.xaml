@@ -210,7 +210,7 @@
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
                     <StackPanel>
                         <DockPanel Margin="0,0,0,8" LastChildFill="True">
-                            <CheckBox x:Name="ChkDeferEnabled" DockPanel.Dock="Right" Content="启用延迟写入" IsChecked="True" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkDeferEnabled" DockPanel.Dock="Right" Content="启用延迟写入（高级加速，默认关闭以优先保障强落盘）" IsChecked="False" VerticalAlignment="Center"/>
                             <TextBlock Text="3. 延迟写入（Defer-Write / Write-Back）" FontWeight="Bold" FontSize="13.5" VerticalAlignment="Center"/>
                         </DockPanel>
                         <Grid>

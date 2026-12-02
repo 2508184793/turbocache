@@ -18,6 +18,7 @@ namespace TurboCache.Wpf.Services
         private readonly HttpClient _http;
         private readonly HttpClient _longHttp;
         private readonly JavaScriptSerializer _json;
+        private string _cachedToken;
         public string BaseUrl { get; }
 
         public ApiClient(string baseUrl = "http://127.0.0.1:17890")
@@ -26,6 +27,40 @@ namespace TurboCache.Wpf.Services
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
             _longHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(180) };
             _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        }
+
+        private string LoadAuthToken(bool forceReload = false)
+        {
+            if (!forceReload && !string.IsNullOrEmpty(_cachedToken))
+                return _cachedToken;
+            try
+            {
+                var tokenPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TurboCache", "service.token");
+                if (File.Exists(tokenPath))
+                {
+                    _cachedToken = File.ReadAllText(tokenPath).Trim();
+                    return _cachedToken;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private HttpRequestMessage CreateRequest(HttpMethod method, string path, string jsonBody = null, bool forceReloadToken = false)
+        {
+            var req = new HttpRequestMessage(method, $"{BaseUrl}{path}");
+            var token = LoadAuthToken(forceReloadToken);
+            if (!string.IsNullOrEmpty(token))
+            {
+                req.Headers.TryAddWithoutValidation("X-TurboCache-Token", token);
+            }
+            if (jsonBody != null)
+            {
+                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+            return req;
         }
 
         public async Task<bool> CheckHealthAsync()
@@ -267,12 +302,12 @@ namespace TurboCache.Wpf.Services
 
         public async Task FlushAllAsync(bool sleepOnly = false)
         {
-            var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/api/flush-all");
-            req.Content = new StringContent(
-                _json.Serialize(new { sleep_only = sleepOnly }),
-                Encoding.UTF8,
-                "application/json");
-            var resp = await _longHttp.SendAsync(req);
+            var json = _json.Serialize(new { sleep_only = sleepOnly });
+            var resp = await _longHttp.SendAsync(CreateRequest(HttpMethod.Post, "/api/flush-all", json));
+            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                resp = await _longHttp.SendAsync(CreateRequest(HttpMethod.Post, "/api/flush-all", json, forceReloadToken: true));
+            }
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {
@@ -306,7 +341,11 @@ namespace TurboCache.Wpf.Services
 
         private async Task<string> GetRawAsync(string path)
         {
-            var resp = await _http.GetAsync($"{BaseUrl}{path}");
+            var resp = await _http.SendAsync(CreateRequest(HttpMethod.Get, path));
+            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                resp = await _http.SendAsync(CreateRequest(HttpMethod.Get, path, forceReloadToken: true));
+            }
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {
@@ -317,13 +356,12 @@ namespace TurboCache.Wpf.Services
 
         private async Task<string> SendJsonAsync(HttpMethod method, string path, object body)
         {
-            var req = new HttpRequestMessage(method, $"{BaseUrl}{path}");
-            if (body != null)
+            var json = body != null ? _json.Serialize(body) : null;
+            var resp = await _http.SendAsync(CreateRequest(method, path, json));
+            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
-                var json = _json.Serialize(body);
-                req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                resp = await _http.SendAsync(CreateRequest(method, path, json, forceReloadToken: true));
             }
-            var resp = await _http.SendAsync(req);
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {

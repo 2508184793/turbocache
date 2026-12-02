@@ -72,6 +72,15 @@ impl L1RamCache {
         self.dirty_set.len()
     }
 
+    pub fn has_dirty_in_range(&self, start_bid: u64, end_bid: u64) -> bool {
+        if self.dirty_set.is_empty() {
+            return false;
+        }
+        self.dirty_set
+            .iter()
+            .any(|&bid| bid >= start_bid && bid <= end_bid)
+    }
+
     pub fn dirty_bytes(&self) -> u64 {
         (self.dirty_set.len() * self.block_size) as u64
     }

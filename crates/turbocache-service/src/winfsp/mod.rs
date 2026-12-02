@@ -40,7 +40,7 @@ impl FsState {
         {
             let cache = self.meta_cache.lock().unwrap();
             if let Some((ts, meta)) = cache.get(rel_lower) {
-                if ts.elapsed().as_millis() < 1200 {
+                if ts.elapsed().as_millis() < 250 {
                     return Ok(meta.clone());
                 }
             }
@@ -309,6 +309,7 @@ unsafe extern "system" fn cb_open(
             &full_path,
             meta.file_size(),
             meta.last_write_time(),
+            &st.engine,
         );
         info.file_size = sz;
         info.allocation_size = (sz + 4095) & !4095;
@@ -382,7 +383,7 @@ unsafe extern "system" fn cb_create(
 
     let mut info = FspFileInfo::default();
     fill_file_info(&meta, &mut info);
-    st.put_metadata_cache(&rel_lower, meta.clone());
+    st.invalidate_meta(&rel_lower);
     if !file_info.is_null() {
         *file_info = info;
     }
@@ -417,6 +418,22 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
     let st = fs_state(fs);
     if !ctx.is_null() {
         let handle = Box::from_raw(ctx as *mut OpenHandle);
+        if handle.wrote_any.load(Ordering::Relaxed) {
+            st.invalidate_meta(&handle.rel_key_lower);
+            // 直写模式下文件关闭时释放写句柄并同步物理 mtime，既防其他设备写冲突又免重开误判
+            if !handle.is_dir && !st.engine.is_defer_write_enabled() {
+                let slot_id = handle.slot_id.load(Ordering::Relaxed) as u32;
+                st.backend.release_write_handle(slot_id);
+                if let Ok(m) = fs::metadata(&handle.full_path) {
+                    st.backend.update_slot_size(
+                        slot_id,
+                        m.file_size(),
+                        Some(m.last_write_time()),
+                        true,
+                    );
+                }
+            }
+        }
         drop(handle);
     }
     st.backend.save_slot_table_throttled();
@@ -517,7 +534,9 @@ unsafe extern "system" fn cb_write(
         h.file_size.store(new_size, Ordering::Relaxed);
         st.backend.update_slot_size(slot_id, new_size, None, false);
     }
-    h.wrote_any.store(true, Ordering::Relaxed);
+    if !h.wrote_any.swap(true, Ordering::Relaxed) || new_size > cur_size {
+        st.invalidate_meta(&h.rel_key_lower);
+    }
 
     let slice = std::slice::from_raw_parts(buffer as *const u8, write_len);
     let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, actual_off);
@@ -538,7 +557,15 @@ unsafe extern "system" fn cb_flush(
 ) -> i32 {
     let st = fs_state(fs);
     if !st.engine.is_defer_write_enabled() {
-        let _ = st.engine.flush_all();
+        // 非延迟写模式：严格同步数据与元数据，绝不吞掉底层刷盘错误！
+        if let Err(e) = st.engine.flush_all() {
+            return io_err_to_ntstatus(e);
+        }
+    } else {
+        // 延迟写模式：将 L2 SSD 数据与崩溃恢复 WAL 刷至 SSD 物理介质，失败时如实返回错误
+        if let Err(e) = st.engine.sync_l2_wal() {
+            return io_err_to_ntstatus(e);
+        }
     }
     if !ctx.is_null() {
         let h = &*(ctx as *const OpenHandle);
@@ -566,6 +593,7 @@ unsafe extern "system" fn cb_set_file_size(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     if set_allocation_size == 0 {
+        st.invalidate_meta(&h.rel_key_lower);
         let old_size = h.file_size.swap(new_size, Ordering::Relaxed);
         let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
         if new_size < old_size {
