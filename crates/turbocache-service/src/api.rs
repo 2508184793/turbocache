@@ -369,6 +369,15 @@ fn route(
             Err(e) => (500, json!({ "ok": false, "error": e })),
         };
     }
+    if method == "POST" && path == "/api/shutdown-without-flush" {
+        return match state.prepare_exit_without_source_flush() {
+            Ok(()) => {
+                shutdown_flag.store(true, Ordering::Relaxed);
+                (200, json!({ "ok": true, "skip_source_flush": true }))
+            }
+            Err(error) => (500, json!({ "error": error })),
+        };
+    }
     if method == "POST" && path == "/api/shutdown" {
         if !state.can_shutdown_with_offline_devices() {
             return (409, json!({ "error": "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务" }));
@@ -391,12 +400,14 @@ fn route(
                 let tasks = state.tasks.lock().unwrap();
                 match tasks.get(id) {
                     Some(task) => {
-                        let is_vol = task.engine.config().target.is_windows_volume();
-                        let pending_takeover =
-                            is_vol && !task.is_kernel_native() && !task.is_winfsp_takeover_active();
+                        let target = task.engine.config().target;
+                        let pending_mount = match &target {
+                            turbocache_core::TargetBackendConfig::DirectoryProxy { .. } => task.winfsp_mounts.is_empty(),
+                            _ => target.is_windows_volume() && !task.is_winfsp_takeover_active(),
+                        };
                         (
-                            task.is_kernel_native(),
-                            pending_takeover || task.device_offline || task.safely_detached,
+                            task.uses_native_controls(),
+                            pending_mount || task.device_offline || task.safely_detached,
                             task.device_offline,
                             task.safely_detached,
                         )
@@ -418,11 +429,11 @@ fn route(
                     };
                 }
                 let hint = if is_offline {
-                    "目标硬盘当前已拔出/离线，请重新插回硬盘后重试恢复"
+                    "任务未连接原卷，请先在任务中重试恢复"
                 } else if is_detached {
-                    "该任务已安全弹出，请先点击「重新接管/重新挂载」"
+                    "加速已断开，请先重新接管或挂载"
                 } else {
-                    "原盘尚未接管，请先以管理员身份点击「重试接管」"
+                    "任务尚未接管或挂载，请先重试连接"
                 };
                 return (400, json!({ "error": hint }));
             }

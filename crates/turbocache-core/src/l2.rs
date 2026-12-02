@@ -15,6 +15,29 @@ const WAL_OP_DIRTY: u8 = 1;
 const WAL_OP_CLEAN: u8 = 2;
 const WAL_OP_DISCARD: u8 = 3;
 
+fn persist_recovery_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_WRITE_THROUGH: u32 = 8;
+        let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)?;
+        File::open(to.parent().expect("recovery directory"))?.sync_all()
+    }
+}
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
@@ -25,6 +48,45 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn unmapped_dirty_block_is_retired_only_after_backup_is_written() {
+        let root = std::env::temp_dir().join(format!("turbocache-orphaned-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let mut cache = L2SsdCache::open_or_create(
+            "orphan-test", &storage, 1, 4096, None, GatherInterval::Instant, true,
+        ).unwrap();
+        let keep = [0x44; 4096];
+        let orphan = [0xab; 4096];
+        let plan = cache.prepare_dirty_write(&[(1, &keep), (2, &orphan)]).unwrap();
+        L2SsdCache::execute_dirty_write(&plan).unwrap();
+        cache.commit_dirty_write(plan, true, Instant::now());
+        assert!(cache.quarantine_unmapped_writes(&storage, |offset| offset == 8192).is_err());
+        assert_eq!(cache.dirty_block_count(), 2);
+        let (count, backup) = cache.quarantine_unmapped_writes(
+            &root.join("backups"), |offset| offset == 8192,
+        ).unwrap().unwrap();
+        let bytes = std::fs::read(backup).unwrap();
+        assert_eq!(&bytes[..8], b"TCORPH01");
+        assert_eq!(&bytes[bytes.len() - 4096..], &orphan);
+        assert_eq!(count, 1);
+        assert!(cache.is_dirty(1));
+        assert!(!cache.is_dirty(2));
+        drop(cache);
+        let reopened = L2SsdCache::open_or_create(
+            "orphan-test", &storage, 1, 4096, None, GatherInterval::Instant, true,
+        ).unwrap();
+        assert!(reopened.is_dirty(1));
+        assert!(!reopened.is_dirty(2));
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// 线程安全定位读（Windows 使用 ReadFile+OVERLAPPED 单次系统调用，无需持锁与 Seek）
@@ -79,17 +141,11 @@ pub struct L2ReadRun {
     pub block_count: usize,
 }
 
-/// 两阶段无锁写盘计划（在锁外顺序批量写 SSD，完全不阻塞前台读取！）
-pub struct L2GatherWriteChunk {
-    pub file_offset: u64,
-    pub data: Vec<u8>,
-    pub items: Vec<(u32, u64)>,
-}
-
 pub struct L2GatherBatch {
-    pub file: Arc<File>,
+    file: Arc<File>,
+    block_size: usize,
     pub clear_generation: u64,
-    pub chunks: Vec<L2GatherWriteChunk>,
+    staged: Vec<(u32, u64, Vec<u8>)>,
 }
 
 /// L2 SSD 延迟写缓存：锁外批量顺序写入计划（采用 Copy-on-Write 写私有新槽位，零撕裂读！）
@@ -563,7 +619,7 @@ impl L2SsdCache {
         Ok(())
     }
 
-    /// 第一阶段（极短持锁）：从 Gather 队列取出一批块，预留私有槽位并合并连续 2MB 大块写计划
+    /// 第一阶段（持锁）：从 Gather 队列取出一批块并预留私有槽位。
     pub fn begin_gather_batch(
         &mut self,
         system_idle: bool,
@@ -603,9 +659,21 @@ impl L2SsdCache {
             return None;
         }
 
-        staged.sort_unstable_by_key(|(slot, _, _)| *slot);
+        self.in_flight_invalidated = Some(HashSet::new());
+        Some(L2GatherBatch {
+            file: Arc::clone(&self.file),
+            block_size: self.block_size,
+            clear_generation: self.clear_generation,
+            staged,
+        })
+    }
 
-        let mut chunks = Vec::new();
+    /// 第二阶段（锁外执行）：按 SSD 槽位排序，每次合并写入最多 2 MiB。
+    pub fn execute_gather_batch(mut batch: L2GatherBatch) -> Vec<(Vec<(u32, u64)>, u64, bool)> {
+        let staged = &mut batch.staged;
+        staged.sort_unstable_by_key(|(slot, _, _)| *slot);
+        let mut results = Vec::new();
+        let mut merged = Vec::new();
         let mut i = 0usize;
         while i < staged.len() {
             let start_slot = staged[i].0;
@@ -618,34 +686,22 @@ impl L2SsdCache {
                 total_bytes += staged[j].2.len();
                 j += 1;
             }
-            let mut merged = Vec::with_capacity(total_bytes);
-            let mut items = Vec::with_capacity(j - i);
-            for k in i..j {
-                merged.extend_from_slice(&staged[k].2);
-                items.push((staged[k].0, staged[k].1));
-            }
-            chunks.push(L2GatherWriteChunk {
-                file_offset: (start_slot as u64) * (self.block_size as u64),
-                data: merged,
-                items,
-            });
+            let blocks = &staged[i..j];
+            let data = if blocks.len() == 1 {
+                blocks[0].2.as_slice()
+            } else {
+                merged.clear();
+                merged.reserve(total_bytes);
+                for (_, _, data) in blocks {
+                    merged.extend_from_slice(data);
+                }
+                merged.as_slice()
+            };
+            let offset = u64::from(start_slot) * batch.block_size as u64;
+            let ok = pwrite_all(&batch.file, offset, data).is_ok();
+            let items = blocks.iter().map(|&(slot, id, _)| (slot, id)).collect();
+            results.push((items, data.len() as u64, ok));
             i = j;
-        }
-
-        self.in_flight_invalidated = Some(HashSet::new());
-        Some(L2GatherBatch {
-            file: Arc::clone(&self.file),
-            clear_generation: self.clear_generation,
-            chunks,
-        })
-    }
-
-    /// 第二阶段（锁外执行）：批量写入 SSD，完全不持有 EngineInner 锁
-    pub fn execute_gather_batch(batch: &L2GatherBatch) -> Vec<(Vec<(u32, u64)>, u64, bool)> {
-        let mut results = Vec::with_capacity(batch.chunks.len());
-        for chunk in &batch.chunks {
-            let ok = pwrite_all(&batch.file, chunk.file_offset, &chunk.data).is_ok();
-            results.push((chunk.items.clone(), chunk.data.len() as u64, ok));
         }
         results
     }
@@ -690,7 +746,7 @@ impl L2SsdCache {
             return Ok(0);
         };
         let gen = batch.clear_generation;
-        let results = Self::execute_gather_batch(&batch);
+        let results = Self::execute_gather_batch(batch);
         Ok(self.commit_gather_batch(gen, results))
     }
 
@@ -974,6 +1030,71 @@ impl L2SsdCache {
             return true;
         }
         was_dirty
+    }
+
+    pub(crate) fn discard_file_dirty_blocks(&mut self, start: u64, end: u64) -> io::Result<u64> {
+        let ids: Vec<_> = self.dirty_blocks.keys().copied().filter(|id| (start..end).contains(id)).collect();
+        self.discard_dirty_ids(&ids)?;
+        Ok(ids.len() as u64)
+    }
+
+    fn discard_dirty_ids(&mut self, ids: &[u64]) -> io::Result<()> {
+        if !ids.is_empty() {
+            self.record_wal_removed(ids, WAL_OP_DISCARD)?;
+            self.wal_file.sync_data()?;
+        }
+        for &id in ids {
+            self.dirty_blocks.remove(&id);
+            if let Some(&slot) = self.block_to_slot.get(&id) {
+                self.remove_slot(id, slot);
+            }
+        }
+        if !ids.is_empty() && self.dirty_blocks.is_empty() {
+            self.truncate_wal()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn quarantine_unmapped_writes(
+        &mut self,
+        directory: &Path,
+        is_missing: impl Fn(u64) -> bool,
+    ) -> io::Result<Option<(usize, PathBuf)>> {
+        let mut ids: Vec<_> = self.dirty_blocks.keys().copied()
+            .filter(|&id| is_missing(id * self.block_size as u64))
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        ids.sort_unstable();
+        std::fs::create_dir_all(directory)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let name = format!("orphaned-{}-{stamp}", std::process::id());
+        let pending = directory.join(format!("{name}.partial"));
+        let target = directory.join(format!("{name}.tcrecovery"));
+        let mut backup = OpenOptions::new().write(true).create_new(true).open(&pending)?;
+        // Header: format, block size, block count, task ID. Each record stores its virtual
+        // block ID, original SSD slot, and the complete block payload.
+        backup.write_all(b"TCORPH01")?;
+        backup.write_all(&(self.block_size as u32).to_le_bytes())?;
+        backup.write_all(&(ids.len() as u64).to_le_bytes())?;
+        backup.write_all(&(self.task_id.len() as u32).to_le_bytes())?;
+        backup.write_all(self.task_id.as_bytes())?;
+        let mut bytes = vec![0; self.block_size];
+        for &id in &ids {
+            let slot = self.block_to_slot.get(&id).copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "待隔离块缺少 SSD 地址"))?;
+            pread_exact(&self.file, slot as u64 * self.block_size as u64, &mut bytes)?;
+            backup.write_all(&id.to_le_bytes())?;
+            backup.write_all(&slot.to_le_bytes())?;
+            backup.write_all(&bytes)?;
+        }
+        backup.sync_all()?;
+        drop(backup);
+        persist_recovery_file(&pending, &target)?;
+        self.discard_dirty_ids(&ids)?;
+        Ok(Some((ids.len(), target)))
     }
 
     pub fn clear(&mut self) -> io::Result<()> {

@@ -163,7 +163,11 @@ fn main() {
     state.shutdown_all();
     #[cfg(windows)]
     CTRL_SHUTDOWN_DONE.store(true, Ordering::SeqCst);
-    println!("[TurboCache Service] 已安全刷盘并退出。");
+    if state.exits_without_source_flush() {
+        println!("[TurboCache Service] 已按要求跳过源盘刷盘并退出。");
+    } else {
+        println!("[TurboCache Service] 已执行正常退出流程。");
+    }
 }
 
 fn default_data_dir() -> PathBuf {

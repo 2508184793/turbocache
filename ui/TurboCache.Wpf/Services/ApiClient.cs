@@ -236,13 +236,24 @@ namespace TurboCache.Wpf.Services
 
         public async Task TaskActionAsync(string taskId, string action)
         {
-            await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null);
+            if (action == "pause" || action == "resume")
+            {
+                using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
+                    await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null, client);
+            }
+            else
+            {
+                await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null);
+            }
         }
 
         public async Task<TaskSummary> EjectTaskAsync(string taskId)
         {
-            var raw = await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/eject", null);
-            return _json.Deserialize<TaskSummary>(raw);
+            using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
+            {
+                var raw = await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/eject", null, client);
+                return _json.Deserialize<TaskSummary>(raw);
+            }
         }
 
         public async Task CheckDevicesAsync()
@@ -339,6 +350,14 @@ namespace TurboCache.Wpf.Services
             }
         }
 
+        public async Task ShutdownWithoutSourceFlushAsync()
+        {
+            await SendJsonAsync(HttpMethod.Post, "/api/shutdown-without-flush", null, _longHttp,
+                notFoundMessage: "TurboCache 仍连接到旧后台，该版本不支持不刷盘退出。\n\n"
+                    + "请在任务管理器的「详细信息」中结束 turbocache-service.exe，再打开新版 TurboCache。"
+                    + "结束进程可能丢失尚未写回的数据。");
+        }
+
         public async Task<BenchmarkReport> RunTaskBenchmarkAsync(string taskId, long sizeMb, string volumeLetter)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
@@ -364,7 +383,8 @@ namespace TurboCache.Wpf.Services
             return text;
         }
 
-        private async Task<string> SendJsonAsync(HttpMethod method, string path, object body, HttpClient client = null)
+        private async Task<string> SendJsonAsync(HttpMethod method, string path, object body,
+            HttpClient client = null, string notFoundMessage = null)
         {
             client = client ?? _http;
             var json = body != null ? _json.Serialize(body) : null;
@@ -376,6 +396,8 @@ namespace TurboCache.Wpf.Services
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {
+                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound && notFoundMessage != null)
+                    throw new InvalidOperationException(notFoundMessage);
                 throw new Exception(ExtractError(text));
             }
             return text;

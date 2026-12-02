@@ -73,7 +73,7 @@ struct EngineInner {
     l1: L1RamCache,
     l2: Option<L2SsdCache>,
     scheduler: DeferWriteScheduler,
-    readahead: ReadAheadTracker,
+    readahead: Option<ReadAheadTracker>,
 }
 
 #[derive(Default)]
@@ -168,6 +168,7 @@ impl CacheEngine {
         );
 
         let l2 = if available { Self::open_l2(&config)? } else { None };
+        let readahead = backend.supports_background_readahead().then(ReadAheadTracker::new);
 
         let engine = Self {
             backend,
@@ -176,7 +177,7 @@ impl CacheEngine {
                 l1,
                 l2,
                 scheduler: DeferWriteScheduler::new(),
-                readahead: ReadAheadTracker::new(),
+                readahead,
             })),
             operation: Arc::new(RwLock::new(())),
             metrics: Arc::new(CacheMetrics::default()),
@@ -230,6 +231,16 @@ impl CacheEngine {
             l2.sync_dirty_wal()?;
         }
         Ok(())
+    }
+
+    pub fn quarantine_unmapped_l2_writes(
+        &self,
+        directory: &std::path::Path,
+        is_missing: impl Fn(u64) -> bool,
+    ) -> io::Result<Option<(usize, std::path::PathBuf)>> {
+        let _operation = self.operation.write().unwrap();
+        self.inner.lock().unwrap().l2.as_mut()
+            .map_or(Ok(None), |l2| l2.quarantine_unmapped_writes(directory, is_missing))
     }
 
     /// 检查给定虚拟字节区间 [start_offset, end_offset) 在 L1 或 L2 中是否存在尚未刷盘的脏块
@@ -560,7 +571,9 @@ impl CacheEngine {
                                     }
                                 }
                             }
-                            g.readahead.on_cold_read(block_id, batch_blocks, block_size);
+                            if let Some(readahead) = &mut g.readahead {
+                                readahead.on_cold_read(block_id, batch_blocks, block_size);
+                            }
                         }
                     }
                     pos += copy_len;
@@ -834,6 +847,10 @@ impl CacheEngine {
     pub fn trim(&self, offset: u64, len: u64) -> io::Result<()> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
+        self.trim_locked(offset, len)
+    }
+
+    fn trim_locked(&self, offset: u64, len: u64) -> io::Result<()> {
         let _epoch = WriteEpochGuard::enter(&self.write_epoch);
         self.notify_foreground_activity();
         let block_size = self.inner.lock().unwrap().config.block_size.bytes() as u64;
@@ -862,9 +879,40 @@ impl CacheEngine {
         self.backend.trim(offset, len)
     }
 
+    /// Retire a slot only after its source file has actually been removed.
+    pub fn retire_deleted_file(
+        &self,
+        delete: impl FnOnce() -> io::Result<Option<(u64, u64, u64)>>,
+    ) -> io::Result<()> {
+        let _op = self.operation.write().unwrap();
+        self.check_running()?;
+        let Some((offset, logical_len, slot_len)) = delete()? else {
+            return Ok(());
+        };
+        {
+            let mut g = self.inner.lock().unwrap();
+            let bs = g.config.block_size.bytes() as u64;
+            let start = offset / bs;
+            let end = offset.saturating_add(slot_len).div_ceil(bs);
+            let l2 = g.l2.as_mut().map_or(Ok(0), |l2| l2.discard_file_dirty_blocks(start, end))?;
+            let l1 = g.l1.discard_file_dirty_blocks(start, end);
+            self.metrics.trim_discarded_blocks.fetch_add(l1 + l2, Ordering::Relaxed);
+        }
+        if logical_len > 0 {
+            self.trim_locked(offset, logical_len)?;
+        }
+        Ok(())
+    }
+
     /// 手动立即将所有延迟写入脏块刷回物理盘（对应 PrimoCache "Flush Deferred Write-Data"）
     pub fn flush_all(&self) -> io::Result<usize> {
         let _op = self.operation.write().unwrap();
+        self.flush_all_locked()
+    }
+
+    pub fn flush_from_client(&self) -> io::Result<usize> {
+        let _op = self.operation.write().unwrap();
+        self.check_running()?;
         self.flush_all_locked()
     }
 
@@ -909,9 +957,18 @@ impl CacheEngine {
 
     /// Drain current I/O and prevent new requests and background write-back.
     /// Explicit flush remains available after the device identity is verified.
-    pub fn freeze_io(&self) {
+    pub fn freeze_io(&self) -> bool {
         let _operation = self.operation.write().unwrap();
-        self.io_frozen.store(true, Ordering::Relaxed);
+        self.io_frozen.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn io_is_frozen(&self) -> bool {
+        self.io_frozen.load(Ordering::Relaxed)
+    }
+
+    pub fn thaw_io(&self) {
+        let _operation = self.operation.write().unwrap();
+        self.io_frozen.store(false, Ordering::Relaxed);
     }
 
     /// 恢复缓存
@@ -969,6 +1026,16 @@ impl CacheEngine {
     /// 保存热点快照并执行安全关机流程（刷盘 + L2 索引安全落盘）
     pub fn shutdown(&self) -> io::Result<()> {
         self.stop(false)
+    }
+
+    /// Close an already-frozen engine after its local write log was synced.
+    pub fn shutdown_without_source_flush(&self) {
+        self.shutdown_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let _operation = self.operation.write().unwrap();
+        self.inner.lock().unwrap().l2 = None;
     }
 
     pub fn remove_cache(&self) -> io::Result<()> {
@@ -1562,14 +1629,11 @@ impl CacheEngine {
                 let ra_job = {
                     let mut g = inner.lock().unwrap();
                     let allow_read = !matches!(g.config.strategy, CacheStrategy::WriteOnly);
-                    if allow_read {
-                        g.readahead
-                            .take_pending()
-                            .map(|(start_bid, req_blocks)| (start_bid, req_blocks, g.config.block_size.bytes()))
-                    } else {
-                        let _ = g.readahead.take_pending();
-                        None
-                    }
+                    g.readahead
+                        .as_mut()
+                        .and_then(ReadAheadTracker::take_pending)
+                        .filter(|_| allow_read)
+                        .map(|(start_bid, req_blocks)| (start_bid, req_blocks, g.config.block_size.bytes()))
                 };
                 if let Some((start_bid, req_blocks, bs)) = ra_job {
                     let start_off = start_bid.saturating_mul(bs as u64);
@@ -1644,7 +1708,7 @@ impl CacheEngine {
                 };
                 if let Some(batch) = gather_batch {
                     let clear_gen = batch.clear_generation;
-                    let results = L2SsdCache::execute_gather_batch(&batch);
+                    let results = L2SsdCache::execute_gather_batch(batch);
                     let mut g = inner.lock().unwrap();
                     if let Some(ref mut l2) = g.l2 {
                         let written = l2.commit_gather_batch(clear_gen, results);

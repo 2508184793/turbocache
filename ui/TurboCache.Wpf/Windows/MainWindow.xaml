@@ -180,6 +180,11 @@
                             </StackPanel>
                             <TextBlock x:Name="TxtSelectedTaskHeader" Text="实时 I/O 吞吐与命中率趋势 (近 60 秒)" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                         </DockPanel>
+                        <Border x:Name="TaskNotice" DockPanel.Dock="Top" Visibility="Collapsed"
+                                CornerRadius="5" Padding="9,6" Margin="0,0,0,6">
+                            <TextBlock x:Name="TxtTaskNotice" TextWrapping="Wrap" FontSize="12"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                        </Border>
                         <ctrl:LiveChartControl x:Name="LiveChart"/>
                     </DockPanel>
                 </Border>

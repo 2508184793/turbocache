@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use turbocache_core::{
     BlockBackend, CacheEngine, CacheTaskConfig, FileBlockBackend, MetricsSnapshot,
     TargetBackendConfig,
@@ -44,6 +45,8 @@ pub struct TaskSummary {
     #[serde(default)]
     pub native_volume_active: bool,
     #[serde(default)]
+    pub native_volume_paused: bool,
+    #[serde(default)]
     pub takeover_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_drive: Option<String>,
@@ -56,6 +59,10 @@ pub struct TaskSummary {
     pub device_offline: bool,
     #[serde(default)]
     pub safely_detached: bool,
+    #[serde(default)]
+    pub disconnect_failed: bool,
+    #[serde(default)]
+    pub pending_offline_writes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_alert: Option<String>,
     #[serde(default)]
@@ -77,6 +84,7 @@ pub struct ManagedTask {
     pub mounted_drive: Option<String>,
     pub device_offline: bool,
     pub safely_detached: bool,
+    disconnect_failed: bool,
     pub device_alert: Option<String>,
     pub device_event_seq: u64,
     #[cfg(windows)]
@@ -97,6 +105,11 @@ impl ManagedTask {
     #[cfg(windows)]
     pub fn is_kernel_native(&self) -> bool {
         self.native.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn uses_native_controls(&self) -> bool {
+        self.is_kernel_native() || self.native_paused
     }
 
     #[cfg(windows)]
@@ -158,6 +171,7 @@ impl ManagedTask {
             history: self.history.iter().cloned().collect(),
             backend_mode: self.backend_mode.clone(),
             native_volume_active: false,
+            native_volume_paused: false,
             takeover_active,
             mounted_drive: self.mounted_drive.clone(),
             mounted_drives: self.mounted_drives(),
@@ -165,6 +179,8 @@ impl ManagedTask {
             volume_stats: self.mounted_drives().into_iter().zip(self.winfsp_mounts.iter().map(|mount| mount.stats())).collect(),
             device_offline: self.device_offline,
             safely_detached: self.safely_detached,
+            disconnect_failed: self.disconnect_failed,
+            pending_offline_writes: false,
             device_alert: self.device_alert.clone(),
             device_event_seq: self.device_event_seq,
         };
@@ -179,6 +195,12 @@ impl ManagedTask {
             }
         } else if self.native_paused {
             summary.metrics.paused = true;
+            summary.native_volume_paused = true;
+        }
+        if self.device_offline {
+            summary.pending_offline_writes = summary.metrics.l1_dirty_bytes != 0
+                || summary.metrics.l2_dirty_bytes != 0
+                || l2_has_pending_log(&summary.config).unwrap_or(true);
         }
         summary
     }
@@ -206,6 +228,7 @@ pub struct AppState {
     pub l2_storages: Mutex<Vec<L2StorageVolume>>,
     pub last_cpu_busy: Mutex<f64>,
     config_change: Mutex<()>,
+    skip_source_flush_on_exit: AtomicBool,
 }
 
 struct InactiveVolume;
@@ -241,6 +264,7 @@ impl AppState {
             l2_storages: Mutex::new(Vec::new()),
             last_cpu_busy: Mutex::new(5.0),
             config_change: Mutex::new(()),
+            skip_source_flush_on_exit: AtomicBool::new(false),
         };
         if state.store_path().exists() {
             state.load_from_disk();
@@ -402,6 +426,7 @@ impl AppState {
                             mounted_drive: letters.first().cloned(),
                             device_offline: false,
                             safely_detached: false,
+                            disconnect_failed: false,
                             device_alert: None,
                             device_event_seq: 0,
                             native: None,
@@ -433,6 +458,7 @@ impl AppState {
                                 !crate::volume_takeover::is_drive_ready_for_takeover(&self.data_dir, &cfg.id, letter)
                             }),
                             safely_detached: false,
+                            disconnect_failed: false,
                             device_alert: None,
                             device_event_seq: 0,
                             native: None,
@@ -530,19 +556,31 @@ impl AppState {
         );
 
         let mut mounted_drive: Option<String> = None;
+        #[allow(unused_mut)]
+        let mut device_alert = None;
         #[cfg(windows)]
         let mut winfsp_mount: Option<crate::winfsp_fs::WinFspMountHandle> = None;
 
         #[cfg(windows)]
         if let Some((source_dir, mp, label, vfs)) = mount_spec {
-            match crate::winfsp_fs::WinFspMountHandle::mount(
-                source_dir.clone(),
-                mp.clone(),
-                label,
-                vfs,
-                Arc::clone(&engine),
-                false,
-            ) {
+            let mount = engine.quarantine_unmapped_l2_writes(
+                &self.data_dir.join("recovery"),
+                |offset| vfs.quarantinable_address(offset),
+            ).map_err(|e| {
+                engine.freeze_io();
+                device_offline = true;
+                format!("无法备份未知源文件的待写数据，原缓存已保留：{e}")
+            }).and_then(|recovered| {
+                if let Some((count, path)) = recovered {
+                    let message = format!("已另存 {count} 个找不到源文件的 L2 待写块：{}", path.display());
+                    crate::log_util::log_info(&format!("[Recovery] {} {message}", cfg.id));
+                    device_alert = Some(message);
+                }
+                crate::winfsp_fs::WinFspMountHandle::mount(
+                    source_dir.clone(), mp.clone(), label, vfs, Arc::clone(&engine), false,
+                )
+            });
+            match mount {
                 Ok(handle) => {
                     backend_mode = format!("WinFsp 加速盘 {} → {}", mp, source_dir.display());
                     mounted_drive = Some(mp);
@@ -555,6 +593,7 @@ impl AppState {
             }
         }
 
+        let device_event_seq = u64::from(device_alert.is_some());
         let task = ManagedTask {
             engine,
             history: VecDeque::with_capacity(60),
@@ -564,8 +603,9 @@ impl AppState {
             mounted_drive,
             device_offline,
             safely_detached: false,
-            device_alert: None,
-            device_event_seq: 0,
+            disconnect_failed: false,
+            device_alert,
+            device_event_seq,
             #[cfg(windows)]
             native: None,
             #[cfg(windows)]
@@ -712,6 +752,7 @@ impl AppState {
                     task.mounted_drive = letters.first().cloned();
                     task.device_offline = false;
                     task.safely_detached = false;
+                    task.disconnect_failed = false;
                     task.last_read_bytes = 0;
                     task.last_write_bytes = 0;
                     task.history.clear();
@@ -782,6 +823,7 @@ impl AppState {
                     task.backend_mode = format!("WinFsp 加速盘 {} → {}", mp, source_dir.display());
                     task.device_offline = false;
                     task.safely_detached = false;
+                    task.disconnect_failed = false;
                     task.last_read_bytes = 0;
                     task.last_write_bytes = 0;
                     task.history.clear();
@@ -826,12 +868,15 @@ impl AppState {
             if matches!(cfg.target, TargetBackendConfig::FileImage { .. }) {
                 return Err("块镜像测试任务无需弹出硬盘".into());
             }
-            if task.winfsp_mounts.is_empty() && task.volume_takeovers.is_empty() {
+            if task.winfsp_mounts.is_empty() && task.volume_takeovers.is_empty() && !task.disconnect_failed {
                 return Err("该任务当前未挂载任何加速盘".into());
             }
             let drives = task.mounted_drives();
             let label = if drives.is_empty() {
-                cfg.target.volume_letters().join("、")
+                match &cfg.target {
+                    TargetBackendConfig::DirectoryProxy { mount_point, .. } => normalize_mount_point(mount_point.as_deref()),
+                    target => target.volume_letters().join("、"),
+                }
             } else {
                 drives.join("、")
             };
@@ -897,6 +942,7 @@ impl AppState {
             task.volume_takeovers = guards;
             task.mounted_drive = None;
             task.device_offline = true;
+            task.disconnect_failed = true;
             task.backend_mode = error.clone();
             task.push_device_alert(error.clone());
             return Err(error);
@@ -914,6 +960,7 @@ impl AppState {
         task.mounted_drive = None;
         task.device_offline = false;
         task.safely_detached = true;
+        task.disconnect_failed = false;
 
         let alert = if is_whole_vol {
             format!("已刷盘、停止接管并还原原盘符 {drives_label}。拔盘前请在 Windows 托盘安全弹出，等待系统确认。")
@@ -1046,6 +1093,7 @@ impl AppState {
                     task.mounted_drive = None;
                     task.device_offline = true;
                     task.safely_detached = false;
+                    task.disconnect_failed = false;
                     (old_engine, mounts, guards)
                 })
             };
@@ -1101,7 +1149,7 @@ impl AppState {
             tasks
                 .iter()
                 .filter_map(|(id, t)| {
-                    if t.device_offline {
+                    if t.device_offline && !t.disconnect_failed {
                         Some((id.clone(), t.engine.config().target))
                     } else {
                         None
@@ -1920,6 +1968,7 @@ impl AppState {
 
     pub fn shutdown_all(&self) {
         let _change = self.config_change.lock().unwrap();
+        let skip_source_flush = self.skip_source_flush_on_exit.load(Ordering::Acquire);
         let mut g = self.tasks.lock().unwrap();
         for task in g.values_mut() {
             #[cfg(windows)]
@@ -1928,7 +1977,11 @@ impl AppState {
             for mount in &mut task.winfsp_mounts {
                 mount.unmount_now();
             }
-            let _ = task.engine.shutdown();
+            if skip_source_flush {
+                task.engine.shutdown_without_source_flush();
+            } else {
+                let _ = task.engine.shutdown();
+            }
             #[cfg(windows)]
             for guard in &mut task.volume_takeovers {
                 if let Err(err) = guard.restore_now() {
@@ -1938,6 +1991,29 @@ impl AppState {
         }
         drop(g);
         self.save_to_disk();
+    }
+
+    pub fn prepare_exit_without_source_flush(&self) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
+        let engines: Vec<_> = self.tasks.lock().unwrap().iter()
+            .map(|(id, task)| (id.clone(), Arc::clone(&task.engine))).collect();
+        let frozen: Vec<_> = engines.iter().map(|(_, engine)| engine.freeze_io()).collect();
+        for (id, engine) in &engines {
+            if let Err(error) = engine.sync_l2_wal() {
+                for ((_, engine), was_frozen) in engines.iter().zip(frozen) {
+                    if !was_frozen {
+                        engine.thaw_io();
+                    }
+                }
+                return Err(format!("无法保存 {id} 的本地 L2 待写日志，服务仍在运行：{error}"));
+            }
+        }
+        self.skip_source_flush_on_exit.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn exits_without_source_flush(&self) -> bool {
+        self.skip_source_flush_on_exit.load(Ordering::Acquire)
     }
 }
 

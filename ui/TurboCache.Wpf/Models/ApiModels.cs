@@ -138,6 +138,15 @@ namespace TurboCache.Wpf.Models
         public double dirty_mb { get; set; }
     }
 
+    public enum TaskConnectionState
+    {
+        Connected,
+        AwaitingMount,
+        Offline,
+        Detached,
+        DisconnectFailed
+    }
+
     public class TaskSummary
     {
         public CacheTaskConfig config { get; set; }
@@ -145,18 +154,33 @@ namespace TurboCache.Wpf.Models
         public List<ThroughputSample> history { get; set; } = new List<ThroughputSample>();
         public string backend_mode { get; set; }
         public bool native_volume_active { get; set; }
+        public bool native_volume_paused { get; set; }
         public bool takeover_active { get; set; }
         public string mounted_drive { get; set; }
         public List<string> mounted_drives { get; set; } = new List<string>();
         public Dictionary<string, VolumeStats> volume_stats { get; set; } = new Dictionary<string, VolumeStats>();
         public bool device_offline { get; set; }
         public bool safely_detached { get; set; }
+        public bool disconnect_failed { get; set; }
+        public bool pending_offline_writes { get; set; }
         public string device_alert { get; set; }
         public long device_event_seq { get; set; }
 
         public bool IsWholeVolumeActive => takeover_active || native_volume_active;
-        public bool CanEject => !IsImageTask && !device_offline && !safely_detached
-            && (takeover_active || (!IsWholeVolume && !string.IsNullOrEmpty(mounted_drive)));
+        public TaskConnectionState ConnectionState => disconnect_failed ? TaskConnectionState.DisconnectFailed
+            : device_offline ? TaskConnectionState.Offline
+            : safely_detached ? TaskConnectionState.Detached
+            : IsImageTask || IsWholeVolumeActive || native_volume_paused || !string.IsNullOrEmpty(mounted_drive)
+            ? TaskConnectionState.Connected : TaskConnectionState.AwaitingMount;
+        public bool NeedsConnection => ConnectionState != TaskConnectionState.Connected;
+        public bool CanOpenDrive => !NeedsConnection && !string.IsNullOrEmpty(mounted_drive)
+            && (!IsWholeVolume || takeover_active);
+        public bool CanEject => CanOpenDrive || disconnect_failed;
+        public bool CanBenchmark => CanOpenDrive && metrics?.paused != true;
+        public bool CanControlCache => !NeedsConnection && !native_volume_active && !native_volume_paused;
+        public bool CanEdit => !device_offline && !disconnect_failed;
+        public bool CanDelete => !disconnect_failed && !pending_offline_writes && (!device_offline || DirtyBytes == 0);
+        public long DirtyBytes => (metrics?.l1_dirty_bytes ?? 0) + (metrics?.l2_dirty_bytes ?? 0);
         public string DriveDisplay => mounted_drives?.Count > 1 ? string.Join("、", mounted_drives) : mounted_drive;
 
         public string TitleText => takeover_active && !string.IsNullOrEmpty(mounted_drive)
@@ -164,16 +188,25 @@ namespace TurboCache.Wpf.Models
             : IsWholeVolume || string.IsNullOrEmpty(mounted_drive)
             ? (config?.name ?? "(未命名任务)")
             : $"[{mounted_drive}] {config?.name ?? "(未命名任务)"}";
-        public string SubText => device_offline
-            ? "⚠ 硬盘已拔出/离线，等待重新插回"
+        public string SubText => disconnect_failed ? "断开未完成，请检查原盘连接"
+            : device_offline ? (pending_offline_writes ? "待写数据保留，等待原盘" : "等待原盘连接")
             : safely_detached
             ? "已断开加速，可手动重新接管"
             : $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
         public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
+        public bool IsNetworkSource
+        {
+            get
+            {
+                return config?.target != null && config.target.TryGetValue("DirectoryProxy", out var target)
+                    && target is Dictionary<string, object> fields && fields.TryGetValue("source_dir", out var source)
+                    && source is string path && (path.StartsWith(@"\\") || path.StartsWith("//"));
+            }
+        }
         public bool IsWholeVolume => config?.target?.ContainsKey("WindowsVolume") == true
             || config?.target?.ContainsKey("WindowsVolumeGroup") == true;
-        public string StatusBadge => device_offline
-            ? "硬件已拔出"
+        public string StatusBadge => disconnect_failed ? "断开失败"
+            : device_offline ? (IsNetworkSource ? "等待网络共享" : "等待原盘")
             : safely_detached
             ? "已断开"
             : IsWholeVolume
@@ -186,13 +219,13 @@ namespace TurboCache.Wpf.Models
 
         public string StatusBadgeBg => device_offline
             ? "#FDE8E8"
-            : (safely_detached || metrics?.paused == true || (IsWholeVolume && !IsWholeVolumeActive))
+            : (NeedsConnection || metrics?.paused == true)
             ? "#FEF3C7"
             : "#E6F4EA";
 
         public string StatusBadgeFg => device_offline
             ? "#C42B1C"
-            : (safely_detached || metrics?.paused == true || (IsWholeVolume && !IsWholeVolumeActive))
+            : (NeedsConnection || metrics?.paused == true)
             ? "#B45309"
             : "#10893E";
     }

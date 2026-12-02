@@ -238,6 +238,7 @@ fn apply_basic_info_to_disk(path: &Path, info: &PendingBasicInfo, rw_file: Optio
 
 /// 多文件虚拟块空间后端（将目录/NAS/原盘中所有文件映射到 CacheEngine 64 位块空间）
 pub struct VirtualFileSpaceBackend {
+    verified_slot_table: bool,
     slot_table_bin_path: PathBuf,
     legacy_slot_table_json_path: PathBuf,
     registry: RwLock<SlotRegistry>,
@@ -287,8 +288,10 @@ impl VirtualFileSpaceBackend {
         };
 
         // 优先加载紧凑二进制槽位表 (*.bin)，兼容回退读取旧版 *.json
-        let loaded = Self::load_binary_slots(&bin_path)
-            .or_else(|| Self::load_legacy_json_slots(&legacy_json_path));
+        let binary = Self::load_binary_slots(&bin_path);
+        let binary_valid = binary.is_some();
+        let loaded = binary.or_else(|| Self::load_legacy_json_slots(&legacy_json_path));
+        let verified_slot_table = binary_valid || (!bin_path.exists() && loaded.is_some());
         if strict && loaded.is_none() && (bin_path.exists() || legacy_json_path.exists()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "共享缓存的文件索引无法读取"));
         }
@@ -321,6 +324,7 @@ impl VirtualFileSpaceBackend {
         }
 
         Ok(Self {
+            verified_slot_table,
             slot_table_bin_path: bin_path,
             legacy_slot_table_json_path: legacy_json_path,
             registry: RwLock::new(reg),
@@ -330,6 +334,11 @@ impl VirtualFileSpaceBackend {
             dirty_table: AtomicBool::new(false),
             last_slot_save: Mutex::new(std::time::Instant::now()),
         })
+    }
+
+    pub fn quarantinable_address(&self, offset: u64) -> bool {
+        self.verified_slot_table
+            && !self.registry.read().unwrap().by_id.contains_key(&((offset >> SLOT_SHIFT) as u32))
     }
 
     fn load_binary_slots(path: &Path) -> Option<PersistedSlotTable> {
@@ -393,9 +402,8 @@ impl VirtualFileSpaceBackend {
             let mut reg = self.registry.write().unwrap();
             if let Some(&existing_id) = reg.by_rel_key.get(rel_key_lower) {
                 if let Some(entry) = reg.by_id.get_mut(&existing_id) {
-                    let check_len = entry.file_size.max(disk_file_size);
                     let vstart = Self::virtual_offset(existing_id, 0);
-                    let vend = Self::virtual_offset(existing_id, check_len);
+                    let vend = vstart.saturating_add(SLOT_OFFSET_MASK);
                     let has_local_dirty =
                         entry.pending_truncate || engine.has_dirty_in_range(vstart, vend);
 
@@ -609,43 +617,38 @@ impl VirtualFileSpaceBackend {
         is_dir: bool,
         engine: &CacheEngine,
     ) {
-        if let Some((old_slot, old_size)) = self.invalidate_rel_path(rel_key_lower) {
-            if old_size > 0 {
-                let _ = engine.trim(
-                    VirtualFileSpaceBackend::virtual_offset(old_slot, 0),
-                    old_size,
-                );
-            }
-        }
-        let _gate = self.io_gate.write().unwrap();
-        if let Some(old_id) = self.registry.read().unwrap().by_rel_key.get(rel_key_lower).copied() {
-            self.read_pool.lock().unwrap().evict_slot(old_id);
-            self.write_pool.lock().unwrap().evict_slot(old_id);
-        }
-        for attempt in 0..5 {
-            let res = if is_dir {
-                fs::remove_dir(full_path)
-            } else {
-                fs::remove_file(full_path)
+        let deleted = engine.retire_deleted_file(|| {
+            let _gate = self.io_gate.write().unwrap();
+            let slot = {
+                let registry = self.registry.read().unwrap();
+                registry.by_rel_key.get(rel_key_lower)
+                    .and_then(|id| registry.by_id.get(id).map(|entry| (*id, entry.file_size)))
             };
-            match res {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                Err(e) => {
-                    if attempt == 0 {
-                        self.read_pool.lock().unwrap().clear();
-                        self.write_pool.lock().unwrap().clear();
-                    }
-                    if attempt == 4 {
-                        crate::log_util::log_info(&format!(
-                            "[Delete] 删除 {} 失败: {}",
-                            full_path.display(),
-                            e
-                        ));
-                    } else {
+            if let Some((id, _)) = slot {
+                self.read_pool.lock().unwrap().evict_slot(id);
+                self.write_pool.lock().unwrap().evict_slot(id);
+            }
+            let retired = slot.map(|(id, size)| (Self::virtual_offset(id, 0), size, SLOT_OFFSET_MASK));
+            for attempt in 0..5 {
+                let result = if is_dir { fs::remove_dir(full_path) } else { fs::remove_file(full_path) };
+                match result {
+                    Ok(()) => return Ok(retired),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(retired),
+                    Err(e) if attempt == 4 => return Err(e),
+                    Err(_) => {
+                        if attempt == 0 {
+                            self.release_all_handles();
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 }
+            }
+            unreachable!()
+        });
+        match deleted {
+            Ok(()) => { self.invalidate_rel_path(rel_key_lower); }
+            Err(e) => {
+                crate::log_util::log_info(&format!("[Delete] 无法移除 {} 的缓存槽位：{e}", full_path.display()));
             }
         }
     }
@@ -669,12 +672,12 @@ impl VirtualFileSpaceBackend {
                 Some((id, entry.file_size, entry.pending_truncate || entry.pending_basic.is_some()))
             })
         };
-        let needs_flush = is_dir || affected_slots.iter().flatten().any(|&(id, size, pending)| {
+        let needs_flush = is_dir || affected_slots.iter().flatten().any(|&(id, _, pending)| {
             let start = Self::virtual_offset(id, 0);
-            pending || engine.has_dirty_in_range(start, start.saturating_add(size))
+            pending || engine.has_dirty_in_range(start, start.saturating_add(SLOT_OFFSET_MASK))
         });
         if needs_flush {
-            engine.flush_all()?;
+            engine.flush_from_client()?;
         }
 
         let invalidated = {
@@ -845,6 +848,13 @@ impl BlockBackend for VirtualFileSpaceBackend {
         u64::MAX / 2
     }
 
+    fn supports_background_readahead(&self) -> bool {
+        // The source is opened with buffered Windows file handles. A second read
+        // stream competes for the same disk or SMB connection and can read blocks
+        // again while they are still waiting to be gathered into L2.
+        false
+    }
+
     fn readable_end_for_offset(&self, offset: u64) -> u64 {
         let slot_id = (offset >> SLOT_SHIFT) as u32;
         let reg = self.registry.read().unwrap();
@@ -962,6 +972,43 @@ impl Drop for VirtualFileSpaceBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_retires_dirty_blocks_beyond_the_recorded_file_size() {
+        use turbocache_core::{BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig,
+            GatherInterval, PrefetchConfig, TargetBackendConfig};
+        let dir = std::env::temp_dir().join(format!("turbocache-retire-file-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("old.bin");
+        File::create(&source).unwrap();
+        let vfs = Arc::new(VirtualFileSpaceBackend::new(dir.clone(), dir.join("slots.bin")));
+        let id = vfs.resolve_slot("old.bin", &source, 0, 0);
+        let cfg = CacheTaskConfig {
+            id: "retire".into(), name: "retire".into(),
+            target: TargetBackendConfig::DirectoryProxy { source_dir: dir.clone(), mount_point: None },
+            block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0, l1_read_ratio_percent: None,
+            l2_enabled: true, l2_storage_path: Some(dir.join("test.tcl2")), l2_size_mb: 4,
+            l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig { enabled: true, latency_secs: 120, ..DeferWriteConfig::default() },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+        let offset = VirtualFileSpaceBackend::virtual_offset(id, 4096);
+        engine.write(offset, &[0x5c; 4096]).unwrap();
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 1);
+        vfs.delete_path_safely("old.bin", &source, true, &engine);
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 1);
+        assert!(source.is_file());
+        vfs.delete_path_safely("old.bin", &source, false, &engine);
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 0);
+        assert!(!source.exists());
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(vfs);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn grouped_volumes_share_capacity_without_sharing_block_identity() {

@@ -585,9 +585,12 @@ unsafe extern "system" fn cb_flush(
     file_info: *mut FspFileInfo,
 ) -> i32 {
     let st = fs_state(fs);
+    if st.engine.io_is_frozen() {
+        return io_err_to_ntstatus(io::Error::new(io::ErrorKind::NotConnected, "缓存正在停止"));
+    }
     if !st.engine.is_defer_write_enabled() {
         // 非延迟写模式：严格同步数据与元数据，绝不吞掉底层刷盘错误！
-        if let Err(e) = st.engine.flush_all() {
+        if let Err(e) = st.engine.flush_from_client() {
             return io_err_to_ntstatus(e);
         }
     } else {

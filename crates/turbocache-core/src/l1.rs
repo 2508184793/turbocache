@@ -303,6 +303,14 @@ impl L1RamCache {
         self.blocks.remove(&block_id).is_some()
     }
 
+    pub(crate) fn discard_file_dirty_blocks(&mut self, start: u64, end: u64) -> u64 {
+        let ids: Vec<_> = self.dirty_set.iter().copied().filter(|id| (start..end).contains(id)).collect();
+        for &id in &ids {
+            self.discard_block(id);
+        }
+        ids.len() as u64
+    }
+
     /// 清空全部干净块（调用方需先 flush 脏块）
     pub fn clear_clean(&mut self) {
         let dirty = self.dirty_set.clone();
