@@ -770,8 +770,18 @@ impl VirtualFileSpaceBackend {
         Ok(())
     }
 
-    pub fn release_write_handle(&self, slot_id: u32) {
-        self.write_pool.lock().unwrap().evict_slot(slot_id);
+    /// 取出并关闭该槽位的写句柄，同时直接复用句柄读取 (file_size, last_write_time)，省去额外路径查盘
+    pub fn release_write_handle_with_meta(&self, slot_id: u32) -> Option<(u64, u64)> {
+        use std::os::windows::fs::MetadataExt;
+        let handle = {
+            let mut pool = self.write_pool.lock().unwrap();
+            let pos = pool.entries.iter().position(|(id, _, _)| *id == slot_id)?;
+            pool.entries.remove(pos).1
+        };
+        let meta = handle.metadata().ok()?;
+        let res = (meta.file_size(), meta.last_write_time());
+        drop(handle);
+        Some(res)
     }
 
     pub fn release_all_handles(&self) {

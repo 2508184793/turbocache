@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,6 +23,12 @@ namespace TurboCache.Wpf.Windows
             _taskTitle = task.TitleText;
             TxtTask.Text = task.TitleText;
             SetPaths(task.backend_mode);
+
+            long l1 = task.config?.l1_size_mb ?? 0;
+            long l2 = task.config?.l2_enabled == true ? task.config.l2_size_mb : 0;
+            bool defer = task.config?.defer_write?.enabled == true;
+            TxtConfigBadge.Text = $"L1 {l1} MiB · L2 {l2} MiB · {(defer ? "延迟写入" : "直写模式")}";
+
             if (task.mounted_drives?.Count > 1)
             {
                 CmbBenchmarkVolume.ItemsSource = task.mounted_drives;
@@ -34,6 +41,15 @@ namespace TurboCache.Wpf.Windows
 
         private string SelectedSuite => (CmbSuite.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "full";
 
+        private int SelectedMultiKb
+        {
+            get
+            {
+                var tag = (CmbMultiKb.SelectedItem as ComboBoxItem)?.Tag?.ToString();
+                return int.TryParse(tag, out int kb) ? kb : 256;
+            }
+        }
+
         private void CmbSuite_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (IsLoaded) UpdateSuiteInputs();
@@ -41,10 +57,12 @@ namespace TurboCache.Wpf.Windows
 
         private void UpdateSuiteInputs()
         {
-            if (TxtSizeMb == null || TxtMultiCount == null) return;
+            if (TxtSizeMb == null || TxtMultiCount == null || CmbMultiKb == null) return;
             var suite = SelectedSuite;
             TxtSizeMb.IsEnabled = suite != "multi_file";
-            TxtMultiCount.IsEnabled = suite != "quick";
+            bool hasMulti = suite != "quick";
+            TxtMultiCount.IsEnabled = hasMulti;
+            CmbMultiKb.IsEnabled = hasMulti;
         }
 
         private async void BtnRun_Click(object sender, RoutedEventArgs e)
@@ -57,22 +75,23 @@ namespace TurboCache.Wpf.Windows
                 return;
             }
             int? multiCount = null;
+            int? multiKb = null;
             if (suite != "quick")
             {
                 if (!int.TryParse(TxtMultiCount.Text, out int parsed) || parsed < 16 || parsed > 256)
                 {
-                    TxtSummary.Text = "小文件数请输入 16 到 256 之间的整数。";
+                    TxtSummary.Text = "小文件数量请输入 16 到 256 之间的整数。";
                     return;
                 }
                 multiCount = parsed;
+                multiKb = SelectedMultiKb;
             }
 
-            BtnRun.IsEnabled = false;
-            BtnCopy.IsEnabled = false;
-            CmbSuite.IsEnabled = false;
+            SetRunningState(true);
             GridBench.ItemsSource = null;
+            BorderNotes.Visibility = Visibility.Collapsed;
             _lastReport = null;
-            TxtSummary.Text = "正在对比所选任务的源路径与加速路径（含并发与多文件场景），请稍候…";
+            TxtSummary.Text = "正在对比源路径与加速路径，请稍候…（请勿同时在该盘执行大文件拷贝）";
             try
             {
                 var rep = await _api.RunTaskBenchmarkAsync(
@@ -80,35 +99,102 @@ namespace TurboCache.Wpf.Windows
                     suite == "multi_file" ? 0 : mb,
                     CmbBenchmarkVolume.SelectedItem as string,
                     suite,
-                    multiCount);
+                    multiCount,
+                    multiKb);
                 _lastReport = rep;
                 GridBench.ItemsSource = rep.results;
                 BtnCopy.IsEnabled = rep.results != null && rep.results.Count > 0;
                 SetPaths($"源路径 {rep.direct_path}  →  加速路径 {rep.cached_path}");
+                TxtConfigBadge.Text = $"L1 {rep.l1_size_mb} MiB · L2 {rep.l2_size_mb} MiB · {(rep.defer_write_enabled ? "延迟写入" : "直写模式")}";
+
                 TxtReadMode.Text = rep.unbuffered_reads
-                    ? "两条路径的读测试均使用无缓冲读（FILE_FLAG_NO_BUFFERING），排除 Windows 页面缓存干扰。"
-                    : "读速包含 Windows 和网络共享端缓存的影响。";
+                    ? "两条路径读测试均启用无缓冲读（FILE_FLAG_NO_BUFFERING），排除 Windows 页面缓存干扰。"
+                    : "读速包含 Windows 和网络共享端文件缓存的影响。";
 
-                var scopeDesc = rep.suite == "multi_file"
-                    ? $"多文件专项（{rep.multi_file_count} × {rep.multi_file_kb} KiB）"
-                    : rep.suite == "quick"
-                    ? $"快速单文件（{rep.data_size_mb} MiB）"
-                    : $"全面测试（单文件 {rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB 小文件）";
+                UpdateKpiCards(rep);
+                UpdateNotes(rep);
 
-                TxtSummary.Text = $"{scopeDesc}，总耗时 {rep.elapsed_total_ms / 1000.0:F1} 秒。"
-                    + $" 全部读测试命中量：L1 {FormatMib(rep.l1_read_bytes)} / L2 {FormatMib(rep.l2_read_bytes)}"
-                    + $"\n首读任务请求 {FormatMib(rep.first_read_task_bytes)}，前台回源 {FormatMib(rep.first_read_origin_bytes)}"
-                    + $"，预读回源 {FormatMib(rep.first_read_readahead_bytes)}，L2 命中 {FormatMib(rep.first_read_l2_bytes)}";
+                var scopeDesc = FormatSuiteScope(rep);
+                TxtSummary.Text = $"测试完成：{scopeDesc}，共 {rep.results.Count} 项指标，总耗时 {rep.elapsed_total_ms / 1000.0:F1} 秒。";
             }
             catch (Exception ex)
             {
-                TxtSummary.Text = $"测试失败: {ex.Message}";
+                TxtSummary.Text = $"测试失败：{ex.Message}";
             }
             finally
             {
-                BtnRun.IsEnabled = true;
-                CmbSuite.IsEnabled = true;
+                SetRunningState(false);
             }
+        }
+
+        private void SetRunningState(bool running)
+        {
+            BtnRun.IsEnabled = !running;
+            BtnRun.Content = running ? "测试中…" : "开始对比";
+            CmbSuite.IsEnabled = !running;
+            CmbBenchmarkVolume.IsEnabled = !running;
+            if (running)
+            {
+                TxtSizeMb.IsEnabled = false;
+                TxtMultiCount.IsEnabled = false;
+                CmbMultiKb.IsEnabled = false;
+                BtnCopy.IsEnabled = false;
+                PrgRunning.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                PrgRunning.Visibility = Visibility.Collapsed;
+                UpdateSuiteInputs();
+            }
+        }
+
+        private void UpdateKpiCards(BenchmarkReport rep)
+        {
+            var best = rep.results?.OrderByDescending(r => r.speedup_factor).FirstOrDefault();
+            if (best != null)
+            {
+                TxtKpiPeak.Text = best.SpeedupDisplay;
+                TxtKpiPeakSub.Text = best.name;
+            }
+            else
+            {
+                TxtKpiPeak.Text = "—";
+                TxtKpiPeakSub.Text = "无结果";
+            }
+
+            long totalHit = rep.l1_read_bytes + rep.l2_read_bytes;
+            TxtKpiHit.Text = FormatMib(totalHit);
+            TxtKpiHitSub.Text = $"L1 {FormatMib(rep.l1_read_bytes)} / L2 {FormatMib(rep.l2_read_bytes)}";
+
+            TxtKpiOrigin.Text = $"{FormatMib(rep.first_read_task_bytes)}";
+            TxtKpiOriginSub.Text = $"回源 {FormatMib(rep.first_read_origin_bytes)} · 预读 {FormatMib(rep.first_read_readahead_bytes)} · L2 {FormatMib(rep.first_read_l2_bytes)}";
+
+            TxtKpiTime.Text = $"{rep.elapsed_total_ms / 1000.0:F1} 秒";
+            TxtKpiTimeSub.Text = FormatSuiteScope(rep);
+        }
+
+        private void UpdateNotes(BenchmarkReport rep)
+        {
+            if (rep.notes != null && rep.notes.Count > 0)
+            {
+                TxtNotes.Text = string.Join("\n", rep.notes.Select(n => "• " + n));
+                BorderNotes.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                BorderNotes.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private static string FormatSuiteScope(BenchmarkReport rep)
+        {
+            if (rep.suite == "multi_file")
+                return $"多文件专项（{rep.multi_file_count} × {rep.multi_file_kb} KiB）";
+            if (rep.suite == "quick")
+                return $"快速单文件（{rep.data_size_mb} MiB）";
+            if (rep.suite == "read_heavy")
+                return $"游戏与素材加载（{rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB）";
+            return $"全面测试（{rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB）";
         }
 
         private void BtnCopy_Click(object sender, RoutedEventArgs e)
@@ -116,14 +202,24 @@ namespace TurboCache.Wpf.Windows
             if (_lastReport == null) return;
             var sb = new StringBuilder();
             sb.AppendLine($"### TurboCache 跑分报告 · {_taskTitle}");
+            sb.AppendLine($"- 配置：L1 {_lastReport.l1_size_mb} MiB / L2 {_lastReport.l2_size_mb} MiB / {(_lastReport.defer_write_enabled ? "延迟写入" : "直写模式")}");
             sb.AppendLine($"- 路径：`{_lastReport.direct_path}` → `{_lastReport.cached_path}`");
-            sb.AppendLine($"- 套件：`{_lastReport.suite}` | 总耗时：{_lastReport.elapsed_total_ms / 1000.0:F1}s | L1 命中：{FormatMib(_lastReport.l1_read_bytes)} | L2 命中：{FormatMib(_lastReport.l2_read_bytes)}");
+            sb.AppendLine($"- 范围：{FormatSuiteScope(_lastReport)} | 总耗时：{_lastReport.elapsed_total_ms / 1000.0:F1}s | 命中：L1 {FormatMib(_lastReport.l1_read_bytes)} / L2 {FormatMib(_lastReport.l2_read_bytes)}");
             sb.AppendLine();
             sb.AppendLine("| 分类 | 测试项目 | 源路径直通 | 任务加速路径 | 加速倍率 |");
             sb.AppendLine("| --- | --- | ---: | ---: | ---: |");
             foreach (var r in _lastReport.results)
             {
                 sb.AppendLine($"| {r.CategoryDisplay} | {r.name} | {r.DirectDisplay} | {r.CachedDisplay} | {r.SpeedupDisplay} |");
+            }
+            if (_lastReport.notes != null && _lastReport.notes.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("**环境诊断提示：**");
+                foreach (var note in _lastReport.notes)
+                {
+                    sb.AppendLine($"- {note}");
+                }
             }
             Clipboard.SetText(sb.ToString());
             TxtReadMode.Text = "已复制 Markdown 跑分报告到剪贴板。";

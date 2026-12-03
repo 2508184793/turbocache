@@ -363,7 +363,8 @@ namespace TurboCache.Wpf.Services
             long sizeMb,
             string volumeLetter,
             string suite = "full",
-            int? multiFileCount = null)
+            int? multiFileCount = null,
+            int? multiFileKb = null)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
             using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
@@ -377,6 +378,7 @@ namespace TurboCache.Wpf.Services
                         volume_letter = volumeLetter,
                         suite = suite,
                         multi_file_count = multiFileCount,
+                        multi_file_kb = multiFileKb,
                     },
                     client);
                 return _json.Deserialize<BenchmarkReport>(raw);

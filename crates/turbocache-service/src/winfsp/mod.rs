@@ -408,7 +408,7 @@ unsafe extern "system" fn cb_create(
 
     let mut info = FspFileInfo::default();
     fill_file_info(&meta, &mut info);
-    st.invalidate_meta(&rel_lower);
+    st.put_metadata_cache(&rel_lower, meta.clone());
     if !file_info.is_null() {
         *file_info = info;
     }
@@ -445,17 +445,19 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
         let handle = Box::from_raw(ctx as *mut OpenHandle);
         if handle.wrote_any.load(Ordering::Relaxed) {
             st.invalidate_meta(&handle.rel_key_lower);
-            // 直写模式下文件关闭时释放写句柄并同步物理 mtime，既防其他设备写冲突又免重开误判
+            // 直写模式下文件关闭时直接从写句柄取最新 size/mtime 再释放，减少小文件批量写入的额外路径查盘
             if !handle.is_dir && !st.engine.is_defer_write_enabled() {
                 let slot_id = handle.slot_id.load(Ordering::Relaxed) as u32;
-                st.backend.release_write_handle(slot_id);
-                if let Ok(m) = fs::metadata(&handle.full_path) {
-                    st.backend.update_slot_size(
-                        slot_id,
-                        m.file_size(),
-                        Some(m.last_write_time()),
-                        true,
-                    );
+                let meta_pair = st
+                    .backend
+                    .release_write_handle_with_meta(slot_id)
+                    .or_else(|| {
+                        fs::metadata(&handle.full_path)
+                            .ok()
+                            .map(|m| (m.file_size(), m.last_write_time()))
+                    });
+                if let Some((sz, mtime)) = meta_pair {
+                    st.backend.update_slot_size(slot_id, sz, Some(mtime), true);
                 }
             }
         }

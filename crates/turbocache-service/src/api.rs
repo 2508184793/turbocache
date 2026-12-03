@@ -468,6 +468,7 @@ fn route(
                     req.volume_letter.as_deref(),
                     req.suite,
                     req.multi_file_count,
+                    req.multi_file_kb,
                 ) {
                     Ok(report) => (200, json!(report)),
                     Err(error) => (400, json!({ "error": error })),

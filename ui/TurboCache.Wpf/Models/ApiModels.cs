@@ -291,6 +291,24 @@ namespace TurboCache.Wpf.Models
         public string DirectDisplay => $"{direct_value:F2} {unit}";
         public string CachedDisplay => $"{cached_value:F2} {unit}";
         public string SpeedupDisplay => $"{speedup_factor:F2}x";
+
+        public string CategoryBgHex => CategoryDisplay == "多文件" ? "#E6F6F2"
+            : CategoryDisplay == "并发混合" ? "#F3ECFA"
+            : "#E8F1FB";
+        public string CategoryFgHex => CategoryDisplay == "多文件" ? "#0F766E"
+            : CategoryDisplay == "并发混合" ? "#6D28D9"
+            : "#0F6CBD";
+
+        public string SpeedupBgHex => speedup_factor >= 1.5 ? "#E6F6EC"
+            : speedup_factor >= 1.0 ? "#EAF2FB"
+            : "#FEF3E6";
+        public string SpeedupFgHex => speedup_factor >= 1.5 ? "#10893E"
+            : speedup_factor >= 1.0 ? "#0F6CBD"
+            : "#B45309";
+        public string SpeedupBarHex => speedup_factor >= 1.5 ? "#10893E"
+            : speedup_factor >= 1.0 ? "#0F6CBD"
+            : "#D97706";
+        public double SpeedupBarWidth => Math.Min(86.0, Math.Max(6.0, Math.Log10(Math.Max(0.1, speedup_factor) + 1.0) * 72.0));
     }
 
     public class BenchmarkReport
@@ -302,7 +320,12 @@ namespace TurboCache.Wpf.Models
         public string direct_path { get; set; }
         public string cached_path { get; set; }
         public bool unbuffered_reads { get; set; }
+        public bool defer_write_enabled { get; set; }
+        public long l1_size_mb { get; set; }
+        public long l2_size_mb { get; set; }
+        public long expected_first_read_bytes { get; set; }
         public List<BenchmarkMetricPair> results { get; set; } = new List<BenchmarkMetricPair>();
+        public List<string> notes { get; set; } = new List<string>();
         public long l1_read_bytes { get; set; }
         public long l2_read_bytes { get; set; }
         public long first_read_task_bytes { get; set; }

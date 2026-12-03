@@ -1302,6 +1302,7 @@ impl AppState {
         volume_letter: Option<&str>,
         suite: crate::benchmark::task::BenchmarkSuite,
         multi_file_count: Option<usize>,
+        multi_file_kb: Option<usize>,
     ) -> Result<crate::benchmark::task::TaskBenchmarkReport, String> {
         let _change = self
             .config_change
@@ -1340,6 +1341,7 @@ impl AppState {
             local_volume,
             suite,
             multi_file_count,
+            multi_file_kb,
         )
     }
 

@@ -13,7 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use turbocache_core::CacheEngine;
 
 const MIB: usize = 1024 * 1024;
-const SMALL_FILE_BYTES: usize = 64 * 1024; // 64 KiB，对齐无缓冲读块边界，贴近散文件/资源包场景
+const DEFAULT_MULTI_FILE_KB: usize = 256; // 默认 256 KiB（64 × 256 KiB = 16 MiB，避免 4 MiB 落入硬盘硬件缓存）
 const CONCURRENT_THREADS: usize = 4;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x20000000;
 const IO_BUFFER_ALIGNMENT: usize = 64 * 1024;
@@ -23,6 +23,7 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkSuite {
     Full,
+    ReadHeavy,
     Quick,
     MultiFile,
 }
@@ -37,20 +38,33 @@ impl BenchmarkSuite {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::ReadHeavy => "read_heavy",
             Self::Quick => "quick",
             Self::MultiFile => "multi_file",
         }
     }
 
     pub fn includes_single_file(self) -> bool {
+        matches!(self, Self::Full | Self::ReadHeavy | Self::Quick)
+    }
+
+    pub fn includes_single_file_writes(self) -> bool {
         matches!(self, Self::Full | Self::Quick)
     }
 
-    pub fn includes_extended_single_file(self) -> bool {
+    pub fn includes_concurrent_random_read(self) -> bool {
+        matches!(self, Self::Full | Self::ReadHeavy)
+    }
+
+    pub fn includes_mixed_rw(self) -> bool {
         matches!(self, Self::Full)
     }
 
     pub fn includes_multi_file(self) -> bool {
+        matches!(self, Self::Full | Self::ReadHeavy | Self::MultiFile)
+    }
+
+    pub fn includes_multi_file_writes(self) -> bool {
         matches!(self, Self::Full | Self::MultiFile)
     }
 }
@@ -63,6 +77,8 @@ pub struct TaskBenchmarkRequest {
     pub suite: BenchmarkSuite,
     #[serde(default)]
     pub multi_file_count: Option<usize>,
+    #[serde(default)]
+    pub multi_file_kb: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,7 +90,12 @@ pub struct TaskBenchmarkReport {
     pub direct_path: String,
     pub cached_path: String,
     pub unbuffered_reads: bool,
+    pub defer_write_enabled: bool,
+    pub l1_size_mb: u64,
+    pub l2_size_mb: u64,
+    pub expected_first_read_bytes: u64,
     pub results: Vec<BenchmarkMetricPair>,
+    pub notes: Vec<String>,
     pub l1_read_bytes: u64,
     pub l2_read_bytes: u64,
     pub first_read_task_bytes: u64,
@@ -92,6 +113,7 @@ pub fn run(
     local_volume: bool,
     suite: BenchmarkSuite,
     multi_file_count: Option<usize>,
+    multi_file_kb: Option<usize>,
 ) -> Result<TaskBenchmarkReport, String> {
     if suite.includes_single_file() && data_size_mb == 0 {
         return Err("测试数据量必须为正整数".into());
@@ -102,6 +124,15 @@ pub fn run(
     } else {
         0
     };
+    // 严格按 4 KiB 对齐，满足本地卷 FILE_FLAG_NO_BUFFERING 要求
+    let small_file_kb = if suite.includes_multi_file() {
+        let raw = multi_file_kb.unwrap_or(DEFAULT_MULTI_FILE_KB).clamp(16, 4096);
+        ((raw + 3) / 4) * 4
+    } else {
+        0
+    };
+    let small_file_bytes = small_file_kb * 1024;
+
     // WinFsp packs the file offset and slot ID into one address. Keep the EOF
     // representable as well as the offsets of the reads and writes.
     let total_bytes = effective_size_mb
@@ -134,13 +165,20 @@ pub fn run(
     let mut cached_multi_r_opened = false;
     let mut cached_multi_w_created = false;
 
+    let cfg = engine.config();
+    let defer_write_enabled = cfg.defer_write.enabled;
+    let l1_size_mb = cfg.l1_size_mb;
+    let l2_size_mb = if cfg.l2_enabled { cfg.l2_size_mb } else { 0 };
+
     let result = (|| -> io::Result<TaskBenchmarkReport> {
         let unbuffered_reads = local_volume || is_local_fixed_volume(source);
         let mut results = Vec::new();
         let before = engine.metrics_snapshot();
         let mut first_read_snapshot = before.clone();
+        let mut expected_first_read_bytes = 0u64;
 
         if suite.includes_single_file() {
+            expected_first_read_bytes = total_bytes;
             let mut seed_storage = vec![0x57; MIB + IO_BUFFER_ALIGNMENT];
             let seed = aligned_buffer(&mut seed_storage, MIB);
             for path in [&direct_file, &cached_backing] {
@@ -160,7 +198,7 @@ pub fn run(
                 let mut read_file = open_read(&direct_file, unbuffered_reads)?;
                 measure_reads(&mut read_file, effective_size_mb, &offsets, || ())?.0
             };
-            let direct_conc_rand_r = if suite.includes_extended_single_file() {
+            let direct_conc_rand_r = if suite.includes_concurrent_random_read() {
                 Some(measure_concurrent_random_reads(
                     &direct_file,
                     unbuffered_reads,
@@ -170,14 +208,16 @@ pub fn run(
             } else {
                 None
             };
-            let direct_mixed_rw = if suite.includes_extended_single_file() {
+            let direct_mixed_rw = if suite.includes_mixed_rw() {
                 Some(measure_mixed_rw(&direct_file, &offsets)?)
             } else {
                 None
             };
-            let direct_writes = {
+            let direct_writes = if suite.includes_single_file_writes() {
                 let mut write_file = OpenOptions::new().write(true).open(&direct_file)?;
-                measure_writes(&mut write_file, effective_size_mb, &offsets)?
+                Some(measure_writes(&mut write_file, effective_size_mb, &offsets)?)
+            } else {
+                None
             };
 
             let (cached_reads, first) = {
@@ -189,7 +229,7 @@ pub fn run(
             };
             first_read_snapshot = first;
 
-            let cached_conc_rand_r = if suite.includes_extended_single_file() {
+            let cached_conc_rand_r = if suite.includes_concurrent_random_read() {
                 Some(measure_concurrent_random_reads(
                     &cached_file,
                     unbuffered_reads,
@@ -199,14 +239,16 @@ pub fn run(
             } else {
                 None
             };
-            let cached_mixed_rw = if suite.includes_extended_single_file() {
+            let cached_mixed_rw = if suite.includes_mixed_rw() {
                 Some(measure_mixed_rw(&cached_file, &offsets)?)
             } else {
                 None
             };
-            let cached_writes = {
+            let cached_writes = if suite.includes_single_file_writes() {
                 let mut file = OpenOptions::new().write(true).open(&cached_file)?;
-                measure_writes(&mut file, effective_size_mb, &offsets)?
+                Some(measure_writes(&mut file, effective_size_mb, &offsets)?)
+            } else {
+                None
             };
 
             results.push(BenchmarkMetricPair::categorized(
@@ -223,13 +265,15 @@ pub fn run(
                 direct_reads[1],
                 cached_reads[1],
             ));
-            results.push(BenchmarkMetricPair::categorized(
-                "单文件",
-                "随机 4 KiB 读取",
-                "IOPS",
-                direct_reads[2],
-                cached_reads[2],
-            ));
+            if suite != BenchmarkSuite::ReadHeavy {
+                results.push(BenchmarkMetricPair::categorized(
+                    "单文件",
+                    "随机 4 KiB 读取",
+                    "IOPS",
+                    direct_reads[2],
+                    cached_reads[2],
+                ));
+            }
             if let (Some(d_conc), Some(c_conc)) = (direct_conc_rand_r, cached_conc_rand_r) {
                 results.push(BenchmarkMetricPair::categorized(
                     "并发混合",
@@ -248,32 +292,39 @@ pub fn run(
                     c_mix,
                 ));
             }
-            results.push(BenchmarkMetricPair::categorized(
-                "单文件",
-                "顺序写入（含刷盘调用）",
-                "MiB/s",
-                direct_writes[0],
-                cached_writes[0],
-            ));
-            results.push(BenchmarkMetricPair::categorized(
-                "单文件",
-                "随机 4 KiB 写入（末尾刷盘）",
-                "IOPS",
-                direct_writes[1],
-                cached_writes[1],
-            ));
+            if let (Some(dw), Some(cw)) = (direct_writes, cached_writes) {
+                results.push(BenchmarkMetricPair::categorized(
+                    "单文件",
+                    "顺序写入（含刷盘调用）",
+                    "MiB/s",
+                    dw[0],
+                    cw[0],
+                ));
+                results.push(BenchmarkMetricPair::categorized(
+                    "单文件",
+                    "随机 4 KiB 写入（末尾刷盘）",
+                    "IOPS",
+                    dw[1],
+                    cw[1],
+                ));
+            }
         }
 
         if suite.includes_multi_file() {
+            if !suite.includes_single_file() {
+                expected_first_read_bytes = (file_count * small_file_bytes) as u64;
+            }
             fs::create_dir(&direct_multi_r)?;
             fs::create_dir(&cached_multi_r_backing)?;
-            fs::create_dir(&direct_multi_w)?;
-            fs::create_dir(&cached_multi_w_mount)?;
-            cached_multi_w_created = true;
+            if suite.includes_multi_file_writes() {
+                fs::create_dir(&direct_multi_w)?;
+                fs::create_dir(&cached_multi_w_mount)?;
+                cached_multi_w_created = true;
+            }
 
-            // 预置两组完全冷态的小文件（64 KiB × file_count），保证冷读测试公平对比
-            let mut seed_storage = vec![0x6B; SMALL_FILE_BYTES + IO_BUFFER_ALIGNMENT];
-            let seed = aligned_buffer(&mut seed_storage, SMALL_FILE_BYTES);
+            // 预置两组完全冷态的多文件（small_file_kb KiB × file_count）
+            let mut seed_storage = vec![0x6B; small_file_bytes + IO_BUFFER_ALIGNMENT];
+            let seed = aligned_buffer(&mut seed_storage, small_file_bytes);
             for dir in [&direct_multi_r, &cached_multi_r_backing] {
                 for idx in 0..file_count {
                     let path = dir.join(small_file_name(idx));
@@ -289,44 +340,78 @@ pub fn run(
                 }
             }
 
-            let direct_cold_fps =
-                measure_multi_file_reads(&direct_multi_r, file_count, unbuffered_reads)?;
-            let direct_hot_fps =
-                measure_multi_file_reads(&direct_multi_r, file_count, unbuffered_reads)?;
+            let direct_cold_fps = measure_multi_file_reads(
+                &direct_multi_r,
+                file_count,
+                small_file_bytes,
+                unbuffered_reads,
+            )?;
+            let direct_hot_fps = measure_multi_file_reads(
+                &direct_multi_r,
+                file_count,
+                small_file_bytes,
+                unbuffered_reads,
+            )?;
             let direct_conc_mbps = measure_multi_file_concurrent_reads(
                 &direct_multi_r,
                 file_count,
+                small_file_bytes,
                 unbuffered_reads,
                 CONCURRENT_THREADS,
             )?;
-            let direct_write_fps = measure_multi_file_writes(&direct_multi_w, file_count)?;
+            let direct_write_fps = if suite.includes_multi_file_writes() {
+                Some(measure_multi_file_writes(
+                    &direct_multi_w,
+                    file_count,
+                    small_file_bytes,
+                )?)
+            } else {
+                None
+            };
 
             cached_multi_r_opened = true;
-            let cached_cold_fps =
-                measure_multi_file_reads(&cached_multi_r_mount, file_count, unbuffered_reads)?;
+            let cached_cold_fps = measure_multi_file_reads(
+                &cached_multi_r_mount,
+                file_count,
+                small_file_bytes,
+                unbuffered_reads,
+            )?;
             if !suite.includes_single_file() {
                 first_read_snapshot = engine.metrics_snapshot();
             }
-            let cached_hot_fps =
-                measure_multi_file_reads(&cached_multi_r_mount, file_count, unbuffered_reads)?;
+            let cached_hot_fps = measure_multi_file_reads(
+                &cached_multi_r_mount,
+                file_count,
+                small_file_bytes,
+                unbuffered_reads,
+            )?;
             let cached_conc_mbps = measure_multi_file_concurrent_reads(
                 &cached_multi_r_mount,
                 file_count,
+                small_file_bytes,
                 unbuffered_reads,
                 CONCURRENT_THREADS,
             )?;
-            let cached_write_fps = measure_multi_file_writes(&cached_multi_w_mount, file_count)?;
+            let cached_write_fps = if suite.includes_multi_file_writes() {
+                Some(measure_multi_file_writes(
+                    &cached_multi_w_mount,
+                    file_count,
+                    small_file_bytes,
+                )?)
+            } else {
+                None
+            };
 
             results.push(BenchmarkMetricPair::categorized(
                 "多文件",
-                &format!("小文件首读（{file_count} × 64 KiB）"),
+                &format!("多文件首读（{file_count} × {small_file_kb} KiB）"),
                 "文件/s",
                 direct_cold_fps,
                 cached_cold_fps,
             ));
             results.push(BenchmarkMetricPair::categorized(
                 "多文件",
-                &format!("小文件复读（{file_count} × 64 KiB）"),
+                &format!("多文件复读（{file_count} × {small_file_kb} KiB）"),
                 "文件/s",
                 direct_hot_fps,
                 cached_hot_fps,
@@ -338,43 +423,85 @@ pub fn run(
                 direct_conc_mbps,
                 cached_conc_mbps,
             ));
-            results.push(BenchmarkMetricPair::categorized(
-                "多文件",
-                &format!("小文件批量创建写入（{file_count} × 64 KiB）"),
-                "文件/s",
-                direct_write_fps,
-                cached_write_fps,
-            ));
+            if let (Some(dw), Some(cw)) = (direct_write_fps, cached_write_fps) {
+                results.push(BenchmarkMetricPair::categorized(
+                    "多文件",
+                    &format!("多文件批量创建写入（{file_count} × {small_file_kb} KiB）"),
+                    "文件/s",
+                    dw,
+                    cw,
+                ));
+            }
         }
 
         let after = engine.metrics_snapshot();
+        let first_read_task_bytes = first_read_snapshot
+            .total_read_bytes
+            .saturating_sub(before.total_read_bytes);
+        let first_read_origin_bytes = first_read_snapshot
+            .origin_read_bytes
+            .saturating_sub(before.origin_read_bytes);
+        let first_read_readahead_bytes = first_read_snapshot
+            .readahead_origin_bytes
+            .saturating_sub(before.readahead_origin_bytes);
+        let first_read_l2_bytes = first_read_snapshot
+            .l2_read_bytes
+            .saturating_sub(before.l2_read_bytes);
+
+        // 自动诊断提示：帮助用户一眼看懂环境因素（Defender 扫描、直写模式、硬件缓存、L1=0）
+        let mut notes = Vec::new();
+        if expected_first_read_bytes > 0
+            && first_read_task_bytes > expected_first_read_bytes.saturating_mul(115) / 100
+        {
+            notes.push(format!(
+                "检测到首读阶段存在外部进程额外读取（任务请求 {:.2} MiB，跑分预期 {:.2} MiB），通常由 Windows Defender / 杀毒实时防护仅扫描挂载盘符而不扫描原始卷 GUID 导致，会明显压低多文件首读与创建写入倍率。",
+                first_read_task_bytes as f64 / MIB as f64,
+                expected_first_read_bytes as f64 / MIB as f64,
+            ));
+        }
+        if !defer_write_enabled
+            && (suite.includes_single_file_writes() || suite.includes_multi_file_writes())
+        {
+            notes.push(
+                "当前任务未开启「延迟写入」（处于直写模式），写入必须同步直达原盘并经 WinFsp 转发，因此写入项不会快于源盘直通；如需写加速可在编辑任务中开启延迟写入，或使用「游戏与素材加载」纯读套件。".into(),
+            );
+        }
+        if l1_size_mb == 0 && l2_size_mb > 0 && suite.includes_multi_file() && small_file_kb <= 64 {
+            notes.push(
+                "当前任务仅启用 L2（L1 = 0 MiB）且单文件仅 64 KiB，每次打开/关闭转发开销占比较高；可尝试将多文件单大小调至 256~512 KiB，或分配少量 L1 内存以提升散文件热读。".into(),
+            );
+        }
+        if suite.includes_multi_file() && (file_count * small_file_bytes) <= 8 * MIB {
+            let total_mib = (file_count * small_file_bytes) as f64 / MIB as f64;
+            notes.push(format!(
+                "本次多文件数据总量仅 {total_mib:.1} MiB，易全部命中移动硬盘自带硬件缓存；建议调大文件数或单文件大小（256~512 KiB）以更真实反映磁盘与缓存差距。"
+            ));
+        }
+
         Ok(TaskBenchmarkReport {
             suite: suite.as_str().to_string(),
             data_size_mb: if suite.includes_single_file() {
                 effective_size_mb
             } else {
-                ((file_count * SMALL_FILE_BYTES) as u64).div_ceil(MIB as u64)
+                ((file_count * small_file_bytes) as u64).div_ceil(MIB as u64)
             },
             multi_file_count: file_count,
-            multi_file_kb: SMALL_FILE_BYTES / 1024,
+            multi_file_kb: small_file_kb,
             direct_path: source.display().to_string(),
             cached_path: mount.display().to_string(),
             unbuffered_reads,
+            defer_write_enabled,
+            l1_size_mb,
+            l2_size_mb,
+            expected_first_read_bytes,
             results,
+            notes,
             l1_read_bytes: after.l1_read_bytes.saturating_sub(before.l1_read_bytes),
             l2_read_bytes: after.l2_read_bytes.saturating_sub(before.l2_read_bytes),
-            first_read_task_bytes: first_read_snapshot
-                .total_read_bytes
-                .saturating_sub(before.total_read_bytes),
-            first_read_origin_bytes: first_read_snapshot
-                .origin_read_bytes
-                .saturating_sub(before.origin_read_bytes),
-            first_read_readahead_bytes: first_read_snapshot
-                .readahead_origin_bytes
-                .saturating_sub(before.readahead_origin_bytes),
-            first_read_l2_bytes: first_read_snapshot
-                .l2_read_bytes
-                .saturating_sub(before.l2_read_bytes),
+            first_read_task_bytes,
+            first_read_origin_bytes,
+            first_read_readahead_bytes,
+            first_read_l2_bytes,
             elapsed_total_ms: start.elapsed().as_millis() as u64,
         })
     })();
@@ -398,16 +525,18 @@ pub fn run(
             },
             file_count,
         ));
-        cleanup_res = cleanup_res.and(cleanup_multi_dir(
-            if cached_multi_w_created {
-                &cached_multi_w_mount
-            } else {
-                &cached_multi_w_backing
-            },
-            file_count,
-        ));
+        if suite.includes_multi_file_writes() {
+            cleanup_res = cleanup_res.and(cleanup_multi_dir(
+                if cached_multi_w_created {
+                    &cached_multi_w_mount
+                } else {
+                    &cached_multi_w_backing
+                },
+                file_count,
+            ));
+            cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_w, file_count));
+        }
         cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_r, file_count));
-        cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_w, file_count));
     }
     cleanup_res = cleanup_res.and(remove_dir_if_exists(&scratch));
 
@@ -603,9 +732,14 @@ fn measure_writes(file: &mut File, size_mb: u64, offsets: &[u64]) -> io::Result<
     Ok([seq, offsets.len() as f64 / start.elapsed().as_secs_f64().max(1e-6)])
 }
 
-fn measure_multi_file_reads(dir: &Path, count: usize, unbuffered: bool) -> io::Result<f64> {
-    let mut storage = vec![0u8; SMALL_FILE_BYTES + IO_BUFFER_ALIGNMENT];
-    let buf = aligned_buffer(&mut storage, SMALL_FILE_BYTES);
+fn measure_multi_file_reads(
+    dir: &Path,
+    count: usize,
+    file_bytes: usize,
+    unbuffered: bool,
+) -> io::Result<f64> {
+    let mut storage = vec![0u8; file_bytes + IO_BUFFER_ALIGNMENT];
+    let buf = aligned_buffer(&mut storage, file_bytes);
     let start = Instant::now();
     for idx in 0..count {
         let mut f = open_read(&dir.join(small_file_name(idx)), unbuffered)?;
@@ -617,13 +751,14 @@ fn measure_multi_file_reads(dir: &Path, count: usize, unbuffered: bool) -> io::R
 fn measure_multi_file_concurrent_reads(
     dir: &Path,
     count: usize,
+    file_bytes: usize,
     unbuffered: bool,
     threads: usize,
 ) -> io::Result<f64> {
     let threads = threads.max(1);
     let paths: Vec<PathBuf> = (0..count).map(|i| dir.join(small_file_name(i))).collect();
     let barrier = Barrier::new(threads + 1);
-    let total_bytes = (threads * count * SMALL_FILE_BYTES) as f64;
+    let total_bytes = (threads * count * file_bytes) as f64;
     let start: Instant = thread::scope(|scope| -> io::Result<Instant> {
         let mut handles = Vec::with_capacity(threads);
         let stride = (count / threads).max(1);
@@ -631,8 +766,8 @@ fn measure_multi_file_concurrent_reads(
             let paths_ref = &paths;
             let b = &barrier;
             handles.push(scope.spawn(move || -> io::Result<()> {
-                let mut storage = vec![0u8; SMALL_FILE_BYTES + IO_BUFFER_ALIGNMENT];
-                let buf = aligned_buffer(&mut storage, SMALL_FILE_BYTES);
+                let mut storage = vec![0u8; file_bytes + IO_BUFFER_ALIGNMENT];
+                let buf = aligned_buffer(&mut storage, file_bytes);
                 let start_idx = (tid * stride) % paths_ref.len();
                 b.wait();
                 for step in 0..paths_ref.len() {
@@ -654,8 +789,8 @@ fn measure_multi_file_concurrent_reads(
     Ok((total_bytes / MIB as f64) / start.elapsed().as_secs_f64().max(1e-6))
 }
 
-fn measure_multi_file_writes(dir: &Path, count: usize) -> io::Result<f64> {
-    let payload = vec![0xA5u8; SMALL_FILE_BYTES];
+fn measure_multi_file_writes(dir: &Path, count: usize, file_bytes: usize) -> io::Result<f64> {
+    let payload = vec![0xA5u8; file_bytes];
     let start = Instant::now();
     for idx in 0..count {
         let mut f = OpenOptions::new()
@@ -714,25 +849,64 @@ mod tests {
         };
         let engine = CacheEngine::new(cfg, backend as Arc<dyn BlockBackend>).unwrap();
 
-        // 1. 全面套件：7 项单文件/并发/混合 + 4 项多文件 = 11 项
-        let full = run(&source, &source, &engine, 2, true, BenchmarkSuite::Full, Some(16)).unwrap();
+        // 1. 全面套件：11 项 + 自动诊断提示
+        let full = run(
+            &source,
+            &source,
+            &engine,
+            2,
+            true,
+            BenchmarkSuite::Full,
+            Some(16),
+            Some(128),
+        )
+        .unwrap();
         assert_eq!(full.suite, "full");
         assert_eq!(full.multi_file_count, 16);
+        assert_eq!(full.multi_file_kb, 128);
         assert_eq!(full.results.len(), 11);
         assert!(full.results.iter().any(|r| r.category == "多文件"));
         assert!(full.results.iter().any(|r| r.category == "并发混合"));
         assert!(full.results.iter().all(|r| r.direct_value > 0.0 && r.cached_value > 0.0));
+        assert!(full.notes.iter().any(|n| n.contains("延迟写入")));
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0, "跑分结束后必须彻底清理临时目录");
 
-        // 2. 专项多文件套件：4 项多文件，允许 data_size_mb = 0
-        let multi = run(&source, &source, &engine, 0, true, BenchmarkSuite::MultiFile, Some(16)).unwrap();
+        // 2. 游戏与素材加载（纯读 6 项）
+        let read_heavy = run(
+            &source,
+            &source,
+            &engine,
+            2,
+            true,
+            BenchmarkSuite::ReadHeavy,
+            Some(16),
+            Some(64),
+        )
+        .unwrap();
+        assert_eq!(read_heavy.suite, "read_heavy");
+        assert_eq!(read_heavy.results.len(), 6);
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
+
+        // 3. 专项多文件套件：4 项多文件，允许 data_size_mb = 0
+        let multi = run(
+            &source,
+            &source,
+            &engine,
+            0,
+            true,
+            BenchmarkSuite::MultiFile,
+            Some(16),
+            Some(256),
+        )
+        .unwrap();
         assert_eq!(multi.suite, "multi_file");
+        assert_eq!(multi.multi_file_kb, 256);
         assert_eq!(multi.results.len(), 4);
         assert!(multi.results.iter().all(|r| r.category == "多文件"));
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
 
-        // 3. 快速单文件套件：5 项单文件
-        let quick = run(&source, &source, &engine, 2, true, BenchmarkSuite::Quick, None).unwrap();
+        // 4. 快速单文件套件：5 项单文件
+        let quick = run(&source, &source, &engine, 2, true, BenchmarkSuite::Quick, None, None).unwrap();
         assert_eq!(quick.suite, "quick");
         assert_eq!(quick.results.len(), 5);
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
