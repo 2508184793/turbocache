@@ -1,8 +1,13 @@
 using System;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
+using Microsoft.Win32;
 using TurboCache.Wpf.Models;
 using TurboCache.Wpf.Services;
 
@@ -10,10 +15,12 @@ namespace TurboCache.Wpf.Windows
 {
     public partial class BenchmarkWindow : Window
     {
+        private const int ClipboardBusy = unchecked((int)0x800401D0);
         private readonly ApiClient _api;
         private readonly string _taskId;
         private readonly string _taskTitle;
         private BenchmarkReport _lastReport;
+        private bool _copyingReport;
 
         public BenchmarkWindow(ApiClient api, TaskSummary task)
         {
@@ -89,8 +96,10 @@ namespace TurboCache.Wpf.Windows
 
             SetRunningState(true);
             GridBench.ItemsSource = null;
+            CmbResultCategory.SelectedIndex = 0;
             BorderNotes.Visibility = Visibility.Collapsed;
             _lastReport = null;
+            TxtReportStatus.Text = "";
             TxtSummary.Text = "正在对比源路径与加速路径，请稍候…（请勿同时在该盘执行大文件拷贝）";
             try
             {
@@ -103,13 +112,12 @@ namespace TurboCache.Wpf.Windows
                     multiKb);
                 _lastReport = rep;
                 GridBench.ItemsSource = rep.results;
-                BtnCopy.IsEnabled = rep.results != null && rep.results.Count > 0;
+                ApplyResultFilter();
                 SetPaths($"源路径 {rep.direct_path}  →  加速路径 {rep.cached_path}");
                 TxtConfigBadge.Text = $"L1 {rep.l1_size_mb} MiB · L2 {rep.l2_size_mb} MiB · {(rep.defer_write_enabled ? "延迟写入" : "直写模式")}";
 
-                TxtReadMode.Text = rep.unbuffered_reads
-                    ? "两条路径读测试均启用无缓冲读（FILE_FLAG_NO_BUFFERING），排除 Windows 页面缓存干扰。"
-                    : "读速包含 Windows 和网络共享端文件缓存的影响。";
+                TxtReadMode.Text = FormatReadMode(rep) + (rep.results.Any(r => r.lower_is_better)
+                    ? " P95 耗时越低越好。" : "");
 
                 UpdateKpiCards(rep);
                 UpdateNotes(rep);
@@ -133,6 +141,9 @@ namespace TurboCache.Wpf.Windows
             BtnRun.Content = running ? "测试中…" : "开始对比";
             CmbSuite.IsEnabled = !running;
             CmbBenchmarkVolume.IsEnabled = !running;
+            CmbResultCategory.IsEnabled = !running && _lastReport != null;
+            BtnCopy.IsEnabled = !running && !_copyingReport && _lastReport?.results?.Count > 0;
+            BtnSave.IsEnabled = !running && _lastReport?.results?.Count > 0;
             if (running)
             {
                 TxtSizeMb.IsEnabled = false;
@@ -150,11 +161,13 @@ namespace TurboCache.Wpf.Windows
 
         private void UpdateKpiCards(BenchmarkReport rep)
         {
-            var best = rep.results?.OrderByDescending(r => r.speedup_factor).FirstOrDefault();
-            if (best != null)
+            var first = rep.results?.FirstOrDefault(r => r.name.StartsWith("顺序首读", StringComparison.Ordinal)
+                || r.name.StartsWith("多文件首读", StringComparison.Ordinal));
+            if (first != null)
             {
-                TxtKpiPeak.Text = best.SpeedupDisplay;
-                TxtKpiPeakSub.Text = best.name;
+                TxtKpiPeak.Text = first.SpeedupDisplay;
+                TxtKpiPeakSub.Text = $"{first.direct_value:F2} → {first.cached_value:F2} {first.unit}";
+                TxtKpiPeakSub.ToolTip = TxtKpiPeakSub.Text;
             }
             else
             {
@@ -197,33 +210,121 @@ namespace TurboCache.Wpf.Windows
             return $"全面测试（{rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB）";
         }
 
-        private void BtnCopy_Click(object sender, RoutedEventArgs e)
+        private void CmbResultCategory_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            ApplyResultFilter();
+        }
+
+        private void ApplyResultFilter()
+        {
+            if (GridBench?.ItemsSource == null || CmbResultCategory == null) return;
+            var category = (CmbResultCategory.SelectedItem as ComboBoxItem)?.Tag as string;
+            var view = CollectionViewSource.GetDefaultView(GridBench.ItemsSource);
+            view.Filter = string.IsNullOrEmpty(category) ? null : new Predicate<object>(item =>
+                item is BenchmarkMetricPair metric && metric.CategoryDisplay == category);
+        }
+
+        private async void BtnCopy_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lastReport == null || _copyingReport) return;
+            var report = _lastReport;
+            _copyingReport = true;
+            BtnCopy.IsEnabled = false;
+            TxtReportStatus.Text = "";
+            try
+            {
+                await CopyTextWithRetryAsync(BuildReport(report), Clipboard.SetText);
+                TxtReportStatus.Text = "已复制完整报告。";
+            }
+            catch (ExternalException ex)
+            {
+                TxtReportStatus.Text = ex.ErrorCode == ClipboardBusy
+                    ? "剪贴板仍被占用，可以重试或保存报告。"
+                    : "无法写入剪贴板，可以保存报告。";
+            }
+            finally
+            {
+                _copyingReport = false;
+                BtnCopy.IsEnabled = BtnRun.IsEnabled && _lastReport?.results?.Count > 0;
+            }
+        }
+
+        private static async Task CopyTextWithRetryAsync(string text, Action<string> setClipboardText)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    setClipboardText(text);
+                    return;
+                }
+                catch (ExternalException ex) when (ex.ErrorCode == ClipboardBusy && attempt < 5)
+                {
+                    await Task.Delay(80 * (attempt + 1));
+                }
+            }
+        }
+
+        private void BtnSave_Click(object sender, RoutedEventArgs e)
         {
             if (_lastReport == null) return;
+            var dialog = new SaveFileDialog
+            {
+                FileName = $"TurboCache-跑分-{DateTime.Now:yyyyMMdd-HHmmss}.md",
+                DefaultExt = ".md",
+                Filter = "Markdown 报告 (*.md)|*.md|文本文件 (*.txt)|*.txt"
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            try
+            {
+                File.WriteAllText(dialog.FileName, BuildReport(_lastReport), new UTF8Encoding(false));
+                TxtReportStatus.Text = $"报告已保存为 {Path.GetFileName(dialog.FileName)}";
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                TxtReportStatus.Text = $"保存失败，{ex.Message}";
+            }
+        }
+
+        private string BuildReport(BenchmarkReport report)
+        {
             var sb = new StringBuilder();
             sb.AppendLine($"### TurboCache 跑分报告 · {_taskTitle}");
-            sb.AppendLine($"- 配置：L1 {_lastReport.l1_size_mb} MiB / L2 {_lastReport.l2_size_mb} MiB / {(_lastReport.defer_write_enabled ? "延迟写入" : "直写模式")}");
-            sb.AppendLine($"- 路径：`{_lastReport.direct_path}` → `{_lastReport.cached_path}`");
-            sb.AppendLine($"- 范围：{FormatSuiteScope(_lastReport)} | 总耗时：{_lastReport.elapsed_total_ms / 1000.0:F1}s | 命中：L1 {FormatMib(_lastReport.l1_read_bytes)} / L2 {FormatMib(_lastReport.l2_read_bytes)}");
+            sb.AppendLine();
+            sb.AppendLine($"- L1 {report.l1_size_mb} MiB / L2 {report.l2_size_mb} MiB / {(report.defer_write_enabled ? "延迟写入" : "直写模式")}");
+            sb.AppendLine($"- `{report.direct_path}` → `{report.cached_path}`");
+            sb.AppendLine($"- {FormatSuiteScope(report)}，耗时 {report.elapsed_total_ms / 1000.0:F1} 秒");
+            sb.AppendLine($"- 读取命中 L1 {FormatMib(report.l1_read_bytes)} / L2 {FormatMib(report.l2_read_bytes)}");
+            sb.AppendLine($"- 首读请求 {FormatMib(report.first_read_task_bytes)}，回源 {FormatMib(report.first_read_origin_bytes)}，预读 {FormatMib(report.first_read_readahead_bytes)}，L2 命中 {FormatMib(report.first_read_l2_bytes)}");
+            sb.AppendLine($"- {FormatReadMode(report)}");
             sb.AppendLine();
             sb.AppendLine("| 分类 | 测试项目 | 源路径直通 | 任务加速路径 | 加速倍率 |");
             sb.AppendLine("| --- | --- | ---: | ---: | ---: |");
-            foreach (var r in _lastReport.results)
+            foreach (var r in report.results)
             {
                 sb.AppendLine($"| {r.CategoryDisplay} | {r.name} | {r.DirectDisplay} | {r.CachedDisplay} | {r.SpeedupDisplay} |");
             }
-            if (_lastReport.notes != null && _lastReport.notes.Count > 0)
+            if (report.results.Any(r => r.lower_is_better))
             {
                 sb.AppendLine();
-                sb.AppendLine("**环境诊断提示：**");
-                foreach (var note in _lastReport.notes)
+                sb.AppendLine("P95 是 95% 的文件操作完成所用的时间上限，越低越好。吞吐率和延迟的加速倍率均为越高越好。");
+            }
+            if (report.notes != null && report.notes.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("**测试说明**");
+                sb.AppendLine();
+                foreach (var note in report.notes)
                 {
                     sb.AppendLine($"- {note}");
                 }
             }
-            Clipboard.SetText(sb.ToString());
-            TxtReadMode.Text = "已复制 Markdown 跑分报告到剪贴板。";
+            return sb.ToString();
         }
+
+        private static string FormatReadMode(BenchmarkReport report) => report.unbuffered_reads
+            ? "客户端测试句柄使用无缓冲读，回源仍可能受 Windows 和硬盘缓存影响。"
+            : "读速包含 Windows 和网络共享端文件缓存的影响。";
 
         private static string FormatMib(long bytes) => $"{bytes / 1048576.0:F2} MiB";
 

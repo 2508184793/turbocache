@@ -31,6 +31,8 @@ pub struct BenchmarkMetricPair {
     pub direct_value: f64,
     pub cached_value: f64,
     pub speedup_factor: f64,
+    #[serde(default)]
+    pub lower_is_better: bool,
 }
 
 impl BenchmarkMetricPair {
@@ -53,7 +55,17 @@ impl BenchmarkMetricPair {
             direct_value: round(direct),
             cached_value: round(cached),
             speedup_factor: round(cached / direct.max(0.01)),
+            lower_is_better: false,
         }
+    }
+
+    pub(crate) fn latency(category: &str, name: &str, direct_ms: f64, cached_ms: f64) -> Self {
+        let mut metric = Self::categorized(category, name, "ms", direct_ms, cached_ms);
+        metric.direct_value = (direct_ms * 1000.0).round() / 1000.0;
+        metric.cached_value = (cached_ms * 1000.0).round() / 1000.0;
+        metric.speedup_factor = (100.0 * direct_ms / cached_ms.max(1e-6)).round() / 100.0;
+        metric.lower_is_better = true;
+        metric
     }
 }
 

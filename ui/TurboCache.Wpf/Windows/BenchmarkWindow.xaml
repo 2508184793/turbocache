@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="读写加速跑分"
-        Icon="pack://application:,,,/Assets/app.ico"
+        Icon="pack://application:,,,/TurboCache;component/Assets/app.ico"
         Width="940" Height="700" MinWidth="820" MinHeight="560"
         ResizeMode="CanResizeWithGrip"
         WindowStartupLocation="CenterOwner"
@@ -65,9 +65,9 @@
                     <TextBlock Text="测试套件" Foreground="#475569" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
                     <ComboBox x:Name="CmbSuite" Width="210" Height="28" VerticalContentAlignment="Center"
                               Margin="0,0,14,0" SelectionChanged="CmbSuite_SelectionChanged">
-                        <ComboBoxItem Content="全面测试（11 项 · 单/多/并发）" Tag="full" IsSelected="True"/>
-                        <ComboBoxItem Content="游戏与素材加载（6 项 · 纯读）" Tag="read_heavy"/>
-                        <ComboBoxItem Content="专项多文件（4 项 · 散文件）" Tag="multi_file"/>
+                        <ComboBoxItem Content="全面测试（单/多文件、并发）" Tag="full" IsSelected="True"/>
+                        <ComboBoxItem Content="游戏与素材加载（纯读）" Tag="read_heavy"/>
+                        <ComboBoxItem Content="多文件专项（目录、读写）" Tag="multi_file"/>
                         <ComboBoxItem Content="快速单文件（5 项 · 大文件）" Tag="quick"/>
                     </ComboBox>
 
@@ -104,7 +104,7 @@
         <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,10">
             <Border Style="{StaticResource KpiCard}" Margin="0,0,8,0">
                 <StackPanel>
-                    <TextBlock Text="最高加速倍率" FontSize="11.5" Foreground="#64748B"/>
+                    <TextBlock Text="首读对比" FontSize="11.5" Foreground="#64748B"/>
                     <TextBlock x:Name="TxtKpiPeak" Text="—" FontSize="20" FontWeight="Bold" Foreground="#10893E" Margin="0,2,0,2"/>
                     <TextBlock x:Name="TxtKpiPeakSub" Text="等待运行测试" FontSize="11" Foreground="#64748B" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
@@ -135,27 +135,36 @@
         <!-- 3. 智能诊断提示条（存在 Defender 扫描 / 直写模式 / 硬件缓存干扰时自动展开） -->
         <Border x:Name="BorderNotes" Grid.Row="2" Background="#FFFBEB" BorderBrush="#F59E0B"
                 BorderThickness="3,1,1,1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10" Visibility="Collapsed">
-            <StackPanel>
-                <TextBlock Text="测试环境诊断提示" FontWeight="SemiBold" FontSize="12" Foreground="#92400E" Margin="0,0,0,3"/>
-                <TextBlock x:Name="TxtNotes" FontSize="12" Foreground="#78350F" TextWrapping="Wrap" LineHeight="18"/>
-            </StackPanel>
+            <Expander Header="测试说明" Foreground="#92400E" FontSize="12">
+                <TextBlock x:Name="TxtNotes" Margin="0,5,0,0" FontSize="12" Foreground="#78350F" TextWrapping="Wrap" LineHeight="18"/>
+            </Expander>
         </Border>
 
         <!-- 4. 结果对比明细表格 -->
         <Border Grid.Row="3" Style="{StaticResource CardBorder}" Padding="0">
             <DockPanel>
                 <Border DockPanel.Dock="Top" Padding="14,10" BorderBrush="#EDF2F7" BorderThickness="0,0,0,1">
-                    <TextBlock x:Name="TxtSummary"
-                               Text="点击「开始对比」将使用当前任务配置在源路径与加速路径执行实盘对比，结束后自动删除所有测试文件并回收槽位。"
-                               TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}"/>
+                    <DockPanel LastChildFill="True">
+                        <ComboBox x:Name="CmbResultCategory" DockPanel.Dock="Right" Width="104" Height="26"
+                                  Margin="10,0,0,0" IsEnabled="False" SelectionChanged="CmbResultCategory_SelectionChanged"
+                                  AutomationProperties.Name="筛选结果分类" ToolTip="按测试分类筛选结果">
+                            <ComboBoxItem Content="所有项目" IsSelected="True"/>
+                            <ComboBoxItem Content="单文件" Tag="单文件"/>
+                            <ComboBoxItem Content="多文件" Tag="多文件"/>
+                            <ComboBoxItem Content="并发混合" Tag="并发混合"/>
+                        </ComboBox>
+                        <TextBlock x:Name="TxtSummary" Text="选择套件和数据量后开始对比。测试文件将在完成后自动清理。"
+                                   TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12.5"
+                                   Foreground="{StaticResource TextMutedBrush}"/>
+                    </DockPanel>
                 </Border>
                 <DataGrid x:Name="GridBench" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                           BorderThickness="0" Background="White" AlternatingRowBackground="#FAFBFD"
                           GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#EDF2F7"
-                          RowHeight="38" FontSize="13" SelectionMode="Single" CanUserSortColumns="False"
+                          RowHeight="34" FontSize="13" SelectionMode="Single" CanUserSortColumns="True"
                           ColumnHeaderStyle="{StaticResource BenchColHeader}" CellStyle="{StaticResource BenchCell}">
                     <DataGrid.Columns>
-                        <DataGridTemplateColumn Header="分类" Width="92">
+                        <DataGridTemplateColumn Header="分类" Width="90" SortMemberPath="CategoryDisplay">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <Border Background="{Binding CategoryBgHex}" CornerRadius="10"
@@ -173,11 +182,13 @@
                                     <Setter Property="Foreground" Value="#1B263B"/>
                                     <Setter Property="VerticalAlignment" Value="Center"/>
                                     <Setter Property="Padding" Value="4,0"/>
+                                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                                    <Setter Property="ToolTip" Value="{Binding name}"/>
                                 </Style>
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTextColumn Header="源路径直通" Binding="{Binding DirectDisplay, Mode=OneWay}" Width="145">
+                        <DataGridTextColumn Header="源路径直通" Binding="{Binding DirectDisplay, Mode=OneWay}" Width="128" SortMemberPath="direct_value">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="#5A6B82"/>
@@ -188,7 +199,7 @@
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTextColumn Header="任务加速路径" Binding="{Binding CachedDisplay, Mode=OneWay}" Width="155">
+                        <DataGridTextColumn Header="任务加速路径" Binding="{Binding CachedDisplay, Mode=OneWay}" Width="135" SortMemberPath="cached_value">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="#1B263B"/>
@@ -200,10 +211,10 @@
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTemplateColumn Header="加速倍率" Width="178">
+                        <DataGridTemplateColumn Header="加速倍率" Width="165" SortMemberPath="speedup_factor">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="{Binding SpeedupHint}">
                                         <Border Background="{Binding SpeedupBgHex}" CornerRadius="10"
                                                 Padding="8,2" MinWidth="58" Margin="0,0,8,0">
                                             <TextBlock Text="{Binding SpeedupDisplay}" Foreground="{Binding SpeedupFgHex}"
@@ -223,12 +234,17 @@
         <!-- 5. 底部状态与操作栏 -->
         <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="True">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <Button x:Name="BtnCopy" Content="复制 Markdown 报告" Style="{StaticResource ToolbarBtn}"
+                <Button x:Name="BtnCopy" Content="复制报告" Style="{StaticResource ToolbarBtn}"
                         Padding="12,6" Margin="0,0,8,0" IsEnabled="False" Click="BtnCopy_Click"/>
+                <Button x:Name="BtnSave" Content="保存报告" Style="{StaticResource ToolbarBtn}"
+                        Padding="12,6" Margin="0,0,8,0" IsEnabled="False" Click="BtnSave_Click"/>
                 <Button Content="关闭" Style="{StaticResource ToolbarBtn}" Width="80" Margin="0" Click="BtnClose_Click"/>
             </StackPanel>
-            <TextBlock x:Name="TxtReadMode" Text="命中量来自任务实时计数器；本地卷读测试自动启用无缓冲读。"
-                       TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
+            <StackPanel Margin="0,0,12,0" VerticalAlignment="Center">
+                <TextBlock x:Name="TxtReadMode" Text="本地盘测试句柄使用无缓冲读。P95 耗时越低越好。"
+                           TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
+                <TextBlock x:Name="TxtReportStatus" TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource PrimaryBrush}"/>
+            </StackPanel>
         </DockPanel>
     </Grid>
 </Window>

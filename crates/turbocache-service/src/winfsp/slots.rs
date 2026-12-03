@@ -503,6 +503,10 @@ impl VirtualFileSpaceBackend {
         reg.by_id.get(id).map(|e| e.file_size)
     }
 
+    pub fn logical_file_size(&self, slot_id: u32) -> Option<u64> {
+        self.registry.read().unwrap().by_id.get(&slot_id).map(|e| e.file_size)
+    }
+
     pub fn register_write_handle(&self, slot_id: u32, file: Arc<File>) {
         self.write_pool.lock().unwrap().insert_existing(slot_id, file);
     }
@@ -782,6 +786,10 @@ impl VirtualFileSpaceBackend {
         let res = (meta.file_size(), meta.last_write_time());
         drop(handle);
         Some(res)
+    }
+
+    pub fn release_write_handle(&self, slot_id: u32) {
+        self.write_pool.lock().unwrap().evict_slot(slot_id);
     }
 
     pub fn release_all_handles(&self) {

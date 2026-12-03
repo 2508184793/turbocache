@@ -96,6 +96,7 @@ struct OpenHandle {
     slot_id: AtomicU64,
     file_size: AtomicU64,
     wrote_any: AtomicBool,
+    new_write_only: AtomicBool,
     delete_on_close: AtomicBool,
     dir_buf: Mutex<*mut c_void>,
     write_handle: Mutex<Option<File>>,
@@ -352,6 +353,7 @@ unsafe extern "system" fn cb_open(
         slot_id: AtomicU64::new(slot_id),
         file_size: AtomicU64::new(logical_size),
         wrote_any: AtomicBool::new(false),
+        new_write_only: AtomicBool::new(false),
         delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
         dir_buf: Mutex::new(null_mut()),
         write_handle: Mutex::new(None),
@@ -430,6 +432,7 @@ unsafe extern "system" fn cb_create(
         slot_id: AtomicU64::new(slot_id),
         file_size: AtomicU64::new(0),
         wrote_any: AtomicBool::new(false),
+        new_write_only: AtomicBool::new(!is_dir),
         delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
         dir_buf: Mutex::new(null_mut()),
         write_handle: Mutex::new(None),
@@ -448,16 +451,22 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
             // 直写模式下文件关闭时直接从写句柄取最新 size/mtime 再释放，减少小文件批量写入的额外路径查盘
             if !handle.is_dir && !st.engine.is_defer_write_enabled() {
                 let slot_id = handle.slot_id.load(Ordering::Relaxed) as u32;
-                let meta_pair = st
-                    .backend
-                    .release_write_handle_with_meta(slot_id)
-                    .or_else(|| {
-                        fs::metadata(&handle.full_path)
-                            .ok()
-                            .map(|m| (m.file_size(), m.last_write_time()))
-                    });
-                if let Some((sz, mtime)) = meta_pair {
-                    st.backend.update_slot_size(slot_id, sz, Some(mtime), true);
+                if handle.new_write_only.load(Ordering::Relaxed) {
+                    // Writes already updated the length. The next open will
+                    // validate the fingerprint against fresh source metadata.
+                    st.backend.release_write_handle(slot_id);
+                } else {
+                    let meta_pair = st
+                        .backend
+                        .release_write_handle_with_meta(slot_id)
+                        .or_else(|| {
+                            fs::metadata(&handle.full_path)
+                                .ok()
+                                .map(|m| (m.file_size(), m.last_write_time()))
+                        });
+                    if let Some((sz, mtime)) = meta_pair {
+                        st.backend.update_slot_size(slot_id, sz, Some(mtime), true);
+                    }
                 }
             }
         }
@@ -512,6 +521,7 @@ unsafe extern "system" fn cb_read(
         return STATUS_SUCCESS;
     }
     let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
+    h.new_write_only.store(false, Ordering::Relaxed);
     let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
     let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, offset);
     match st.engine.read_with_breakdown(voff, slice) {
@@ -549,7 +559,6 @@ unsafe extern "system" fn cb_write(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-    let source_key = st.slot_key(&h.rel_key_lower);
     let slice = if length == 0 {
         &[][..]
     } else {
@@ -560,7 +569,7 @@ unsafe extern "system" fn cb_write(
         || {
             let cur_size = st
                 .backend
-                .logical_size_by_rel(&source_key)
+                .logical_file_size(slot_id)
                 .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed));
             h.file_size.store(cur_size, Ordering::Relaxed);
             let actual_off = if write_to_eof != 0 { cur_size } else { offset };

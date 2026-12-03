@@ -286,11 +286,15 @@ namespace TurboCache.Wpf.Models
         public double direct_value { get; set; }
         public double cached_value { get; set; }
         public double speedup_factor { get; set; }
+        public bool lower_is_better { get; set; }
 
         public string CategoryDisplay => string.IsNullOrEmpty(category) ? "单文件" : category;
-        public string DirectDisplay => $"{direct_value:F2} {unit}";
-        public string CachedDisplay => $"{cached_value:F2} {unit}";
+        public string DirectDisplay => FormatValue(direct_value);
+        public string CachedDisplay => FormatValue(cached_value);
         public string SpeedupDisplay => $"{speedup_factor:F2}x";
+        public string SpeedupHint => lower_is_better ? "耗时越低越好，倍率＝直通耗时 ÷ 加速耗时" : "数值越高越好，倍率＝加速路径 ÷ 直通路径";
+
+        private string FormatValue(double value) => lower_is_better ? $"{value:F3} {unit}" : $"{value:F2} {unit}";
 
         public string CategoryBgHex => CategoryDisplay == "多文件" ? "#E6F6F2"
             : CategoryDisplay == "并发混合" ? "#F3ECFA"
