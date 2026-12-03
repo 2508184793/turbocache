@@ -428,6 +428,16 @@ fn route(
                         Err(error) => (400, json!({ "error": error })),
                     };
                 }
+                if action == Some("clear") {
+                    let force = serde_json::from_str::<serde_json::Value>(body)
+                        .ok()
+                        .and_then(|v| v.get("force").and_then(|f| f.as_bool()))
+                        .unwrap_or(false);
+                    return match state.clear_task_cache(id, force) {
+                        Ok(()) => (200, json!({ "ok": true })),
+                        Err(error) => (400, json!({ "error": error })),
+                    };
+                }
                 let hint = if is_offline {
                     "任务未连接原卷，请先在任务中重试恢复"
                 } else if is_detached {
@@ -452,7 +462,13 @@ fn route(
                 let Ok(req) = serde_json::from_str::<crate::benchmark::task::TaskBenchmarkRequest>(body) else {
                     return (400, json!({ "error": "跑分参数无效" }));
                 };
-                return match state.benchmark_task(id, req.data_size_mb, req.volume_letter.as_deref()) {
+                return match state.benchmark_task(
+                    id,
+                    req.data_size_mb,
+                    req.volume_letter.as_deref(),
+                    req.suite,
+                    req.multi_file_count,
+                ) {
                     Ok(report) => (200, json!(report)),
                     Err(error) => (400, json!({ "error": error })),
                 };
@@ -503,13 +519,13 @@ fn route(
                 };
             }
             ("POST", Some("clear")) => {
-                let eng = state.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine));
-                let Some(eng) = eng else {
-                    return (404, json!({ "error": "任务不存在" }));
-                };
-                return match eng.clear_cache() {
+                let force = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("force").and_then(|f| f.as_bool()))
+                    .unwrap_or(false);
+                return match state.clear_task_cache(id, force) {
                     Ok(()) => (200, json!({ "ok": true })),
-                    Err(e) => (500, json!({ "error": e.to_string() })),
+                    Err(e) => (400, json!({ "error": e })),
                 };
             }
             ("POST", Some("reset")) => {
@@ -590,6 +606,117 @@ mod tests {
             ),
         );
         assert!(r4.starts_with("HTTP/1.1 200 OK"));
+
+        server.join().unwrap();
+        state.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_api_offline_clear_force_and_shared_auto_l2_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache_api_e2e_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(AppState::init(dir.join("state")));
+        let token = Arc::new(init_auth_token(&dir.join("state")));
+        let sf = Arc::new(AtomicBool::new(false));
+        let pool_path = dir.join("api_pool.tcl2");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let st = Arc::clone(&state);
+        let tok = Arc::clone(&token);
+        let sf_bg = Arc::clone(&sf);
+        let server = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let (stream, _) = listener.accept().unwrap();
+                handle_connection(stream, Arc::clone(&st), Arc::clone(&sf_bg), Arc::clone(&tok));
+            }
+        });
+
+        let send_json = |method: &str, path: &str, body: &str| -> String {
+            send_raw(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TurboCache-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // 1. 创建共享 L2 池 (20 MiB)
+        let pool_body = json!({
+            "name": "ApiPool",
+            "path": pool_path.to_string_lossy(),
+            "size_mb": 20,
+            "shared": true
+        })
+        .to_string();
+        let r_l2 = send_json("POST", "/api/l2", &pool_body);
+        assert!(r_l2.starts_with("HTTP/1.1 201"), "unexpected: {r_l2}");
+
+        // 2. 创建离线原盘自动分配任务（l2_size_mb=0, l2_auto_size=true -> 自动获得 20 MiB）
+        let unused_letter = ('M'..='Z')
+            .rev()
+            .map(|c| format!("{c}:"))
+            .find(|l| !std::path::Path::new(&format!("{l}\\")).exists())
+            .expect("at least one unused drive letter");
+        let task_cfg = json!({
+            "id": "api-offline",
+            "name": "离线自动任务",
+            "target": { "WindowsVolume": { "volume_letter": unused_letter } },
+            "block_size": "Kb64",
+            "strategy": "ReadWrite",
+            "l1_size_mb": 0,
+            "l2_enabled": true,
+            "l2_storage_path": pool_path.to_string_lossy(),
+            "l2_size_mb": 0,
+            "l2_auto_size": true,
+            "l2_gather_interval": "Fast",
+            "l2_trim_enabled": true,
+            "defer_write": {
+                "enabled": false, "latency_secs": 10, "mode": "Intelligent",
+                "ignore_busy": false, "free_cache_on_written": false,
+                "flush_on_sleep": true, "skip_flush_on_shutdown": false
+            },
+            "prefetch": { "prefetch_last_cache": false, "lock_cache_content": false }
+        });
+        let r_create = send_json("POST", "/api/tasks", &task_cfg.to_string());
+        assert!(r_create.starts_with("HTTP/1.1 201"), "unexpected: {r_create}");
+        assert!(r_create.contains("\"l2_size_mb\":20"));
+        assert!(r_create.contains("\"l2_auto_size\":true"));
+
+        // 3. 写入非空 .dirty.wal -> 普通清空 (400) 与离线编辑 (400) 均被拦截
+        let child = turbocache_core::l2::L2SsdCache::task_storage_path(&pool_path, "api-offline");
+        let mut wal_os = child.as_os_str().to_os_string();
+        wal_os.push(".dirty.wal");
+        let wal_path = PathBuf::from(wal_os);
+        std::fs::write(&wal_path, b"pending-wal").unwrap();
+
+        let r_clear_deny = send_json("POST", "/api/tasks/api-offline/clear", "");
+        assert!(r_clear_deny.starts_with("HTTP/1.1 400"), "unexpected: {r_clear_deny}");
+
+        let mut edited_cfg = task_cfg.clone();
+        edited_cfg["name"] = json!("修改后名称");
+        let r_edit_deny = send_json("PUT", "/api/tasks/api-offline", &edited_cfg.to_string());
+        assert!(r_edit_deny.starts_with("HTTP/1.1 400"), "unexpected: {r_edit_deny}");
+
+        // 4. force=true 强制清空 -> HTTP 200，且立即解锁编辑与删除！
+        let r_clear_force = send_json("POST", "/api/tasks/api-offline/clear", r#"{"force":true}"#);
+        assert!(r_clear_force.starts_with("HTTP/1.1 200"), "unexpected: {r_clear_force}");
+        assert!(!wal_path.exists());
+
+        let r_edit_ok = send_json("PUT", "/api/tasks/api-offline", &edited_cfg.to_string());
+        assert!(r_edit_ok.starts_with("HTTP/1.1 200"), "unexpected: {r_edit_ok}");
+        assert!(r_edit_ok.contains("修改后名称"));
+
+        let r_del_ok = send_json("DELETE", "/api/tasks/api-offline", "");
+        assert!(r_del_ok.starts_with("HTTP/1.1 200"), "unexpected: {r_del_ok}");
 
         server.join().unwrap();
         state.shutdown_all();

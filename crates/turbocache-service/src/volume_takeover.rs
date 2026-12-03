@@ -52,6 +52,12 @@ mod imp {
             lpszVolumeName: *mut u16,
             cchBufferLength: u32,
         ) -> i32;
+        fn GetVolumePathNamesForVolumeNameW(
+            lpszVolumeName: *const u16,
+            lpszVolumePathNames: *mut u16,
+            cchBufferLength: u32,
+            lpcchReturnLength: *mut u32,
+        ) -> i32;
         fn GetVolumeInformationW(
             lpRootPathName: *const u16,
             lpVolumeNameBuffer: *mut u16,
@@ -251,6 +257,62 @@ mod imp {
         }
     }
 
+    pub fn query_volume_mount_points(volume_guid: &str) -> Vec<String> {
+        let wide_guid = to_wide_z(volume_guid);
+        let mut buf = vec![0u16; 1024];
+        let mut ret_len: u32 = 0;
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                wide_guid.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 {
+            if unsafe { GetLastError() } == 234 && ret_len > buf.len() as u32 {
+                buf.resize(ret_len as usize + 2, 0);
+                let ok2 = unsafe {
+                    GetVolumePathNamesForVolumeNameW(
+                        wide_guid.as_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut ret_len,
+                    )
+                };
+                if ok2 == 0 {
+                    return Vec::new();
+                }
+            } else {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let limit = (ret_len as usize).min(buf.len());
+        while start < limit {
+            let Some(rel_end) = buf[start..limit].iter().position(|&c| c == 0) else {
+                break;
+            };
+            if rel_end == 0 {
+                break;
+            }
+            let s = OsString::from_wide(&buf[start..start + rel_end])
+                .to_string_lossy()
+                .into_owned();
+            if !s.is_empty() {
+                out.push(s);
+            }
+            start += rel_end + 1;
+        }
+        out
+    }
+
+    fn is_drive_letter_root(path: &str) -> bool {
+        let b = path.as_bytes();
+        b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    }
+
     pub fn is_volume_guid_online(volume_guid: &str) -> bool {
         query_volume_space(volume_guid).is_some()
     }
@@ -266,6 +328,10 @@ mod imp {
 
     #[derive(Debug, Deserialize, Serialize)]
     struct DeviceBinding {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_letter: Option<String>,
         guid: String,
         serial: u32,
         #[serde(default)]
@@ -282,8 +348,12 @@ mod imp {
         }
     }
 
+    fn encode_task_id(task_id: &str) -> String {
+        task_id.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     fn device_binding_path(data_dir: &Path, task_id: &str, role: &str) -> PathBuf {
-        let encoded: String = task_id.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        let encoded = encode_task_id(task_id);
         let role = role.trim_end_matches(':');
         data_dir.join("device-bindings").join(format!("{encoded}-{role}.json"))
     }
@@ -298,9 +368,14 @@ mod imp {
 
     fn remember_binding(path: &Path, binding: &DeviceBinding) -> Result<(), String> {
         let result = (|| -> io::Result<()> {
-            let bytes = serde_json::to_vec(binding)?;
-            std::fs::create_dir_all(path.parent().expect("binding directory"))?;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            let bytes = serde_json::to_vec_pretty(binding)?;
+            let parent = path.parent().expect("binding directory");
+            std::fs::create_dir_all(parent)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
             file.write_all(&bytes)?;
             file.sync_all()
         })();
@@ -313,7 +388,23 @@ mod imp {
         if binding.matches(guid, serial) {
             Ok(())
         } else {
-            Err(format!("{letter} 当前对应另一块磁盘或已重新格式化，请插回原盘；新盘请另建任务"))
+            let where_hint = if binding.online() {
+                let cur_mounts: Vec<String> = query_volume_mount_points(&binding.guid)
+                    .into_iter()
+                    .filter(|m| is_drive_letter_root(m))
+                    .map(|m| m.trim_end_matches('\\').to_string())
+                    .collect();
+                if cur_mounts.is_empty() {
+                    "（原盘当前在线但未分配盘符）".to_string()
+                } else {
+                    format!("（原盘当前位于 {}）", cur_mounts.join("、"))
+                }
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "{letter} 当前对应另一块磁盘或已重新格式化{where_hint}，请先腾出 {letter} 或插回原盘；新盘请另建任务"
+            ))
         }
     }
 
@@ -356,7 +447,11 @@ mod imp {
         let guid = name[..end].to_owned();
         let (_, serial, _) = query_volume_info_checked(&guid).ok_or("无法取得目录所在卷的序列号")?;
         let binding = DeviceBinding {
-            serial, guid, directory: Some(directory.clone()),
+            task_id: Some(task_id.to_string()),
+            drive_letter: None,
+            serial,
+            guid,
+            directory: Some(directory.clone()),
         };
         remember_binding(&binding_path, &binding)?;
         Ok((directory, Some(binding.guid)))
@@ -396,18 +491,20 @@ mod imp {
         let Ok(expected) = load_device_binding(&device_binding_path(data_dir, task_id, &colon)) else {
             return false;
         };
-        let prior = find_journal_by_drive(data_dir, &colon);
+        let prior = find_journal_for_task(data_dir, task_id, &colon);
         if let Ok(guid) = query_volume_guid(&root) {
             let Some((_, serial, _)) = query_volume_info_checked(&root) else { return false; };
             return expected.as_ref().map_or_else(
-                || prior.as_ref().map_or(true, |rec| rec.task_id == task_id
-                    && rec.volume_guid.eq_ignore_ascii_case(&guid) && rec.volume_serial == serial),
+                || prior.as_ref().map_or(true, |rec| rec.volume_guid.eq_ignore_ascii_case(&guid) && rec.volume_serial == serial),
                 |pin| pin.matches(&guid, serial),
             );
         }
-        prior.is_some_and(|rec| rec.task_id == task_id
-            && is_volume_identity_online(&rec.volume_guid, rec.volume_serial)
-            && expected.as_ref().map_or(true, |pin| pin.matches(&rec.volume_guid, rec.volume_serial)))
+        // 目标盘符当前未挂载（例如热拔插后无盘符，或被 Windows 临时分配了其他盘符）：
+        // 优先用该任务绑定的 Volume GUID + Serial 判定原盘是否已在线，不再只依赖 takeover_journal！
+        if let Some(pin) = expected.as_ref() {
+            return pin.online();
+        }
+        prior.is_some_and(|rec| is_volume_identity_online(&rec.volume_guid, rec.volume_serial))
     }
 
     pub fn verify_native_volume(data_dir: &Path, task_id: &str, drive_letter: &str) -> Result<(), String> {
@@ -418,12 +515,18 @@ mod imp {
         if let Some(pin) = load_device_binding(&path).map_err(|e| e.to_string())? {
             require_binding_matches(&pin, &guid, serial, &letter)
         } else {
-            if let Some(prior) = find_journal_by_drive(data_dir, &letter) {
-                if prior.task_id != task_id || !prior.volume_guid.eq_ignore_ascii_case(&guid) || prior.volume_serial != serial {
+            if let Some(prior) = find_journal_for_task(data_dir, task_id, &letter) {
+                if !prior.volume_guid.eq_ignore_ascii_case(&guid) || prior.volume_serial != serial {
                     return Err("当前卷与接管记录不符，请插回原盘".into());
                 }
             }
-            remember_binding(&path, &DeviceBinding { guid, serial, directory: None })
+            remember_binding(&path, &DeviceBinding {
+                task_id: Some(task_id.to_string()),
+                drive_letter: Some(letter),
+                guid,
+                serial,
+                directory: None,
+            })
         }
     }
 
@@ -493,29 +596,97 @@ mod imp {
     fn upsert_journal(data_dir: &Path, rec: &TakeoverRecord) -> Result<(), String> {
         let _g = JOURNAL_LOCK.lock().unwrap();
         let mut j = load_journal_locked(data_dir);
-        j.records
-            .retain(|r| !r.drive_letter.eq_ignore_ascii_case(&rec.drive_letter));
+        j.records.retain(|r| {
+            !(r.task_id == rec.task_id && r.drive_letter.eq_ignore_ascii_case(&rec.drive_letter))
+                && !r.volume_guid.eq_ignore_ascii_case(&rec.volume_guid)
+        });
         j.records.push(rec.clone());
         save_journal_locked(data_dir, &j)
     }
 
-    fn remove_journal_by_drive(data_dir: &Path, drive_letter: &str) {
+    fn remove_journal_for_task(data_dir: &Path, task_id: &str, drive_letter: &str) {
         let _g = JOURNAL_LOCK.lock().unwrap();
         let mut j = load_journal_locked(data_dir);
         let before = j.records.len();
-        j.records
-            .retain(|r| !r.drive_letter.eq_ignore_ascii_case(drive_letter));
+        j.records.retain(|r| {
+            !(r.task_id == task_id && r.drive_letter.eq_ignore_ascii_case(drive_letter))
+        });
         if j.records.len() != before {
             let _ = save_journal_locked(data_dir, &j);
         }
     }
 
-    fn find_journal_by_drive(data_dir: &Path, drive_letter: &str) -> Option<TakeoverRecord> {
+    fn find_journal_for_task(data_dir: &Path, task_id: &str, drive_letter: &str) -> Option<TakeoverRecord> {
         let _g = JOURNAL_LOCK.lock().unwrap();
         let j = load_journal_locked(data_dir);
-        j.records
-            .into_iter()
-            .find(|r| r.drive_letter.eq_ignore_ascii_case(drive_letter))
+        j.records.into_iter().find(|r| {
+            r.task_id == task_id && r.drive_letter.eq_ignore_ascii_case(drive_letter)
+        })
+    }
+
+    const ORPHAN_TASK_ID: &str = "__deleted__";
+
+    /// 删除任务时清理该任务归属的设备身份绑定，并仅在确认原盘符已存在或成功还原后才移除接管恢复日志；
+    /// 若原盘离线或目标盘符暂时被占用导致未能还原，则将记录转为孤儿恢复项保留在日志中，供后续重插或重启自动恢复！
+    pub fn cleanup_task_identity(data_dir: &Path, task_id: &str) {
+        let task_records: Vec<TakeoverRecord> = {
+            let _g = JOURNAL_LOCK.lock().unwrap();
+            load_journal_locked(data_dir)
+                .records
+                .into_iter()
+                .filter(|r| r.task_id == task_id)
+                .collect()
+        };
+
+        let mut resolved_guids: Vec<String> = Vec::new();
+        for rec in &task_records {
+            if !is_volume_guid_online(&rec.volume_guid) {
+                continue;
+            }
+            let already_has_letter = query_volume_mount_points(&rec.volume_guid)
+                .iter()
+                .any(|m| is_drive_letter_root(m));
+            if already_has_letter || restore_drive_mount_point(&rec.drive_letter, &rec.volume_guid).is_ok() {
+                resolved_guids.push(rec.volume_guid.clone());
+            }
+        }
+
+        if !task_records.is_empty() {
+            let _g = JOURNAL_LOCK.lock().unwrap();
+            let mut j = load_journal_locked(data_dir);
+            let mut changed = false;
+            j.records.retain_mut(|rec| {
+                if rec.task_id != task_id {
+                    return true;
+                }
+                changed = true;
+                if resolved_guids
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&rec.volume_guid))
+                {
+                    false
+                } else {
+                    // 未能立即还原：保留记录但剥离原任务 ID，避免阻挡后续同盘符新任务，同时保留自动自愈能力
+                    rec.task_id = ORPHAN_TASK_ID.to_string();
+                    true
+                }
+            });
+            if changed {
+                let _ = save_journal_locked(data_dir, &j);
+            }
+        }
+
+        let binding_dir = data_dir.join("device-bindings");
+        let prefix = format!("{}-", encode_task_id(task_id));
+        if let Ok(entries) = std::fs::read_dir(&binding_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(&prefix) && name.ends_with(".json") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
     }
 
     /// 仅校验硬性安全规则（不需要管理员权限即可提前拦截非法目标，例如系统盘或与 L2 同盘）
@@ -611,6 +782,51 @@ mod imp {
         ))
     }
 
+    /// 先校验全部临时盘符，通过后执行 `on_validated`（写入恢复日志），再逐个解绑；
+    /// 若中途解绑失败，则按逆序挂回已解绑的盘符，并返回 `(错误消息, 是否已全部回滚)`。
+    fn detach_temp_roots_with<V, B, D, R>(
+        temp_roots: &[String],
+        mut validate: V,
+        on_validated: B,
+        mut detach: D,
+        mut restore: R,
+    ) -> Result<Vec<String>, (String, bool)>
+    where
+        V: FnMut(&str) -> Result<(), String>,
+        B: FnOnce() -> Result<(), String>,
+        D: FnMut(&str) -> Result<(), String>,
+        R: FnMut(&str) -> Result<(), String>,
+    {
+        for temp_root in temp_roots {
+            let temp_colon = temp_root.trim_end_matches('\\');
+            if let Err(err) = validate(temp_colon) {
+                return Err((format!("原盘当前挂载在受保护盘符 {temp_colon}：{err}"), true));
+            }
+        }
+        if let Err(err) = on_validated() {
+            return Err((err, true));
+        }
+        let mut detached: Vec<String> = Vec::with_capacity(temp_roots.len());
+        for temp_root in temp_roots {
+            if let Err(err) = detach(temp_root) {
+                let mut all_restored = true;
+                for prev in detached.iter().rev() {
+                    let prev_colon = prev.trim_end_matches('\\');
+                    if let Err(restore_err) = restore(prev_colon) {
+                        all_restored = false;
+                        crate::log_util::log_info(&format!(
+                            "[Takeover] 临时盘符解绑失败后回滚 {} 失败：{}",
+                            prev_colon, restore_err
+                        ));
+                    }
+                }
+                return Err((err, all_restored));
+            }
+            detached.push(temp_root.clone());
+        }
+        Ok(detached)
+    }
+
     /// 进程持有该守卫期间，原盘符 `F:` 已从物理卷解绑，交由 WinFsp 接管；
     /// 释放守卫或调用 `restore_now()` 时自动把物理卷还原回 `F:`。
     pub struct VolumeTakeoverGuard {
@@ -629,7 +845,7 @@ mod imp {
             let (_ch, colon, root) = validate_takeover_target(drive_letter, data_dir, l2_path)?;
             let pin_path = device_binding_path(data_dir, task_id, &colon);
             let pinned = load_device_binding(&pin_path).map_err(|e| format!("无法读取原盘身份：{e}"))?;
-            let journal = find_journal_by_drive(data_dir, &colon);
+            let journal = find_journal_for_task(data_dir, task_id, &colon);
             if pinned.is_none() && journal.is_none() {
                 if let Some(path) = l2_path {
                     let child = turbocache_core::l2::L2SsdCache::task_storage_path(path, task_id);
@@ -644,7 +860,7 @@ mod imp {
                 }
             }
 
-            // 检查该盘符当前状态：正常物理卷 vs 上次断电/强杀残留
+            // 检查该盘符当前状态：正常物理卷 vs 上次断电/热拔插/安全弹出后按原卷 GUID 找回
             let wide_root = to_wide_z(&root);
             let dtype = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
 
@@ -661,19 +877,26 @@ mod imp {
                     }
                     let (volume_label, volume_serial, fs_name) = query_volume_info_checked(&root)
                         .ok_or_else(|| format!("无法读取 {colon} 的卷序列号"))?;
-                    if let Some(pin) = &pinned {
+                    let created_new_binding = if let Some(pin) = &pinned {
                         require_binding_matches(pin, &volume_guid, volume_serial, &colon)?;
+                        false
                     } else {
                         if let Some(saved) = &journal {
-                            if saved.task_id != task_id || !saved.volume_guid.eq_ignore_ascii_case(&volume_guid)
-                                || saved.volume_serial != volume_serial {
-                                return Err(format!("{colon} 与上次接管记录不一致，请先插回原盘"));
+                            if !saved.volume_guid.eq_ignore_ascii_case(&volume_guid)
+                                || saved.volume_serial != volume_serial
+                            {
+                                return Err(format!("{colon} 与该任务上次接管记录不一致，请先插回原盘"));
                             }
                         }
                         remember_binding(&pin_path, &DeviceBinding {
-                            guid: volume_guid.clone(), serial: volume_serial, directory: None,
+                            task_id: Some(task_id.to_string()),
+                            drive_letter: Some(colon.clone()),
+                            guid: volume_guid.clone(),
+                            serial: volume_serial,
+                            directory: None,
                         })?;
-                    }
+                        true
+                    };
                     let rec = TakeoverRecord {
                         task_id: task_id.to_string(),
                         drive_letter: colon.clone(),
@@ -685,7 +908,12 @@ mod imp {
                     };
 
                     // 先落盘日志，再释放盘符，确保任何时刻断电都可自愈
-                    upsert_journal(data_dir, &rec)?;
+                    if let Err(err) = upsert_journal(data_dir, &rec) {
+                        if created_new_binding {
+                            let _ = std::fs::remove_file(&pin_path);
+                        }
+                        return Err(err);
+                    }
 
                     let del_ok = unsafe { DeleteVolumeMountPointW(wide_root.as_ptr()) };
                     if del_ok == 0 {
@@ -693,7 +921,10 @@ mod imp {
                         crate::log_util::log_info(&format!(
                             "[Takeover] DeleteVolumeMountPointW({root}) 失败 err={err}"
                         ));
-                        remove_journal_by_drive(data_dir, &colon);
+                        remove_journal_for_task(data_dir, task_id, &colon);
+                        if created_new_binding {
+                            let _ = std::fs::remove_file(&pin_path);
+                        }
                         return Err(format!(
                             "释放原盘符 {colon} 失败（Win32 错误码 {err}，请确认已以管理员身份运行）"
                         ));
@@ -706,35 +937,99 @@ mod imp {
                     rec
                 }
                 Err(_) => {
-                    // 盘符当前不存在或已被上次异常退出残留解绑：尝试从接管日志自动自愈恢复
-                    let Some(saved) = journal else {
+                    // 目标盘符当前不存在（例如热拔插后无盘符、或被 Windows 临时分配了其他盘符）：
+                    // 优先用该任务绑定的 Volume GUID + Serial 直接找回原盘，其次再回退到该任务的接管日志！
+                    let (target_guid, expected_serial) = if let Some(pin) = &pinned {
+                        (pin.guid.clone(), pin.serial)
+                    } else if let Some(saved) = &journal {
+                        (saved.volume_guid.clone(), saved.volume_serial)
+                    } else {
                         return Err(format!(
                             "找不到分区 {colon}，请确认该硬盘已连接且盘符正确"
                         ));
                     };
-                    if saved.task_id != task_id {
-                        return Err(format!("{colon} 的接管记录属于其他任务"));
-                    }
-                    // 校验底层 Volume GUID 仍然在线可读
-                    if query_volume_space(&saved.volume_guid).is_none() {
+
+                    if query_volume_space(&target_guid).is_none() {
                         return Err(format!(
-                            "检测到上次接管记录，但物理卷 {} 当前未就绪，请检查硬盘连接",
-                            saved.volume_guid
+                            "找不到原盘 {colon}（原卷 {} 当前未连接或已拔出），请插回该硬盘后重试",
+                            target_guid
                         ));
                     }
-                    let (_, actual_serial, _) = query_volume_info_checked(&saved.volume_guid)
+                    let (volume_label, actual_serial, fs_name) = query_volume_info_checked(&target_guid)
                         .ok_or_else(|| format!("无法读取 {colon} 原卷的序列号"))?;
-                    if let Some(pin) = &pinned {
-                        require_binding_matches(pin, &saved.volume_guid, actual_serial, &colon)?;
-                    } else {
-                        if saved.volume_serial != actual_serial {
-                            return Err(format!("{colon} 原卷序列号已改变"));
-                        }
+                    if actual_serial != expected_serial {
+                        return Err(format!(
+                            "{colon} 原卷序列号已改变（可能已重新格式化），请新建任务"
+                        ));
+                    }
+                    if pinned.is_none() {
                         remember_binding(&pin_path, &DeviceBinding {
-                            guid: saved.volume_guid.clone(), serial: actual_serial, directory: None,
+                            task_id: Some(task_id.to_string()),
+                            drive_letter: Some(colon.clone()),
+                            guid: target_guid.clone(),
+                            serial: actual_serial,
+                            directory: None,
                         })?;
                     }
-                    saved
+
+                    let rec = TakeoverRecord {
+                        task_id: task_id.to_string(),
+                        drive_letter: colon.clone(),
+                        volume_guid: target_guid.clone(),
+                        volume_label,
+                        volume_serial: actual_serial,
+                        fs_name,
+                        created_at_sec: crate::state::now_unix_secs(),
+                    };
+
+                    // 如果重插后 Windows 给这块原卷临时分配了别的盘符（如 H:\），先校验全部临时盘符，
+                    // 通过后再写入恢复日志并逐个释放；若中途解绑失败，则按逆序挂回已解绑的盘符！
+                    let temp_roots: Vec<String> = query_volume_mount_points(&target_guid)
+                        .into_iter()
+                        .filter(|m| is_drive_letter_root(m) && !m.eq_ignore_ascii_case(&root))
+                        .collect();
+                    let had_journal = journal.is_some();
+                    let mut journal_written = false;
+                    let detached = match detach_temp_roots_with(
+                        &temp_roots,
+                        |temp_colon| validate_takeover_hard_rules(temp_colon, data_dir, l2_path).map(|_| ()),
+                        || {
+                            upsert_journal(data_dir, &rec)?;
+                            journal_written = true;
+                            Ok(())
+                        },
+                        |temp_root| {
+                            let temp_colon = temp_root.trim_end_matches('\\');
+                            let wide_temp = to_wide_z(temp_root);
+                            let del_ok = unsafe { DeleteVolumeMountPointW(wide_temp.as_ptr()) };
+                            if del_ok == 0 {
+                                let err = unsafe { GetLastError() };
+                                Err(format!(
+                                    "原盘当前被系统分配到了 {temp_colon}，释放该临时盘符失败（Win32 错误码 {err}）"
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |prev_colon| restore_drive_mount_point(prev_colon, &target_guid),
+                    ) {
+                        Ok(detached) => detached,
+                        Err((err, all_restored)) => {
+                            if journal_written && all_restored && !had_journal {
+                                remove_journal_for_task(data_dir, task_id, &colon);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    for temp_root in detached {
+                        let temp_colon = temp_root.trim_end_matches('\\');
+                        crate::log_util::log_info(&format!(
+                            "[Takeover] 原盘 guid={} 从临时盘符 {} 切回目标原盘符 {}",
+                            target_guid, temp_colon, colon
+                        ));
+                        notify_explorer_drive(&temp_root, false);
+                    }
+                    rec
                 }
             };
 
@@ -759,7 +1054,7 @@ mod imp {
             }
             let res = restore_drive_mount_point(&self.record.drive_letter, &self.record.volume_guid);
             if res.is_ok() {
-                remove_journal_by_drive(&self.data_dir, &self.record.drive_letter);
+                remove_journal_for_task(&self.data_dir, &self.record.task_id, &self.record.drive_letter);
                 self.restored = true;
             }
             res
@@ -779,7 +1074,7 @@ mod imp {
         }
     }
 
-    /// 启动时自动检测并还原孤立的接管记录（例如上次任务已删除或强制断电残留）
+    /// 启动或设备重插时自动检测并还原孤立的接管记录（例如已删除任务的离线盘重插，或上次断电残留）
     pub fn restore_orphan_records(data_dir: &Path, active_drives: &[String]) -> Vec<String> {
         let records = {
             let _g = JOURNAL_LOCK.lock().unwrap();
@@ -793,8 +1088,18 @@ mod imp {
             {
                 continue;
             }
+            if !is_volume_guid_online(&rec.volume_guid) {
+                continue;
+            }
+            let already_has_letter = query_volume_mount_points(&rec.volume_guid)
+                .iter()
+                .any(|m| is_drive_letter_root(m));
+            if already_has_letter {
+                remove_journal_for_task(data_dir, &rec.task_id, &rec.drive_letter);
+                continue;
+            }
             if restore_drive_mount_point(&rec.drive_letter, &rec.volume_guid).is_ok() {
-                remove_journal_by_drive(data_dir, &rec.drive_letter);
+                remove_journal_for_task(data_dir, &rec.task_id, &rec.drive_letter);
                 restored_drives.push(rec.drive_letter);
             }
         }
@@ -840,11 +1145,128 @@ mod imp {
                 ("reformatted", guid.as_str(), serial.wrapping_add(1)),
             ] {
                 remember_binding(&device_binding_path(&data, id, &letter), &DeviceBinding {
-                    guid: expected_guid.into(), serial: expected_serial, directory: None,
+                    task_id: Some(id.into()),
+                    drive_letter: Some(letter.clone()),
+                    guid: expected_guid.into(),
+                    serial: expected_serial,
+                    directory: None,
                 }).unwrap();
                 assert_eq!(is_drive_ready_for_takeover(&data, id, &letter), id == "matches");
                 assert_eq!(verify_native_volume(&data, id, &letter).is_ok(), id == "matches");
             }
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[test]
+        fn pinned_binding_recovers_without_journal_when_drive_letter_is_absent() {
+            let data = temporary_root();
+            let sys_letter = std::env::var("SystemDrive").unwrap();
+            let sys_root = format!("{sys_letter}\\");
+            let guid = query_volume_guid(&sys_root).unwrap();
+            let (_, serial, _) = query_volume_info_checked(&sys_root).unwrap();
+
+            // 找一个本机当前未挂载的空闲盘符，模拟原盘符已消失或系统给原盘分了新盘符的场景
+            let missing_letter = ('M'..='Z')
+                .rev()
+                .map(|c| format!("{c}:"))
+                .find(|l| query_volume_guid(&format!("{l}\\")).is_err())
+                .expect("at least one unused drive letter");
+
+            // 仅写入任务绑定（无 takeover_journal.json）：原盘 GUID 在线时必须判定可接管恢复
+            remember_binding(&device_binding_path(&data, "task-pin", &missing_letter), &DeviceBinding {
+                task_id: Some("task-pin".into()),
+                drive_letter: Some(missing_letter.clone()),
+                guid: guid.clone(),
+                serial,
+                directory: None,
+            }).unwrap();
+            assert!(is_drive_ready_for_takeover(&data, "task-pin", &missing_letter));
+
+            // 序列号不匹配（模拟已格式化）时必须拒绝
+            remember_binding(&device_binding_path(&data, "task-bad-serial", &missing_letter), &DeviceBinding {
+                task_id: Some("task-bad-serial".into()),
+                drive_letter: Some(missing_letter.clone()),
+                guid,
+                serial: serial.wrapping_add(1),
+                directory: None,
+            }).unwrap();
+            assert!(!is_drive_ready_for_takeover(&data, "task-bad-serial", &missing_letter));
+
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[test]
+        fn journal_and_bindings_are_task_scoped_and_cleanup_removes_only_target_task() {
+            let data = temporary_root();
+            let guid_a = r"\\?\Volume{11111111-1111-1111-1111-111111111111}\";
+            let guid_b = r"\\?\Volume{22222222-2222-2222-2222-222222222222}\";
+
+            remember_binding(&device_binding_path(&data, "task-a", "Q:"), &DeviceBinding {
+                task_id: Some("task-a".into()),
+                drive_letter: Some("Q:".into()),
+                guid: guid_a.into(),
+                serial: 0xAAAA,
+                directory: None,
+            }).unwrap();
+            remember_binding(&device_binding_path(&data, "task-b", "Q:"), &DeviceBinding {
+                task_id: Some("task-b".into()),
+                drive_letter: Some("Q:".into()),
+                guid: guid_b.into(),
+                serial: 0xBBBB,
+                directory: None,
+            }).unwrap();
+
+            upsert_journal(&data, &TakeoverRecord {
+                task_id: "task-a".into(),
+                drive_letter: "Q:".into(),
+                volume_guid: guid_a.into(),
+                volume_label: "DiskA".into(),
+                volume_serial: 0xAAAA,
+                fs_name: "NTFS".into(),
+                created_at_sec: 1,
+            }).unwrap();
+            upsert_journal(&data, &TakeoverRecord {
+                task_id: "task-b".into(),
+                drive_letter: "Q:".into(),
+                volume_guid: guid_b.into(),
+                volume_serial: 0xBBBB,
+                volume_label: "DiskB".into(),
+                fs_name: "NTFS".into(),
+                created_at_sec: 2,
+            }).unwrap();
+
+            // 两个任务各自独立查找自己的记录，互不覆盖
+            assert_eq!(find_journal_for_task(&data, "task-a", "Q:").unwrap().volume_serial, 0xAAAA);
+            assert_eq!(find_journal_for_task(&data, "task-b", "Q:").unwrap().volume_serial, 0xBBBB);
+
+            // 删除离线任务 task-a：清理其绑定且剥离 task-a 归属，但保留孤儿恢复记录供原盘重插后还原盘符，且不影响 task-b
+            cleanup_task_identity(&data, "task-a");
+            assert!(find_journal_for_task(&data, "task-a", "Q:").is_none());
+            assert!(load_device_binding(&device_binding_path(&data, "task-a", "Q:")).unwrap().is_none());
+            assert_eq!(
+                find_journal_for_task(&data, ORPHAN_TASK_ID, "Q:").unwrap().volume_guid,
+                guid_a,
+                "离线任务删除时必须保留孤儿恢复记录以便原盘重插后自动还原盘符"
+            );
+            assert_eq!(find_journal_for_task(&data, "task-b", "Q:").unwrap().volume_serial, 0xBBBB);
+            assert_eq!(load_device_binding(&device_binding_path(&data, "task-b", "Q:")).unwrap().unwrap().serial, 0xBBBB);
+
+            // 若原卷在线且已有盘符，删除任务时确认已还原后才彻底移除该恢复记录
+            let sys_letter = std::env::var("SystemDrive").unwrap();
+            let sys_guid = query_volume_guid(&format!("{sys_letter}\\")).unwrap();
+            upsert_journal(&data, &TakeoverRecord {
+                task_id: "task-online".into(),
+                drive_letter: sys_letter.clone(),
+                volume_guid: sys_guid,
+                volume_label: "Sys".into(),
+                volume_serial: 1,
+                fs_name: "NTFS".into(),
+                created_at_sec: 3,
+            }).unwrap();
+            cleanup_task_identity(&data, "task-online");
+            assert!(find_journal_for_task(&data, "task-online", &sys_letter).is_none());
+            assert!(find_journal_for_task(&data, ORPHAN_TASK_ID, &sys_letter).is_none());
+
             std::fs::remove_dir_all(data).unwrap();
         }
 
@@ -866,15 +1288,72 @@ mod imp {
             assert_eq!(std::fs::read(reopened.join("sample")).unwrap(), b"original");
             std::fs::remove_dir_all(data).unwrap();
         }
+
+        #[test]
+        fn detach_temp_roots_validates_all_and_rolls_back_on_partial_failure() {
+            // 1. 第二个盘符校验失败时，不得写入日志也不得解绑第一个盘符
+            let roots = vec!["H:\\".to_string(), "C:\\".to_string()];
+            let mut journal_called = false;
+            let mut detached_log = Vec::new();
+            let err = detach_temp_roots_with(
+                &roots,
+                |colon| if colon == "C:" { Err("系统盘禁止接管".into()) } else { Ok(()) },
+                || {
+                    journal_called = true;
+                    Ok(())
+                },
+                |root| {
+                    detached_log.push(root.to_string());
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(err.0.contains("C:"));
+            assert!(err.1);
+            assert!(!journal_called);
+            assert!(detached_log.is_empty());
+
+            // 2. 三个盘符全部校验通过，解绑第三个失败时，按逆序挂回前两个
+            let roots = vec!["H:\\".to_string(), "I:\\".to_string(), "J:\\".to_string()];
+            let mut restored_order = Vec::new();
+            let err = detach_temp_roots_with(
+                &roots,
+                |_| Ok(()),
+                || Ok(()),
+                |root| if root == "J:\\" { Err("Win32 错误码 5".into()) } else { Ok(()) },
+                |colon| {
+                    restored_order.push(colon.to_string());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(err.0.contains("错误码 5"));
+            assert!(err.1);
+            assert_eq!(restored_order, vec!["I:".to_string(), "H:".to_string()]);
+
+            // 3. 回滚也失败时返回 all_restored = false，提醒调用方保留恢复日志
+            let roots = vec!["H:\\".to_string(), "I:\\".to_string()];
+            let err = detach_temp_roots_with(
+                &roots,
+                |_| Ok(()),
+                || Ok(()),
+                |root| if root == "I:\\" { Err("解绑失败".into()) } else { Ok(()) },
+                |_| Err("还原失败".into()),
+            )
+            .unwrap_err();
+            assert!(!err.1);
+        }
     }
 }
 
 #[cfg(windows)]
 pub use imp::{
-    bound_volume_guid, directory_source, directory_volume_guid, flush_volume, is_directory_volume_online,
-    is_drive_ready_for_takeover, is_elevated, is_volume_identity_online,
-    local_drive_of_path, query_taken_over_volume_info, restore_orphan_records,
-    validate_takeover_hard_rules, verify_native_volume, TakeoverRecord, VolumeTakeoverGuard,
+    bound_volume_guid, cleanup_task_identity, directory_source, directory_volume_guid,
+    flush_volume, is_directory_volume_online, is_drive_ready_for_takeover, is_elevated,
+    is_volume_identity_online, local_drive_of_path, query_taken_over_volume_info,
+    restore_orphan_records, validate_takeover_hard_rules, verify_native_volume, TakeoverRecord,
+    VolumeTakeoverGuard,
 };
 
 #[cfg(not(windows))]

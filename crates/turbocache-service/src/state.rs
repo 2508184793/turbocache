@@ -34,6 +34,10 @@ pub struct L2StorageVolume {
     pub used_by_task_ids: Vec<String>,
     #[serde(default)]
     pub allocated_mb: u64,
+    #[serde(default)]
+    pub auto_task_ids: Vec<String>,
+    #[serde(default)]
+    pub fixed_allocated_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +345,8 @@ impl AppState {
             shared: false,
             used_by_task_ids: Vec::new(),
             allocated_mb: 0,
+            auto_task_ids: Vec::new(),
+            fixed_allocated_mb: 0,
         });
     }
 
@@ -370,8 +376,20 @@ impl AppState {
             cfg.prefetch.snapshot_path =
                 Some(self.data_dir.join(format!("prefetch_{}.json", cfg.id)));
         }
-        self.check_l2_binding(&mut cfg, None, true)?;
-        self.create_task_internal(cfg, true)
+        cfg.validate()?;
+        if self.tasks.lock().unwrap().contains_key(&cfg.id) {
+            return Err(format!("任务 ID {} 已存在", cfg.id));
+        }
+        let target_pool = cfg.l2_storage_path.clone().filter(|_| cfg.l2_enabled);
+        self.prepare_shared_l2_for_task(&mut cfg, None)?;
+        let res = (|| {
+            self.check_l2_binding(&mut cfg, None, true)?;
+            self.create_task_internal(cfg, true)
+        })();
+        if res.is_err() {
+            self.rebalance_pool_if_shared(target_pool.as_deref());
+        }
+        res
     }
 
     fn validate_volume_targets(&self, cfg: &CacheTaskConfig, exclude: Option<&str>) -> Result<(), String> {
@@ -401,13 +419,13 @@ impl AppState {
 
     fn create_task_internal(&self, mut cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
         cfg.validate()?;
+        if self.tasks.lock().unwrap().contains_key(&cfg.id) {
+            return Err(format!("任务 ID {} 已存在", cfg.id));
+        }
         let volume_task = cfg.target.is_windows_volume();
         let binding = self.check_l2_binding(&mut cfg, None, volume_task && persist);
         if !volume_task {
             binding.as_ref().map_err(Clone::clone)?;
-        }
-        if self.tasks.lock().unwrap().contains_key(&cfg.id) {
-            return Err(format!("任务 ID {} 已存在", cfg.id));
         }
 
         // 方案 1：WindowsVolume 优先通过 WinFsp 原盘符无缝接管（免签名、保留原路径如 F:\，完整支持 L1+L2/延迟写）
@@ -995,6 +1013,11 @@ impl AppState {
                 id: String,
                 mount_drive: String,
             },
+            UncDir {
+                id: String,
+                source_dir: PathBuf,
+                mount_drive: String,
+            },
         }
 
         let active_probes: Vec<ActiveProbe> = {
@@ -1023,16 +1046,23 @@ impl AppState {
                         });
                     }
                     if !task.winfsp_mounts.is_empty() {
-                        if let TargetBackendConfig::DirectoryProxy { .. } =
+                        if let TargetBackendConfig::DirectoryProxy { source_dir, .. } =
                             task.engine.config().target
                         {
+                            let mount_drive = task
+                                .mounted_drive
+                                .clone()
+                                .unwrap_or_else(|| "加速盘".into());
                             if crate::volume_takeover::directory_volume_guid(&self.data_dir, id).is_some() {
                                 return Some(ActiveProbe::LocalDir {
                                     id: id.clone(),
-                                    mount_drive: task
-                                        .mounted_drive
-                                        .clone()
-                                        .unwrap_or_else(|| "加速盘".into()),
+                                    mount_drive,
+                                });
+                            } else if is_unc_path(&source_dir) {
+                                return Some(ActiveProbe::UncDir {
+                                    id: id.clone(),
+                                    source_dir,
+                                    mount_drive,
                                 });
                             }
                         }
@@ -1045,7 +1075,7 @@ impl AppState {
         let mut events = 0usize;
 
         for probe in active_probes {
-            let (task_id, missing_label) = match &probe {
+            let (task_id, missing_label, is_network_share) = match &probe {
                 ActiveProbe::Takeover { id, drives } => {
                     let missing: Vec<&str> = drives
                         .iter()
@@ -1065,7 +1095,7 @@ impl AppState {
                     if still_missing.is_empty() {
                         continue;
                     }
-                    (id.clone(), still_missing.join("、"))
+                    (id.clone(), still_missing.join("、"), false)
                 }
                 ActiveProbe::LocalDir {
                     id,
@@ -1078,7 +1108,17 @@ impl AppState {
                     if crate::volume_takeover::is_directory_volume_online(&self.data_dir, id) {
                         continue;
                     }
-                    (id.clone(), mount_drive.clone())
+                    (id.clone(), mount_drive.clone(), false)
+                }
+                ActiveProbe::UncDir {
+                    id,
+                    source_dir,
+                    mount_drive,
+                } => {
+                    if is_online_unc_dir_reachable(source_dir) {
+                        continue;
+                    }
+                    (id.clone(), mount_drive.clone(), true)
                 }
             };
 
@@ -1122,13 +1162,30 @@ impl AppState {
             if let Some(task) = tasks.get_mut(&task_id) {
                 let alert = if dirty_bytes > 0 {
                     let dirty_mb = dirty_bytes as f64 / 1_048_576.0;
-                    task.backend_mode = format!(
-                        "⚠ 硬件已拔出（{} 离线，{:.1} MB 脏数据等待重插恢复）",
-                        missing_label, dirty_mb
-                    );
+                    if is_network_share {
+                        task.backend_mode = format!(
+                            "⚠ 网络共享已断开（{} 离线，{:.1} MB 脏数据等待网络恢复）",
+                            missing_label, dirty_mb
+                        );
+                        format!(
+                            "警告：检测到网络共享 {} 在仍有 {:.1} MB 未落盘数据时断开！已自动卸载加速盘并暂存未写数据，网络恢复后将自动重连并继续刷盘！",
+                            missing_label, dirty_mb
+                        )
+                    } else {
+                        task.backend_mode = format!(
+                            "⚠ 硬件已拔出（{} 离线，{:.1} MB 脏数据等待重插恢复）",
+                            missing_label, dirty_mb
+                        );
+                        format!(
+                            "警告：检测到硬盘 {} 在仍有 {:.1} MB 未落盘数据时被拔出！已自动卸载加速盘并暂存未写数据，请尽快重新插回该硬盘以自动继续刷盘！",
+                            missing_label, dirty_mb
+                        )
+                    }
+                } else if is_network_share {
+                    task.backend_mode = format!("网络共享已断开（{} 离线，等待网络恢复）", missing_label);
                     format!(
-                        "警告：检测到硬盘 {} 在仍有 {:.1} MB 未落盘数据时被拔出！已自动卸载加速盘并暂存未写数据，请尽快重新插回该硬盘以自动继续刷盘！",
-                        missing_label, dirty_mb
+                        "检测到网络共享 {} 已断开，已自动卸载加速盘以避免无效读写；网络恢复后将自动重连。",
+                        missing_label
                     )
                 } else {
                     task.backend_mode = format!("硬件已拔出（{} 离线，等待重新插回）", missing_label);
@@ -1174,10 +1231,7 @@ impl AppState {
                         })
                 }
                 TargetBackendConfig::DirectoryProxy { source_dir, .. } => {
-                    crate::volume_takeover::is_directory_volume_online(&self.data_dir, &task_id)
-                        || (crate::volume_takeover::directory_volume_guid(&self.data_dir, &task_id).is_none()
-                            && crate::volume_takeover::local_drive_of_path(source_dir).is_some()
-                            && source_dir.is_dir())
+                    is_directory_proxy_ready(&self.data_dir, &task_id, source_dir)
                 }
                 TargetBackendConfig::FileImage { .. } => false,
             };
@@ -1187,6 +1241,31 @@ impl AppState {
                     events += 1;
                 }
             }
+        }
+
+        // 第三阶段：如果之前离线删除过任务（保留了孤儿恢复日志），原盘重插后顺带自动还原其原盘符！
+        let protected_drives: Vec<String> = {
+            let tasks = self.tasks.lock().unwrap();
+            tasks
+                .values()
+                .flat_map(|t| {
+                    let mut drives: Vec<String> = t
+                        .volume_takeovers
+                        .iter()
+                        .map(|g| g.record().drive_letter.clone())
+                        .collect();
+                    if t.device_offline {
+                        drives.extend(t.engine.config().target.volume_letters().iter().cloned());
+                    }
+                    drives
+                })
+                .collect()
+        };
+        let restored_orphans =
+            crate::volume_takeover::restore_orphan_records(&self.data_dir, &protected_drives);
+        for drv in restored_orphans {
+            crate::log_util::log_info(&format!("[Device] 已自动还原残留原盘符 {}", drv));
+            events += 1;
         }
 
         events
@@ -1221,6 +1300,8 @@ impl AppState {
         id: &str,
         size_mb: u64,
         volume_letter: Option<&str>,
+        suite: crate::benchmark::task::BenchmarkSuite,
+        multi_file_count: Option<usize>,
     ) -> Result<crate::benchmark::task::TaskBenchmarkReport, String> {
         let _change = self
             .config_change
@@ -1251,7 +1332,15 @@ impl AppState {
         if engine.metrics_snapshot().paused {
             return Err("请先恢复所选任务的缓存".into());
         }
-        crate::benchmark::task::run(&source, &mount, &engine, size_mb, local_volume)
+        crate::benchmark::task::run(
+            &source,
+            &mount,
+            &engine,
+            size_mb,
+            local_volume,
+            suite,
+            multi_file_count,
+        )
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
@@ -1301,16 +1390,105 @@ impl AppState {
         let cfg = task.engine.config();
         drop(task);
         drop(tasks);
+        #[cfg(windows)]
+        crate::volume_takeover::cleanup_task_identity(&self.data_dir, id);
         self.save_to_disk();
         res?;
-        release_l2_allocation(&cfg, None).map_err(|e| e.to_string())
+        release_l2_allocation(&cfg, None).map_err(|e| e.to_string())?;
+        self.rebalance_pool_if_shared(cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled));
+        Ok(())
+    }
+
+    pub fn clear_task_cache(&self, id: &str, force: bool) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
+        let (engine, cfg, unmounted, has_dirty, dirty_bytes) = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            if task.disconnect_failed {
+                return Err("断开未完成，请先处理断开重试后再清空缓存".into());
+            }
+            let cfg = task.engine.config();
+            let snap = task.engine.metrics_snapshot();
+            #[cfg(windows)]
+            let unmounted = task.device_offline
+                || task.safely_detached
+                || match &cfg.target {
+                    TargetBackendConfig::DirectoryProxy { .. } => task.winfsp_mounts.is_empty(),
+                    _ => cfg.target.is_windows_volume() && !task.is_winfsp_takeover_active(),
+                };
+            #[cfg(not(windows))]
+            let unmounted = task.device_offline || task.safely_detached;
+
+            let dirty_bytes = snap.l1_dirty_bytes.saturating_add(snap.l2_dirty_bytes);
+            let has_dirty = snap.l1_dirty_blocks > 0
+                || snap.l2_dirty_blocks > 0
+                || l2_has_pending_log(&cfg).map_err(|e| e.to_string())?;
+
+            if unmounted && has_dirty && !force {
+                return Err("原盘未连接且仍有待写数据，请确认放弃待写数据后再强制清空，或插回原盘完成恢复".into());
+            }
+            (Arc::clone(&task.engine), cfg, unmounted, has_dirty, dirty_bytes)
+        };
+
+        if unmounted && has_dirty && force {
+            engine.force_clear_cache().map_err(|e| e.to_string())?;
+        } else {
+            engine.clear_cache().map_err(|e| e.to_string())?;
+        }
+
+        // 离线/已断开任务可能持有 InactiveVolume 占位引擎（未打开 L2），同步清除磁盘上的 L2 索引（强制模式同时清除 .dirty.wal）
+        if unmounted {
+            if let Some(path) = cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled) {
+                let child = turbocache_core::l2::L2SsdCache::task_storage_path(path, &cfg.id);
+                let suffixes: &[&str] = if force {
+                    &[".dirty.wal", ".idx.bin", ".idx.json"]
+                } else {
+                    &[".idx.bin", ".idx.json"]
+                };
+                for suffix in suffixes {
+                    match std::fs::remove_file(pool_sidecar(&child, suffix)) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("清理离线 L2 缓存文件失败：{e}")),
+                    }
+                }
+            }
+            if has_dirty && force {
+                if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
+                    if task.device_offline {
+                        task.backend_mode = "等待原盘连接（已强制清空缓存与待写数据）".into();
+                        task.device_alert = None;
+                    }
+                }
+                crate::log_util::log_info(&format!(
+                    "[Device] 任务 {} 用户已强制清空离线缓存与待写数据（约 {:.1} MB）",
+                    id,
+                    dirty_bytes as f64 / 1_048_576.0
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn update_task(&self, id: &str, mut cfg: CacheTaskConfig) -> Result<CacheTaskConfig, String> {
         let _change = self.config_change.lock().unwrap();
-        let engine = self.tasks.lock().unwrap().get(id).map(|t| Arc::clone(&t.engine))
-            .ok_or_else(|| format!("任务 {} 不存在", id))?;
-        let old = engine.config();
+        let (engine, old) = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            if task.disconnect_failed {
+                return Err("断开未完成，请先处理断开重试后再编辑配置".into());
+            }
+            let old = task.engine.config();
+            let snap = task.engine.metrics_snapshot();
+            if task.device_offline
+                && (snap.l1_dirty_blocks > 0
+                    || snap.l2_dirty_blocks > 0
+                    || l2_has_pending_log(&old).map_err(|e| e.to_string())?)
+            {
+                return Err("原盘离线且仍有待写数据，请先插回原盘恢复后再编辑配置".into());
+            }
+            (Arc::clone(&task.engine), old)
+        };
         cfg.id = old.id.clone();
         #[cfg(windows)]
         if old.target.is_windows_volume() && cfg.target.is_windows_volume()
@@ -1321,8 +1499,16 @@ impl AppState {
         cfg.target = old.target.clone();
         #[cfg(windows)]
         self.validate_volume_targets(&cfg, Some(id))?;
-        self.check_l2_binding(&mut cfg, Some(&old), true)?;
-        engine.update_config(cfg).map_err(|e| e.to_string())?;
+        let target_pool = cfg.l2_storage_path.clone().filter(|_| cfg.l2_enabled);
+        self.prepare_shared_l2_for_task(&mut cfg, Some(&old))?;
+        let apply = (|| {
+            self.check_l2_binding(&mut cfg, Some(&old), true)?;
+            engine.update_config(cfg).map_err(|e| e.to_string())
+        })();
+        if let Err(err) = apply {
+            self.rebalance_pool_if_shared(target_pool.as_deref());
+            return Err(err);
+        }
         #[cfg(windows)]
         if old.target.is_windows_volume() {
             if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
@@ -1334,6 +1520,15 @@ impl AppState {
         let current = engine.config();
         self.save_to_disk();
         release_l2_allocation(&old, Some(&current)).map_err(|e| e.to_string())?;
+        // 如果任务离开了旧共享池，或缩小/切换了池内配额，自动把空出来的空间分给池内其他自动分配任务
+        let old_pool = old.l2_storage_path.as_deref().filter(|_| old.l2_enabled);
+        let cur_pool = current.l2_storage_path.as_deref().filter(|_| current.l2_enabled);
+        if let Some(p) = old_pool {
+            if cur_pool.map_or(true, |c| !same_path(p, c)) {
+                self.rebalance_pool_if_shared(Some(p));
+            }
+        }
+        self.rebalance_pool_if_shared(cur_pool);
         Ok(current)
     }
 
@@ -1356,7 +1551,6 @@ impl AppState {
         }
         cfg.validate()?;
         self.validate_volume_targets(&cfg, Some(id))?;
-        self.check_l2_binding(&mut cfg, Some(old), true)?;
         let current_engine = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or("任务不存在")?;
@@ -1365,7 +1559,17 @@ impl AppState {
             }
             Arc::clone(&task.engine)
         };
-        current_engine.pause().map_err(|e| format!("加入新盘前刷盘失败：{e}"))?;
+        let target_pool = cfg.l2_storage_path.clone().filter(|_| cfg.l2_enabled);
+        self.prepare_shared_l2_for_task(&mut cfg, Some(old))?;
+        let prep = (|| -> Result<(), String> {
+            self.check_l2_binding(&mut cfg, Some(old), true)?;
+            current_engine.pause().map_err(|e| format!("加入新盘前刷盘失败：{e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = prep {
+            self.rebalance_pool_if_shared(target_pool.as_deref());
+            return Err(err);
+        }
         {
             let mut tasks = self.tasks.lock().unwrap();
             let task = tasks.get_mut(id).ok_or("任务不存在")?;
@@ -1400,8 +1604,22 @@ impl AppState {
             }
         }
         self.save_to_disk();
-        let cfg = desired?;
+        let cfg = match desired {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.rebalance_pool_if_shared(target_pool.as_deref());
+                return Err(err);
+            }
+        };
         release_l2_allocation(old, Some(&cfg)).map_err(|e| e.to_string())?;
+        let old_pool = old.l2_storage_path.as_deref().filter(|_| old.l2_enabled);
+        let cur_pool = cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled);
+        if let Some(p) = old_pool {
+            if cur_pool.map_or(true, |c| !same_path(p, c)) {
+                self.rebalance_pool_if_shared(Some(p));
+            }
+        }
+        self.rebalance_pool_if_shared(cur_pool);
         Ok(cfg)
     }
 
@@ -1522,6 +1740,217 @@ impl AppState {
         Ok(total)
     }
 
+    fn shared_pool_size(&self, path: &Path) -> Option<(PathBuf, u64)> {
+        self.l2_storages
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|v| v.shared && same_path(&v.path, path))
+            .map(|v| (v.path.clone(), v.size_mb))
+    }
+
+    fn is_task_auto_flexible(task: &ManagedTask) -> bool {
+        let cfg = task.engine.config();
+        if !cfg.l2_enabled || !cfg.l2_auto_size || task.disconnect_failed {
+            return false;
+        }
+        #[cfg(windows)]
+        if task.is_kernel_native() {
+            return false;
+        }
+        if task.device_offline {
+            let snap = task.engine.metrics_snapshot();
+            if snap.l1_dirty_blocks > 0
+                || snap.l2_dirty_blocks > 0
+                || l2_has_pending_log(&cfg).unwrap_or(true)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 统计共享 L2 池中的自动分配任务列表与固定占用容量（MiB）
+    fn shared_pool_breakdown(&self, pool_path: &Path, exclude: Option<&str>) -> Result<(Vec<String>, u64), String> {
+        use turbocache_core::l2::L2SsdCache;
+        let mut auto_ids: Vec<String> = Vec::new();
+        let mut excluded_files: Vec<PathBuf> = Vec::new();
+        if let Some(ex) = exclude {
+            excluded_files.push(L2SsdCache::task_storage_path(pool_path, ex));
+        }
+
+        let mut fixed_pending_delta: u64 = 0;
+        {
+            let tasks = self.tasks.lock().unwrap();
+            for task in tasks.values() {
+                let cfg = task.engine.config();
+                if Some(cfg.id.as_str()) == exclude
+                    || !cfg.l2_enabled
+                    || !cfg.l2_storage_path.as_ref().is_some_and(|p| same_path(p, pool_path))
+                {
+                    continue;
+                }
+                if Self::is_task_auto_flexible(task) {
+                    auto_ids.push(cfg.id.clone());
+                    excluded_files.push(L2SsdCache::task_storage_path(pool_path, &cfg.id));
+                } else {
+                    let child = L2SsdCache::task_storage_path(pool_path, &cfg.id);
+                    let stored = std::fs::metadata(child)
+                        .map(|m| m.len().div_ceil(1_048_576))
+                        .unwrap_or(0);
+                    fixed_pending_delta =
+                        fixed_pending_delta.saturating_add(cfg.l2_size_mb.saturating_sub(stored));
+                }
+            }
+        }
+        auto_ids.sort();
+        let disk_fixed = pool_allocated_mb_excluding(pool_path, &excluded_files)
+            .map_err(|e| e.to_string())?;
+        Ok((auto_ids, disk_fixed.saturating_add(fixed_pending_delta)))
+    }
+
+    /// 在新增或更新任务前，校验并自动再平衡共享 L2 池中的自动分配任务容量
+    fn prepare_shared_l2_for_task(
+        &self,
+        cfg: &mut CacheTaskConfig,
+        previous: Option<&CacheTaskConfig>,
+    ) -> Result<(), String> {
+        if !cfg.l2_enabled {
+            cfg.l2_auto_size = false;
+            return Ok(());
+        }
+        let Some(path) = cfg.l2_storage_path.as_deref() else {
+            return Ok(());
+        };
+        let Some((pool_path, pool_size_mb)) = self.shared_pool_size(path) else {
+            // 独占 L2 卷不支持共享池自动均分
+            cfg.l2_auto_size = false;
+            return Ok(());
+        };
+        if !pool_path.is_dir() {
+            return Err("共享 L2 存储目录不存在".into());
+        }
+        let exclude = previous.map(|p| p.id.as_str()).or(Some(cfg.id.as_str()));
+        let assigned = self.rebalance_shared_pool_for_change(
+            &pool_path,
+            pool_size_mb,
+            Some((&cfg.id, cfg.l2_auto_size, cfg.l2_size_mb)),
+            exclude,
+        )?;
+        if cfg.l2_auto_size {
+            if let Some(mb) = assigned {
+                cfg.l2_size_mb = mb;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebalance_pool_if_shared(&self, path: Option<&Path>) {
+        let Some(p) = path else {
+            return;
+        };
+        let Some((pool_path, pool_size_mb)) = self.shared_pool_size(p) else {
+            return;
+        };
+        if self
+            .rebalance_shared_pool_for_change(&pool_path, pool_size_mb, None, None)
+            .is_ok()
+        {
+            self.save_to_disk();
+        }
+    }
+
+    fn rebalance_shared_pool_for_change(
+        &self,
+        pool_path: &Path,
+        pool_size_mb: u64,
+        incoming: Option<(&str, bool, u64)>,
+        exclude_id: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let (existing_auto_ids, mut fixed_mb) = self.shared_pool_breakdown(pool_path, exclude_id)?;
+        let mut all_auto_ids = existing_auto_ids.clone();
+        if let Some((inc_id, inc_auto, inc_mb)) = incoming {
+            if inc_auto {
+                if !all_auto_ids.iter().any(|x| x == inc_id) {
+                    all_auto_ids.push(inc_id.to_string());
+                }
+            } else {
+                fixed_mb = fixed_mb.saturating_add(inc_mb);
+            }
+        }
+        all_auto_ids.sort();
+
+        if fixed_mb > pool_size_mb {
+            let free = pool_size_mb.saturating_sub(fixed_mb.saturating_sub(incoming.map_or(0, |(_, a, m)| if a { 0 } else { m })));
+            return Err(format!("共享 L2 存储仅剩 {free} MiB 可用于固定分配"));
+        }
+        let elastic_mb = pool_size_mb - fixed_mb;
+        if all_auto_ids.is_empty() {
+            return Ok(incoming.map(|(_, _, mb)| mb));
+        }
+        let n = all_auto_ids.len() as u64;
+        if elastic_mb < n {
+            return Err(format!(
+                "共享 L2 剩余 {elastic_mb} MiB，不足以为 {n} 个自动分配任务各分配至少 1 MiB"
+            ));
+        }
+
+        let base = elastic_mb / n;
+        let rem = elastic_mb % n;
+        let mut targets: Vec<(String, u64)> = all_auto_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tid)| (tid, base + if (idx as u64) < rem { 1 } else { 0 }))
+            .collect();
+
+        let incoming_id = incoming.map(|(id, _, _)| id);
+        let incoming_share = incoming_id
+            .and_then(|iid| targets.iter().find(|(tid, _)| tid == iid).map(|(_, mb)| *mb));
+
+        // 取出需要调整的已有自动任务：先缩容、再扩容，保证磁盘占用峰值始终不超共享池总容量
+        let mut updates: Vec<(String, Arc<CacheEngine>, CacheTaskConfig, u64)> = Vec::new();
+        {
+            let tasks = self.tasks.lock().unwrap();
+            for (tid, new_mb) in targets.drain(..) {
+                if Some(tid.as_str()) == incoming_id {
+                    continue;
+                }
+                if let Some(task) = tasks.get(&tid) {
+                    let cur_cfg = task.engine.config();
+                    if cur_cfg.l2_size_mb != new_mb {
+                        updates.push((tid, Arc::clone(&task.engine), cur_cfg, new_mb));
+                    }
+                }
+            }
+        }
+        updates.sort_by_key(|(_, _, old_cfg, new_mb)| if *new_mb < old_cfg.l2_size_mb { 0u8 } else { 1u8 });
+
+        let mut applied: Vec<(Arc<CacheEngine>, CacheTaskConfig, CacheTaskConfig)> = Vec::new();
+        for (_tid, engine, old_cfg, new_mb) in updates {
+            let mut new_cfg = old_cfg.clone();
+            new_cfg.l2_size_mb = new_mb;
+            let step = (|| -> Result<(), String> {
+                engine
+                    .update_config(new_cfg.clone())
+                    .map_err(|e| format!("自动调整任务「{}」L2 容量失败：{e}", old_cfg.name))?;
+                release_l2_allocation(&old_cfg, Some(&new_cfg)).map_err(|e| e.to_string())
+            })();
+            if let Err(err) = step {
+                // 中途失败立即按逆序回滚所有已调整任务，防止内存配额与 store.json 分叉！
+                let _ = engine.update_config(old_cfg.clone());
+                let _ = release_l2_allocation(&new_cfg, Some(&old_cfg));
+                for (prev_engine, prev_old, prev_new) in applied.into_iter().rev() {
+                    let _ = prev_engine.update_config(prev_old.clone());
+                    let _ = release_l2_allocation(&prev_new, Some(&prev_old));
+                }
+                return Err(err);
+            }
+            applied.push((engine, old_cfg, new_cfg));
+        }
+
+        Ok(incoming_share)
+    }
+
     /// 供用户测试对某个任务发起真实读写负载，观察实时命中率与延迟写入曲线
     pub fn simulate_workload(&self, id: &str, ops: usize) -> Result<MetricsSnapshot, String> {
         let engine = {
@@ -1628,6 +2057,8 @@ impl AppState {
             shared,
             used_by_task_ids: Vec::new(),
             allocated_mb: 0,
+            auto_task_ids: Vec::new(),
+            fixed_allocated_mb: 0,
         };
         self.l2_storages.lock().unwrap().push(vol.clone());
         self.save_to_disk();
@@ -1641,6 +2072,10 @@ impl AppState {
             vol.used_by_task_id = vol.used_by_task_ids.first().cloned();
             if vol.shared {
                 vol.allocated_mb = self.pool_reservations(&vol.path, None).unwrap_or(vol.size_mb);
+                if let Ok((auto_ids, fixed_mb)) = self.shared_pool_breakdown(&vol.path, None) {
+                    vol.auto_task_ids = auto_ids;
+                    vol.fixed_allocated_mb = fixed_mb;
+                }
             }
         }
         volumes
@@ -1707,9 +2142,19 @@ impl AppState {
         let owner_id = self.l2_owner(&path, None);
 
         if shared {
-            let allocated = self.pool_reservations(&path, None).map_err(|e| e.to_string())?;
-            if size_mb < allocated {
-                return Err(format!("共享 L2 已分配 {allocated} MiB，请先减少任务容量"));
+            let (auto_ids, fixed_mb) = self.shared_pool_breakdown(&path, None)?;
+            let min_needed = fixed_mb.saturating_add(auto_ids.len() as u64);
+            if size_mb < min_needed {
+                return Err(format!(
+                    "共享 L2 固定占用 {fixed_mb} MiB（另有 {} 个自动分配任务），容量至少需要 {min_needed} MiB",
+                    auto_ids.len()
+                ));
+            }
+            if size_mb != old_size_mb && !auto_ids.is_empty() {
+                if let Err(err) = self.rebalance_shared_pool_for_change(&path, size_mb, None, None) {
+                    let _ = self.rebalance_shared_pool_for_change(&path, old_size_mb, None, None);
+                    return Err(err);
+                }
             }
         } else if size_mb != old_size_mb {
             #[cfg(windows)]
@@ -1774,6 +2219,10 @@ impl AppState {
             if shared {
                 out.used_by_task_ids = self.l2_owners(&path, None);
                 out.allocated_mb = self.pool_reservations(&path, None).unwrap_or(size_mb);
+                if let Ok((auto_ids, fixed_mb)) = self.shared_pool_breakdown(&path, None) {
+                    out.auto_task_ids = auto_ids;
+                    out.fixed_allocated_mb = fixed_mb;
+                }
             }
             out
         };
@@ -2126,6 +2575,11 @@ fn is_pool_data_name(name: &str) -> bool {
 }
 
 fn pool_allocated_mb(path: &Path, exclude: Option<&Path>) -> io::Result<u64> {
+    let excluded: Vec<PathBuf> = exclude.map(|p| p.to_path_buf()).into_iter().collect();
+    pool_allocated_mb_excluding(path, &excluded)
+}
+
+fn pool_allocated_mb_excluding(path: &Path, excluded: &[PathBuf]) -> io::Result<u64> {
     let mut allocated: u64 = 0;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
@@ -2134,7 +2588,7 @@ fn pool_allocated_mb(path: &Path, exclude: Option<&Path>) -> io::Result<u64> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "共享存储含有非普通分配文件"));
             }
             let child = entry.path();
-            if exclude != Some(child.as_path()) {
+            if !excluded.iter().any(|ex| same_path(ex, &child)) {
                 allocated = allocated.saturating_add(entry.metadata()?.len().div_ceil(1_048_576));
             }
         }
@@ -2216,6 +2670,149 @@ fn remove_empty_pool(path: &Path) -> io::Result<()> {
     std::fs::remove_dir(path)
 }
 
+#[cfg(windows)]
+fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\unc\") {
+        return true;
+    }
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return false;
+    }
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+#[cfg(windows)]
+fn probe_with_timeout<F>(
+    key: PathBuf,
+    timeout: std::time::Duration,
+    wait_in_flight: bool,
+    probe_fn: F,
+) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    use std::sync::{mpsc, OnceLock};
+
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, mpsc::Receiver<bool>>>> = OnceLock::new();
+    let map = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+
+    // 先检查上一次超时的探测是否已完成，避免离线 SMB 每次巡检堆积后台线程
+    let existing_rx = {
+        let mut guard = map.lock().unwrap();
+        if let Some(rx) = guard.get(&key) {
+            match rx.try_recv() {
+                Ok(ready) => {
+                    guard.remove(&key);
+                    return ready;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if wait_in_flight {
+                        guard.remove(&key)
+                    } else {
+                        return false;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    guard.remove(&key);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(rx) = existing_rx {
+        return match rx.recv_timeout(timeout) {
+            Ok(ready) => ready,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                map.lock().unwrap().insert(key, rx);
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => false,
+        };
+    }
+
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("turbocache-unc-probe".into())
+        .spawn(move || {
+            let ready = probe_fn();
+            let _ = tx.send(ready);
+        })
+        .is_err()
+    {
+        return false;
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(ready) => ready,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            map.lock().unwrap().insert(key, rx);
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
+#[cfg(windows)]
+fn probe_dir_with_timeout(path: &Path, timeout: std::time::Duration) -> bool {
+    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+    let probe_path = path.to_path_buf();
+    probe_with_timeout(key, timeout, false, move || probe_path.is_dir())
+}
+
+#[cfg(windows)]
+fn confirm_unc_online_with<F>(
+    key: PathBuf,
+    first_timeout: std::time::Duration,
+    recheck_delay: std::time::Duration,
+    recheck_timeout: std::time::Duration,
+    mut make_probe: F,
+) -> bool
+where
+    F: FnMut() -> Box<dyn FnOnce() -> bool + Send>,
+{
+    let p1 = make_probe();
+    if probe_with_timeout(key.clone(), first_timeout, false, move || p1()) {
+        return true;
+    }
+    std::thread::sleep(recheck_delay);
+    let p2 = make_probe();
+    probe_with_timeout(key, recheck_timeout, true, move || p2())
+}
+
+#[cfg(windows)]
+fn is_online_unc_dir_reachable(path: &Path) -> bool {
+    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+    confirm_unc_online_with(
+        key,
+        std::time::Duration::from_millis(800),
+        std::time::Duration::from_millis(250),
+        std::time::Duration::from_millis(800),
+        || {
+            let probe_path = path.to_path_buf();
+            Box::new(move || probe_path.is_dir())
+        },
+    )
+}
+
+#[cfg(windows)]
+fn is_directory_proxy_ready(data_dir: &Path, task_id: &str, source_dir: &Path) -> bool {
+    if crate::volume_takeover::is_directory_volume_online(data_dir, task_id) {
+        return true;
+    }
+    if crate::volume_takeover::directory_volume_guid(data_dir, task_id).is_some() {
+        return false;
+    }
+    if is_unc_path(source_dir) {
+        return probe_dir_with_timeout(source_dir, std::time::Duration::from_millis(800));
+    }
+    crate::volume_takeover::local_drive_of_path(source_dir).is_some() && source_dir.is_dir()
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     left == right || match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
@@ -2264,7 +2861,7 @@ mod tests {
                 l1_read_ratio_percent: None,
                 l2_enabled: true,
                 l2_storage_path: Some(orig_path),
-                l2_size_mb: 16,
+                l2_size_mb: 16, l2_auto_size: false,
                 l2_read_ratio_percent: Some(100),
                 l2_gather_interval: GatherInterval::Fast,
                 l2_trim_enabled: true,
@@ -2370,7 +2967,7 @@ mod tests {
             },
             block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
             l1_size_mb: 0, l1_read_ratio_percent: None,
-            l2_enabled: true, l2_storage_path: Some(pool.clone()), l2_size_mb: size,
+            l2_enabled: true, l2_storage_path: Some(pool.clone()), l2_size_mb: size, l2_auto_size: false,
             l2_read_ratio_percent: Some(100), l2_gather_interval: GatherInterval::Instant,
             l2_trim_enabled: true, defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
@@ -2400,5 +2997,580 @@ mod tests {
         assert!(!pool.exists());
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_task_allows_clean_edit_and_clear_but_blocks_when_dirty_wal_exists() {
+        let dir = std::env::temp_dir().join(format!("turbocache-offline-edit-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let l2_file = dir.join("disk.tcl2");
+        let state = AppState::init(dir.join("state"));
+        let _storage = state.create_l2_storage("DiskL2".into(), l2_file.clone(), 16).unwrap();
+
+        let unused_letter = ('M'..='Z')
+            .rev()
+            .map(|c| format!("{c}:"))
+            .find(|l| !Path::new(&format!("{l}\\")).exists())
+            .expect("at least one unused drive letter");
+
+        let mut cfg = CacheTaskConfig {
+            id: "offline-task".into(),
+            name: "离线原盘".into(),
+            target: TargetBackendConfig::WindowsVolume {
+                volume_letter: unused_letter,
+            },
+            block_size: BlockSize::Kb64,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(l2_file.clone()),
+            l2_size_mb: 16, l2_auto_size: false,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Fast,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+
+        let created = state.create_task(cfg.clone()).unwrap();
+        assert!(created.device_offline);
+
+        // 模拟磁盘上存在旧的干净 L2 索引文件
+        let idx_bin = pool_sidecar(&l2_file, ".idx.bin");
+        std::fs::write(&idx_bin, b"dummy-index").unwrap();
+
+        // 干净离线状态：允许清空缓存（且会删掉磁盘索引）和编辑配置
+        state.clear_task_cache("offline-task", false).unwrap();
+        assert!(!idx_bin.exists());
+
+        cfg.name = "改名后的离线原盘".into();
+        cfg.l1_size_mb = 128;
+        let updated = state.update_task("offline-task", cfg.clone()).unwrap();
+        assert_eq!(updated.name, "改名后的离线原盘");
+        assert_eq!(updated.l1_size_mb, 128);
+
+        // 若存在非空 .dirty.wal，普通清空与离线编辑均须拦截；用户明确确认 force=true 强制清空后可丢弃脏日志并解锁编辑/删除
+        let wal = pool_sidecar(&l2_file, ".dirty.wal");
+        std::fs::write(&wal, b"pending-dirty-wal").unwrap();
+        assert!(state.clear_task_cache("offline-task", false).is_err());
+        assert!(state.update_task("offline-task", cfg.clone()).is_err());
+
+        state.clear_task_cache("offline-task", true).unwrap();
+        assert!(!wal.exists());
+        cfg.name = "强制清空后可编辑".into();
+        assert_eq!(state.update_task("offline-task", cfg).unwrap().name, "强制清空后可编辑");
+
+        state.delete_task("offline-task").unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_pool_auto_allocation_rebalances_on_create_update_delete_and_resize() {
+        let dir = std::env::temp_dir().join(format!("turbocache-l2-auto-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("auto_shared.tcl2");
+        let state = AppState::init(dir.join("state"));
+        let storage = state
+            .create_l2_storage_with_mode("AutoPool".into(), pool.clone(), 24, true)
+            .unwrap();
+
+        let make_cfg = |id: &str, auto: bool, size: u64| CacheTaskConfig {
+            id: id.into(),
+            name: id.into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join(format!("{id}.img")),
+                size_mb: 1,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: size,
+            l2_auto_size: auto,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+
+        // 1. 第 1 个自动任务自动独占全部 24 MiB，并预热写入 L2 验证再平衡不会清掉热缓存
+        let a = state.create_task(make_cfg("task-a", true, 0)).unwrap();
+        assert_eq!(a.config.l2_size_mb, 24);
+        assert!(a.config.l2_auto_size);
+        {
+            let eng_a = Arc::clone(&state.tasks.lock().unwrap().get("task-a").unwrap().engine);
+            let mut buf = vec![0u8; 16 * 1024];
+            eng_a.read(0, &mut buf).unwrap();
+            for _ in 0..30 {
+                if eng_a.metrics_snapshot().l2_used_bytes > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(eng_a.metrics_snapshot().l2_used_bytes > 0);
+        }
+
+        // 1b. 若后续建任务失败（例如把已有目录当 .img），已有自动任务必须自动回滚恢复满额 24 MiB
+        let bad_dir = dir.join("not_a_file_dir");
+        std::fs::create_dir(&bad_dir).unwrap();
+        let mut bad_cfg = make_cfg("task-bad", true, 0);
+        bad_cfg.target = TargetBackendConfig::FileImage {
+            path: bad_dir,
+            size_mb: 1,
+            simulated_hdd_latency_us: 0,
+        };
+        assert!(state.create_task(bad_cfg).is_err());
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 24);
+
+        // 2. 加入第 2 个自动任务 -> 两者自动平分 12 + 12 MiB，且 task-a 热缓存索引仍保留
+        let b = state.create_task(make_cfg("task-b", true, 0)).unwrap();
+        assert_eq!(b.config.l2_size_mb, 12);
+        let a_after = state.get_task_summary("task-a").unwrap();
+        assert_eq!(a_after.config.l2_size_mb, 12);
+        assert!(a_after.metrics.l2_used_bytes > 0, "auto-rebalance should preserve warm L2 cache index");
+
+        // 3. 加入 1 个固定 4 MiB 的任务 -> 自动任务自动让出空间平分剩余 20 MiB（10 + 10）
+        let c = state.create_task(make_cfg("task-c", false, 4)).unwrap();
+        assert_eq!(c.config.l2_size_mb, 4);
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 10);
+        assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, 10);
+
+        let listed = state.list_l2_storages().pop().unwrap();
+        assert_eq!(listed.auto_task_ids, ["task-a", "task-b"]);
+        assert_eq!(listed.fixed_allocated_mb, 4);
+
+        // 4. 扩容共享池 24 -> 44 MiB：固定任务不变，自动任务自动涨到 20 + 20 MiB
+        state.update_l2_storage(&storage.id, "AutoPool".into(), 44).unwrap();
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 20);
+        assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, 20);
+        assert_eq!(state.get_task_summary("task-c").unwrap().config.l2_size_mb, 4);
+
+        // 5. 缩容共享池 44 -> 16 MiB：自动任务自动缩到 6 + 6 MiB
+        state.update_l2_storage(&storage.id, "AutoPool".into(), 16).unwrap();
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 6);
+        assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, 6);
+        assert_eq!(state.get_task_summary("task-c").unwrap().config.l2_size_mb, 4);
+
+        // 6. 删除 task-b -> task-a 自动回收空间涨回 12 MiB (16 - 4)
+        state.delete_task("task-b").unwrap();
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 12);
+
+        state.delete_task("task-a").unwrap();
+        state.delete_task("task-c").unwrap();
+        state.delete_l2_storage(&storage.id).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_pool_auto_allocation_edge_cases_dirty_lock_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache-l2-auto-edge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("edge_shared.tcl2");
+        let state_dir = dir.join("state");
+        let state = AppState::init(state_dir.clone());
+        let storage = state
+            .create_l2_storage_with_mode("EdgePool".into(), pool.clone(), 25, true)
+            .unwrap();
+
+        let make_img_cfg = |id: &str, l1: u64, l2_on: bool, auto: bool, size: u64| CacheTaskConfig {
+            id: id.into(),
+            name: id.into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join(format!("{id}.img")),
+                size_mb: 1,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: l1,
+            l1_read_ratio_percent: None,
+            l2_enabled: l2_on,
+            l2_storage_path: l2_on.then(|| pool.clone()),
+            l2_size_mb: size,
+            l2_auto_size: auto,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+
+        // 1. 非整除池容量 25 MiB 分给 3 个自动任务 -> 9 + 8 + 8 = 25（零浪费）
+        state.create_task(make_img_cfg("t1", 0, true, true, 0)).unwrap();
+        state.create_task(make_img_cfg("t2", 0, true, true, 0)).unwrap();
+        state.create_task(make_img_cfg("t3", 0, true, true, 0)).unwrap();
+        let s1 = state.get_task_summary("t1").unwrap().config.l2_size_mb;
+        let s2 = state.get_task_summary("t2").unwrap().config.l2_size_mb;
+        let s3 = state.get_task_summary("t3").unwrap().config.l2_size_mb;
+        assert_eq!((s1, s2, s3), (9, 8, 8));
+        assert_eq!(s1 + s2 + s3, 25);
+
+        // 2. 运行中把 t2 从自动切换为固定 15 MiB -> t1/t3 自动调整为 5 + 5
+        state.update_task("t2", make_img_cfg("t2", 0, true, false, 15)).unwrap();
+        assert_eq!(state.get_task_summary("t2").unwrap().config.l2_size_mb, 15);
+        assert!(!state.get_task_summary("t2").unwrap().config.l2_auto_size);
+        assert_eq!(state.get_task_summary("t1").unwrap().config.l2_size_mb, 5);
+        assert_eq!(state.get_task_summary("t3").unwrap().config.l2_size_mb, 5);
+
+        // 3. 超额固定申请 & 过度缩池必须被拦截，且不得破坏已有自动配额
+        assert!(state.create_task(make_img_cfg("t-overflow", 0, true, false, 10)).is_err());
+        assert!(state.update_l2_storage(&storage.id, "EdgePool".into(), 16).is_err()); // 15 fixed + 2 auto >= 17
+        assert_eq!(state.get_task_summary("t1").unwrap().config.l2_size_mb, 5);
+        assert_eq!(state.get_task_summary("t3").unwrap().config.l2_size_mb, 5);
+
+        // 4. t2 切回自动 -> 恢复 9 + 8 + 8
+        state.update_task("t2", make_img_cfg("t2", 0, true, true, 0)).unwrap();
+        assert_eq!(state.get_task_summary("t1").unwrap().config.l2_size_mb, 9);
+        assert_eq!(state.get_task_summary("t2").unwrap().config.l2_size_mb, 8);
+        assert_eq!(state.get_task_summary("t3").unwrap().config.l2_size_mb, 8);
+
+        // 5. t3 关闭 L2 改用 L1 -> t1/t2 自动回收空间变为 13 + 12
+        state.update_task("t3", make_img_cfg("t3", 16, false, false, 0)).unwrap();
+        assert_eq!(state.get_task_summary("t1").unwrap().config.l2_size_mb, 13);
+        assert_eq!(state.get_task_summary("t2").unwrap().config.l2_size_mb, 12);
+
+        // 6. 加入离线原盘自动任务并制造未落盘 .dirty.wal -> 离线脏任务配额必须被锁定不缩容！
+        let unused_letter = ('M'..='Z')
+            .rev()
+            .map(|c| format!("{c}:"))
+            .find(|l| !Path::new(&format!("{l}\\")).exists())
+            .expect("at least one unused drive letter");
+        let off_cfg = CacheTaskConfig {
+            id: "t-offline".into(),
+            name: "离线自动任务".into(),
+            target: TargetBackendConfig::WindowsVolume {
+                volume_letter: unused_letter,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: 0,
+            l2_auto_size: true,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+        let off_created = state.create_task(off_cfg).unwrap();
+        assert!(off_created.device_offline);
+        // 字典序 "t-offline" < "t1" < "t2"，因此 25 MiB 平分给 3 个任务时 t-offline 分得 9 MiB（9 + 8 + 8 = 25）
+        let locked_mb = off_created.config.l2_size_mb;
+        assert_eq!(locked_mb, 9);
+
+        // 写入非空 .dirty.wal 模拟离线待写数据
+        let off_child = turbocache_core::l2::L2SsdCache::task_storage_path(&pool, "t-offline");
+        let off_wal = pool_sidecar(&off_child, ".dirty.wal");
+        std::fs::write(&off_wal, b"dirty-wal-bytes").unwrap();
+
+        let snap_vol = state.list_l2_storages().pop().unwrap();
+        assert!(!snap_vol.auto_task_ids.contains(&"t-offline".to_string()));
+        assert_eq!(snap_vol.fixed_allocated_mb, locked_mb);
+
+        // 删除 t2 后，t1 吃下 t2 的空间（25 - 8 = 17），而带脏数据的 t-offline 必须保持 8 MiB 不动！
+        state.delete_task("t2").unwrap();
+        assert_eq!(state.get_task_summary("t-offline").unwrap().config.l2_size_mb, locked_mb);
+        assert_eq!(state.get_task_summary("t1").unwrap().config.l2_size_mb, 25 - locked_mb);
+
+        // 强制清空 t-offline 脏数据 -> 解锁后再次触发再平衡可正常参与弹性平分
+        state.clear_task_cache("t-offline", true).unwrap();
+        assert!(!off_wal.exists());
+        let snap_unlocked = state.list_l2_storages().pop().unwrap();
+        assert!(snap_unlocked.auto_task_ids.contains(&"t-offline".to_string()));
+
+        // 7. 重启持久化校验：l2_auto_size 与各任务配额完整保留
+        state.shutdown_all();
+        drop(state);
+
+        let restored = AppState::init(state_dir);
+        let r_t1 = restored.get_task_summary("t1").unwrap().config;
+        let r_off = restored.get_task_summary("t-offline").unwrap().config;
+        assert!(r_t1.l2_auto_size);
+        assert!(r_off.l2_auto_size);
+        assert_eq!(r_t1.l2_size_mb + r_off.l2_size_mb, 25);
+
+        restored.delete_task("t1").unwrap();
+        restored.delete_task("t3").unwrap();
+        restored.delete_task("t-offline").unwrap();
+        restored.delete_l2_storage(&storage.id).unwrap();
+        drop(restored);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_pool_rebalance_rolls_back_all_tasks_when_second_task_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache-l2-auto-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("rollback_shared.tcl2");
+        let state = AppState::init(dir.join("state"));
+        let storage = state
+            .create_l2_storage_with_mode("RollbackPool".into(), pool.clone(), 20, true)
+            .unwrap();
+
+        let make_cfg = |id: &str| CacheTaskConfig {
+            id: id.into(),
+            name: id.into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join(format!("{id}.img")),
+                size_mb: 1,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: 0,
+            l2_auto_size: true,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+
+        // 1. 两个自动任务平分 20 MiB -> 各 10 MiB
+        state.create_task(make_cfg("task-1")).unwrap();
+        state.create_task(make_cfg("task-2")).unwrap();
+        assert_eq!(state.get_task_summary("task-1").unwrap().config.l2_size_mb, 10);
+        assert_eq!(state.get_task_summary("task-2").unwrap().config.l2_size_mb, 10);
+
+        // 2. 给 task-2 的 L2 文件设为只读，精准复现第 1 个任务缩容成功但第 2 个任务缩容失败的场景
+        let t2_file = turbocache_core::l2::L2SsdCache::task_storage_path(&pool, "task-2");
+        let mut perms = std::fs::metadata(&t2_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&t2_file, perms).unwrap();
+
+        // 3. 新增第 3 个任务必须失败，且 task-1 必须从 7 MiB 完整回滚回 10 MiB（与持久化配置一致）
+        let err = state.create_task(make_cfg("task-3")).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(
+            state.get_task_summary("task-1").unwrap().config.l2_size_mb,
+            10,
+            "第 2 个任务调整失败后，第 1 个任务必须回滚回 10 MiB"
+        );
+        assert_eq!(state.get_task_summary("task-2").unwrap().config.l2_size_mb, 10);
+
+        // 恢复只读权限并清理
+        let mut perms = std::fs::metadata(&t2_file).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&t2_file, perms).unwrap();
+
+        state.delete_task("task-1").unwrap();
+        state.delete_task("task-2").unwrap();
+        state.delete_l2_storage(&storage.id).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_volume_targets_failure_preserves_other_shared_l2_quotas() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache-join-l2-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("join_shared.tcl2");
+        let state = AppState::init(dir.join("state"));
+        let storage = state
+            .create_l2_storage_with_mode("JoinPool".into(), pool.clone(), 20, true)
+            .unwrap();
+
+        let task_a = CacheTaskConfig {
+            id: "task-a".into(),
+            name: "task-a".into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join("task-a.img"),
+                size_mb: 1,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: 0,
+            l2_auto_size: true,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+        let task_b = CacheTaskConfig {
+            id: "task-b".into(),
+            name: "task-b".into(),
+            target: TargetBackendConfig::WindowsVolume {
+                volume_letter: "Z:".into(),
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: 0,
+            l2_auto_size: true,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+
+        state.create_task(task_a).unwrap();
+        state.create_task(task_b.clone()).unwrap();
+        assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 10);
+        assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, 10);
+
+        // 离线/未接管任务尝试加盘并同时申请 18 MiB 固定 L2：必须先被未接管校验拦截，不得把 task-a 缩成 2 MiB
+        let mut join_cfg = task_b;
+        join_cfg.target = TargetBackendConfig::WindowsVolumeGroup {
+            volume_letters: vec!["Z:".into(), "Y:".into()],
+        };
+        join_cfg.l2_auto_size = false;
+        join_cfg.l2_size_mb = 18;
+        let err = state.update_task("task-b", join_cfg).unwrap_err();
+        assert!(err.contains("原盘接管"), "unexpected error: {err}");
+        assert_eq!(
+            state.get_task_summary("task-a").unwrap().config.l2_size_mb,
+            10,
+            "加盘失败不得缩减其他共享池任务的 L2 配额"
+        );
+        assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, 10);
+
+        state.delete_task("task-a").unwrap();
+        state.delete_task("task-b").unwrap();
+        state.delete_l2_storage(&storage.id).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_path_detection_and_bounded_timeout_probe() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(is_unc_path(Path::new(r"\\192.168.1.10\media")));
+        assert!(is_unc_path(Path::new(r"\\nas\share\movies")));
+        assert!(is_unc_path(Path::new("//nas/share")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\nas\share")));
+        assert!(!is_unc_path(Path::new(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\data")));
+        assert!(!is_unc_path(Path::new(r"D:\data")));
+
+        // 慢速探测超时后立刻返回 false，二次调用不堆积新线程，探测完成后下一次调用立刻收获 true
+        let key = PathBuf::from(format!("__test_unc_probe_{}__", std::process::id()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&spawn_count);
+        let t0 = Instant::now();
+        let r1 = probe_with_timeout(key.clone(), Duration::from_millis(40), false, move || {
+            c1.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            true
+        });
+        assert!(!r1, "超过超时阈值时必须尽快返回 false");
+        assert!(t0.elapsed() < Duration::from_millis(110));
+
+        // 仍在探测中时再次调用：不得启动第二个探测线程
+        let c2 = Arc::clone(&spawn_count);
+        let r2 = probe_with_timeout(key.clone(), Duration::from_millis(40), false, move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(!r2);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1, "未完成前不得重复拉起探测线程");
+
+        // 等待首次探测完成后，下一次轮询应直接收获 true
+        std::thread::sleep(Duration::from_millis(140));
+        let c3 = Arc::clone(&spawn_count);
+        let r3 = probe_with_timeout(key, Duration::from_millis(40), false, move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(r3, "后台探测返回 true 后应立刻识别为恢复在线");
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn online_unc_probe_handles_transient_jitter_and_confirms_disconnect() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. 瞬时抖动（首次 false，复核 true）不应误判掉线
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let online = confirm_unc_online_with(
+            PathBuf::from(format!("__test_online_jitter_{}__", std::process::id())),
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            move || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                Box::new(move || n >= 1)
+            },
+        );
+        assert!(online, "复核恢复时应维持在线状态");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. 慢响应 NAS 在复核窗口内返回 true：复用在途探测不重复开线程，且维持在线
+        let slow_spawns = Arc::new(AtomicUsize::new(0));
+        let slow_ref = Arc::clone(&slow_spawns);
+        let slow_ok = confirm_unc_online_with(
+            PathBuf::from(format!("__test_online_slow_{}__", std::process::id())),
+            Duration::from_millis(35),
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+            move || {
+                let r = Arc::clone(&slow_ref);
+                Box::new(move || {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    true
+                })
+            },
+        );
+        assert!(slow_ok, "慢响应在复核窗口内恢复应维持在线");
+        assert_eq!(slow_spawns.load(Ordering::SeqCst), 1, "复核应等待在途探测，不重复拉起线程");
+
+        // 3. 连续失败/断网：在有界时间内确认掉线，触发后续卸载与自动重连流程
+        let t0 = Instant::now();
+        let offline = confirm_unc_online_with(
+            PathBuf::from(format!("__test_online_down_{}__", std::process::id())),
+            Duration::from_millis(35),
+            Duration::from_millis(20),
+            Duration::from_millis(35),
+            || Box::new(|| false),
+        );
+        assert!(!offline, "两次探测均失败时应确认 NAS 已断线");
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }

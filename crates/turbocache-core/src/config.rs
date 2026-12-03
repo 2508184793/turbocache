@@ -226,6 +226,9 @@ pub struct CacheTaskConfig {
     pub l2_enabled: bool,
     pub l2_storage_path: Option<PathBuf>,
     pub l2_size_mb: u64,
+    /// 共享 L2 存储池时是否启用自动分配容量（与池内其他自动任务平分剩余空间）
+    #[serde(default)]
+    pub l2_auto_size: bool,
     /// L2 读写空间比例（0..=100 表示读占比；None 表示自动动态共享读写空间）
     #[serde(default = "default_l2_read_ratio")]
     pub l2_read_ratio_percent: Option<u8>,
@@ -257,7 +260,7 @@ impl CacheTaskConfig {
         if self.name.trim().is_empty() {
             return Err("任务名称不能为空".into());
         }
-        if self.l1_size_mb == 0 && (!self.l2_enabled || self.l2_size_mb == 0) {
+        if self.l1_size_mb == 0 && (!self.l2_enabled || (!self.l2_auto_size && self.l2_size_mb == 0)) {
             return Err("L1 内存缓存与 L2 SSD 缓存不能同时为 0".into());
         }
         if let Some(ratio) = self.l1_read_ratio_percent {
@@ -273,7 +276,7 @@ impl CacheTaskConfig {
         if self.l2_enabled && self.l2_storage_path.is_none() {
             return Err("启用 L2 缓存时必须指定 L2 存储路径".into());
         }
-        if self.l2_enabled && self.l2_size_mb == 0 {
+        if self.l2_enabled && !self.l2_auto_size && self.l2_size_mb == 0 {
             return Err("启用 L2 缓存时容量必须大于 0".into());
         }
         if [self.l1_size_mb, self.l2_size_mb]
@@ -298,6 +301,9 @@ impl CacheTaskConfig {
     }
 
     pub(crate) fn normalize(&mut self) {
+        if !self.l2_enabled {
+            self.l2_auto_size = false;
+        }
         if self.l1_size_mb == 0 {
             self.prefetch.prefetch_last_cache = false;
             self.prefetch.lock_cache_content = false;

@@ -86,7 +86,7 @@ struct SlotEntry {
     file_size: u64,
     persisted_size: u64,
     written_locally: bool,
-    pending_truncate: bool,
+    pending_truncate: Option<u64>,
     pending_basic: Option<PendingBasicInfo>,
     last_write_time: u64,
 }
@@ -312,7 +312,7 @@ impl VirtualFileSpaceBackend {
                         file_size: s.file_size,
                         persisted_size: s.file_size,
                         written_locally: false,
-                        pending_truncate: false,
+                        pending_truncate: None,
                         pending_basic: None,
                         last_write_time: s.last_write_time,
                     },
@@ -405,10 +405,10 @@ impl VirtualFileSpaceBackend {
                     let vstart = Self::virtual_offset(existing_id, 0);
                     let vend = vstart.saturating_add(SLOT_OFFSET_MASK);
                     let has_local_dirty =
-                        entry.pending_truncate || engine.has_dirty_in_range(vstart, vend);
+                        entry.pending_truncate.is_some() || engine.has_dirty_in_range(vstart, vend);
 
                     if has_local_dirty {
-                        let sz = if entry.pending_truncate {
+                        let sz = if entry.pending_truncate.is_some() {
                             entry.file_size
                         } else {
                             entry.file_size.max(disk_file_size)
@@ -488,7 +488,7 @@ impl VirtualFileSpaceBackend {
                 file_size,
                 persisted_size: file_size,
                 written_locally: false,
-                pending_truncate: false,
+                pending_truncate: None,
                 pending_basic: None,
                 last_write_time,
             },
@@ -535,6 +535,47 @@ impl VirtualFileSpaceBackend {
         }
     }
 
+    pub fn grow_slot_size(&self, slot_id: u32, min_size: u64) {
+        let mut reg = self.registry.write().unwrap();
+        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            if min_size <= entry.file_size {
+                return;
+            }
+            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+            entry.file_size = min_size;
+            entry.written_locally = true;
+            let new_fp = (entry.rel_key.clone(), min_size, entry.last_write_time);
+            Some((old_fp, new_fp))
+        } else {
+            None
+        };
+        if let Some((old_fp, new_fp)) = updated_fps {
+            reg.by_fingerprint.remove(&old_fp);
+            reg.by_fingerprint.insert(new_fp, slot_id);
+            self.dirty_table.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn rollback_grown_slot_size(&self, slot_id: u32, prev_size: u64, attempted_size: u64) {
+        let mut reg = self.registry.write().unwrap();
+        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            if entry.file_size != attempted_size || entry.persisted_size > prev_size {
+                return;
+            }
+            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+            entry.file_size = prev_size;
+            let new_fp = (entry.rel_key.clone(), prev_size, entry.last_write_time);
+            Some((old_fp, new_fp))
+        } else {
+            None
+        };
+        if let Some((old_fp, new_fp)) = updated_fps {
+            reg.by_fingerprint.remove(&old_fp);
+            reg.by_fingerprint.insert(new_fp, slot_id);
+            self.dirty_table.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn mark_deferred_truncate(&self, slot_id: u32, new_size: u64) {
         let mut reg = self.registry.write().unwrap();
         let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
@@ -542,7 +583,7 @@ impl VirtualFileSpaceBackend {
             entry.file_size = new_size;
             entry.persisted_size = entry.persisted_size.min(new_size);
             entry.written_locally = true;
-            entry.pending_truncate = true;
+            entry.pending_truncate = Some(entry.pending_truncate.map_or(new_size, |size| size.min(new_size)));
             let new_fp = (entry.rel_key.clone(), new_size, entry.last_write_time);
             Some((old_fp, new_fp))
         } else {
@@ -580,16 +621,44 @@ impl VirtualFileSpaceBackend {
         }
     }
 
-    pub fn truncate_physical(&self, slot_id: u32, path: &Path, new_size: u64) -> io::Result<()> {
-        let f = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, path)?;
-        f.set_len(new_size)?;
+    pub fn resize_physical(&self, slot_id: u32, path: &Path, new_size: u64) -> io::Result<()> {
+        let _gate = self.io_gate.write().unwrap();
+        let pending_truncate = self.registry.read().unwrap().by_id.get(&slot_id)
+            .and_then(|entry| entry.pending_truncate);
+        self.apply_source_size_with_retry(slot_id, path, pending_truncate, new_size)?;
         let mut reg = self.registry.write().unwrap();
         if let Some(entry) = reg.by_id.get_mut(&slot_id) {
-            entry.pending_truncate = false;
+            entry.pending_truncate = None;
         }
         drop(reg);
         self.update_slot_size(slot_id, new_size, None, true);
         Ok(())
+    }
+
+    fn apply_source_size_with_retry(
+        &self,
+        slot_id: u32,
+        path: &Path,
+        pending_truncate: Option<u64>,
+        new_size: u64,
+    ) -> io::Result<Arc<File>> {
+        let file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, path)?;
+        if let Err(err) = Self::apply_source_size(&file, pending_truncate, new_size) {
+            self.write_pool.lock().unwrap().evict_slot(slot_id);
+            let fresh = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, path)?;
+            Self::apply_source_size(&fresh, pending_truncate, new_size).map_err(|_| err)?;
+            return Ok(fresh);
+        }
+        Ok(file)
+    }
+
+    fn apply_source_size(file: &File, pending_truncate: Option<u64>, new_size: u64) -> io::Result<()> {
+        // A logical extension must not erase an earlier deferred shrink. Applying
+        // the smaller EOF first lets the filesystem zero the extended region.
+        if let Some(cutoff) = pending_truncate.filter(|&cutoff| cutoff < new_size) {
+            file.set_len(cutoff)?;
+        }
+        file.set_len(new_size)
     }
 
     pub fn invalidate_rel_path(&self, rel_key_lower: &str) -> Option<(u32, u64)> {
@@ -669,7 +738,7 @@ impl VirtualFileSpaceBackend {
             [old_rel_lower, new_rel_lower].map(|key| {
                 let &id = registry.by_rel_key.get(key)?;
                 let entry = registry.by_id.get(&id)?;
-                Some((id, entry.file_size, entry.pending_truncate || entry.pending_basic.is_some()))
+                Some((id, entry.file_size, entry.pending_truncate.is_some() || entry.pending_basic.is_some()))
             })
         };
         let needs_flush = is_dir || affected_slots.iter().flatten().any(|&(id, _, pending)| {
@@ -796,23 +865,22 @@ impl VirtualFileSpaceBackend {
 
     fn sync_pending_items(&self, flush_all_truncates: bool) -> io::Result<()> {
         let _gate = self.io_gate.read().unwrap();
-        let pending_truncs: Vec<(u32, PathBuf, u64)> = {
+        let pending_truncs: Vec<_> = {
             let reg = self.registry.read().unwrap();
             reg.by_id
                 .iter()
-                .filter(|(_, e)| {
+                .filter_map(|(&id, e)| {
                     e.pending_truncate
-                        && (flush_all_truncates || e.file_size == 0 || e.persisted_size >= e.file_size)
+                        .filter(|_| flush_all_truncates || e.file_size == 0 || e.persisted_size >= e.file_size)
+                        .map(|cutoff| (id, e.full_path.clone(), cutoff, e.file_size))
                 })
-                .map(|(&id, e)| (id, e.full_path.clone(), e.file_size))
                 .collect()
         };
-        for (slot_id, path, sz) in pending_truncs {
-            let file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
-            file.set_len(sz)?;
+        for (slot_id, path, cutoff, sz) in pending_truncs {
+            self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), sz)?;
             if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
-                if entry.file_size == sz {
-                    entry.pending_truncate = false;
+                if entry.file_size == sz && entry.pending_truncate == Some(cutoff) {
+                    entry.pending_truncate = None;
                     entry.persisted_size = sz;
                 }
             }
@@ -884,11 +952,15 @@ impl BlockBackend for VirtualFileSpaceBackend {
             return Ok(());
         }
 
+        let valid_len = (persisted_size - file_off).min(buf.len() as u64) as usize;
         let file = self.read_pool.lock().unwrap().get_or_open(slot_id, &path)?;
-        if let Err(err) = seek_read_padded(&file, file_off, buf) {
+        if let Err(err) = seek_read_padded(&file, file_off, &mut buf[..valid_len]) {
             self.read_pool.lock().unwrap().evict_slot(slot_id);
             let fresh = self.read_pool.lock().unwrap().get_or_open(slot_id, &path)?;
-            seek_read_padded(&fresh, file_off, buf).map_err(|_| err)?;
+            seek_read_padded(&fresh, file_off, &mut buf[..valid_len]).map_err(|_| err)?;
+        }
+        if valid_len < buf.len() {
+            buf[valid_len..].fill(0);
         }
         Ok(())
     }
@@ -897,7 +969,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
         let _gate = self.io_gate.read().unwrap();
         let slot_id = (offset >> SLOT_SHIFT) as u32;
         let file_off = offset & SLOT_OFFSET_MASK;
-        let (path, max_len, need_trunc) = {
+        let (path, max_len, pending_truncate) = {
             let reg = self.registry.read().unwrap();
             match reg.by_id.get(&slot_id) {
                 Some(e) => (e.full_path.clone(), e.file_size, e.pending_truncate),
@@ -912,16 +984,21 @@ impl BlockBackend for VirtualFileSpaceBackend {
             return Ok(());
         }
 
-        let file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
-        if need_trunc {
-            let _ = file.set_len(max_len);
-        }
+        let file = if let Some(cutoff) = pending_truncate {
+            let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), max_len)?;
+            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+                if entry.file_size == max_len && entry.pending_truncate == Some(cutoff) {
+                    entry.pending_truncate = None;
+                    entry.persisted_size = max_len;
+                }
+            }
+            f
+        } else {
+            self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?
+        };
         if let Err(err) = seek_write_all(&file, file_off, &data[..write_len]) {
             self.write_pool.lock().unwrap().evict_slot(slot_id);
             let fresh = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
-            if need_trunc {
-                let _ = fresh.set_len(max_len);
-            }
             seek_write_all(&fresh, file_off, &data[..write_len]).map_err(|_| err)?;
         }
 
@@ -931,9 +1008,6 @@ impl BlockBackend for VirtualFileSpaceBackend {
             if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if end_off > entry.persisted_size {
                     entry.persisted_size = end_off;
-                }
-                if need_trunc && entry.file_size == max_len {
-                    entry.pending_truncate = false;
                 }
             }
         }
@@ -957,6 +1031,17 @@ impl BlockBackend for VirtualFileSpaceBackend {
 
     fn flush(&self) -> io::Result<()> {
         self.sync_pending_items(true)?;
+        let handles: Vec<Arc<File>> = self
+            .write_pool
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(_, f, _)| Arc::clone(f))
+            .collect();
+        for f in handles {
+            f.sync_data()?;
+        }
         self.write_pool.lock().unwrap().clear();
         self.save_slot_table();
         Ok(())
@@ -988,7 +1073,7 @@ mod tests {
             target: TargetBackendConfig::DirectoryProxy { source_dir: dir.clone(), mount_point: None },
             block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
             l1_size_mb: 0, l1_read_ratio_percent: None,
-            l2_enabled: true, l2_storage_path: Some(dir.join("test.tcl2")), l2_size_mb: 4,
+            l2_enabled: true, l2_storage_path: Some(dir.join("test.tcl2")), l2_size_mb: 4, l2_auto_size: false,
             l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig { enabled: true, latency_secs: 120, ..DeferWriteConfig::default() },
@@ -1033,7 +1118,7 @@ mod tests {
             target: TargetBackendConfig::WindowsVolumeGroup { volume_letters: vec!["Y:".into(), "Z:".into()] },
             block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
             l1_size_mb: 1, l1_read_ratio_percent: Some(100),
-            l2_enabled: true, l2_storage_path: Some(dir.join("shared.tcl2")), l2_size_mb: 2,
+            l2_enabled: true, l2_storage_path: Some(dir.join("shared.tcl2")), l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: Some(100), l2_gather_interval: GatherInterval::Instant,
             l2_trim_enabled: true, defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
@@ -1162,7 +1247,7 @@ mod tests {
             l1_read_ratio_percent: None,
             l2_enabled: true,
             l2_storage_path: Some(dir.join("l2.tcl2")),
-            l2_size_mb: 2,
+            l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
             l2_trim_enabled: true,
@@ -1230,6 +1315,197 @@ mod tests {
             .read(VirtualFileSpaceBackend::virtual_offset(slot3, 0), &mut buf16)
             .unwrap();
         assert_eq!(buf16, vec![0xCCu8; 16384]);
+
+        engine.shutdown().unwrap();
+        drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrinking_overwritten_file_preserves_prefix_before_truncate_point() {
+        use std::os::windows::fs::MetadataExt;
+        use turbocache_core::{
+            BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig, DeferWriteMode,
+            GatherInterval, PrefetchConfig, TargetBackendConfig,
+        };
+
+        let dir = std::env::temp_dir().join(format!("turbocache-shrink-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source_dir = dir.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let file_path = source_dir.join("doc.bin");
+        // 原文件 16 KiB 内容为旧数据 0x11
+        fs::write(&file_path, vec![0x11u8; 16384]).unwrap();
+
+        let vfs = Arc::new(VirtualFileSpaceBackend::new(
+            source_dir.clone(),
+            dir.join("slots.bin"),
+        ));
+        let cfg = CacheTaskConfig {
+            id: "shrink-prefix".into(),
+            name: "缩短文件保留前半块".into(),
+            target: TargetBackendConfig::DirectoryProxy {
+                source_dir,
+                mount_point: None,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(dir.join("l2.tcl2")),
+            l2_size_mb: 2,
+            l2_auto_size: false,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig {
+                enabled: true,
+                latency_secs: 60,
+                mode: DeferWriteMode::Intelligent,
+                ignore_busy: false,
+                free_cache_on_written: false,
+                flush_on_sleep: true,
+                skip_flush_on_shutdown: false,
+            },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+
+        let meta = fs::metadata(&file_path).unwrap();
+        let (slot_id, _) = vfs.resolve_slot_for_open(
+            "doc.bin",
+            &file_path,
+            meta.file_size(),
+            meta.last_write_time(),
+            &engine,
+        );
+        let base = VirtualFileSpaceBackend::virtual_offset(slot_id, 0);
+
+        // 1. 延迟写入覆盖全部 16 KiB 为新数据 0x22
+        engine.write(base, &vec![0x22u8; 16384]).unwrap();
+        // 2. 缩短文件到 8 KiB（模拟 WinFsp cb_set_file_size）
+        engine.trim(base + 8192, 8192).unwrap();
+        vfs.mark_deferred_truncate(slot_id, 8192);
+        // 3. 刷盘并检查真实落盘文件：必须为 8 KiB 且全部是新数据 0x22！
+        engine.flush_all().unwrap();
+        let on_disk = fs::read(&file_path).unwrap();
+        assert_eq!(on_disk.len(), 8192);
+        assert_eq!(on_disk, vec![0x22u8; 8192], "缩短文件后前 8 KiB 必须是新数据 0x22，不能回退成旧数据 0x11");
+
+        // A length change alone must reach the source, even with no dirty blocks.
+        engine.resize_file(base, 32768, || 8192, |_| {
+            vfs.resize_physical(slot_id, &file_path, 32768)
+        }).unwrap();
+        assert_eq!(fs::metadata(&file_path).unwrap().len(), 32768);
+
+        engine.write(base + 8192, &[0x33; 24576]).unwrap();
+        engine.flush_all().unwrap();
+        let before = fs::read(&file_path).unwrap();
+        assert_eq!(&before[8192..], &[0x33; 24576]);
+
+        // Regrow before the pending shrink reaches the source. The old tail must
+        // not reappear after flushing, and the prefix must survive unchanged.
+        engine.resize_file(base, 8192, || 32768, |_| {
+            vfs.mark_deferred_truncate(slot_id, 8192);
+            Ok(())
+        }).unwrap();
+        engine.resize_file(base, 32768, || 8192, |_| {
+            vfs.resize_physical(slot_id, &file_path, 32768)
+        }).unwrap();
+        engine.flush_all().unwrap();
+        let regrown = fs::read(&file_path).unwrap();
+        assert_eq!(&regrown[..8192], &before[..8192]);
+        assert_eq!(&regrown[8192..], &[0; 24576]);
+
+        engine.shutdown().unwrap();
+        drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_rolls_back_size_on_error_and_apply_source_size_retries_stale_handle() {
+        use std::os::windows::fs::MetadataExt;
+        use turbocache_core::{
+            BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig, DeferWriteMode,
+            GatherInterval, PrefetchConfig, TargetBackendConfig,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache-write-rollback-retry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let source_dir = dir.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let file_path = source_dir.join("sample.bin");
+        fs::write(&file_path, vec![0x44u8; 8192]).unwrap();
+
+        let vfs = Arc::new(VirtualFileSpaceBackend::new(
+            source_dir.clone(),
+            dir.join("slots.bin"),
+        ));
+        let cfg = CacheTaskConfig {
+            id: "write-rollback".into(),
+            name: "写入失败回滚与过期句柄重试".into(),
+            target: TargetBackendConfig::DirectoryProxy {
+                source_dir,
+                mount_point: None,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(dir.join("l2.tcl2")),
+            l2_size_mb: 2,
+            l2_auto_size: false,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig {
+                enabled: true,
+                latency_secs: 60,
+                mode: DeferWriteMode::Intelligent,
+                ignore_busy: false,
+                free_cache_on_written: false,
+                flush_on_sleep: true,
+                skip_flush_on_shutdown: false,
+            },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+        let meta = fs::metadata(&file_path).unwrap();
+        let (slot_id, _) = vfs.resolve_slot_for_open(
+            "sample.bin",
+            &file_path,
+            meta.file_size(),
+            meta.last_write_time(),
+            &engine,
+        );
+
+        // 1. 冻结引擎后调用 write_file：应直接报错且逻辑文件长度保持 8192（不会涨到 16384）
+        engine.freeze_io();
+        let err = engine.write_file(
+            &[0x55u8; 8192],
+            || {
+                vfs.grow_slot_size(slot_id, 16384);
+                Some((VirtualFileSpaceBackend::virtual_offset(slot_id, 8192), 8192, (8192u64, 16384u64)))
+            },
+            |_| {},
+            |&(prev, next)| vfs.rollback_grown_slot_size(slot_id, prev, next),
+        );
+        assert!(err.is_err());
+        assert_eq!(vfs.logical_size_by_rel("sample.bin"), Some(8192));
+        engine.thaw_io();
+
+        // 2. 在 write_pool 放入一个只读句柄模拟失效/权限异常的过期 SMB 句柄：
+        //    apply_source_size_with_retry 应自动驱逐旧句柄并重开读写句柄完成截断！
+        let ro_handle = Arc::new(OpenOptions::new().read(true).open(&file_path).unwrap());
+        vfs.register_write_handle(slot_id, ro_handle);
+        vfs.resize_physical(slot_id, &file_path, 4096).unwrap();
+        assert_eq!(fs::metadata(&file_path).unwrap().len(), 4096);
+        assert_eq!(vfs.logical_size_by_rel("sample.bin"), Some(4096));
 
         engine.shutdown().unwrap();
         drop(engine);

@@ -94,6 +94,10 @@ impl L1RamCache {
         self.blocks.contains_key(&block_id)
     }
 
+    pub fn is_dirty(&self, block_id: u64) -> bool {
+        self.dirty_set.contains(&block_id)
+    }
+
     pub fn get(&mut self, block_id: u64) -> Option<&[u8]> {
         if self.blocks.contains_key(&block_id) {
             self.evictor.touch(block_id);
@@ -319,6 +323,12 @@ impl L1RamCache {
         for &bid in &dirty {
             self.evictor.insert(bid, false);
         }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.blocks.clear();
+        self.dirty_set.clear();
+        self.evictor.clear();
     }
 
     pub fn top_hot_blocks(&self, limit: usize) -> Vec<u64> {

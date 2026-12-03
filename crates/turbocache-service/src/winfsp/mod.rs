@@ -465,11 +465,18 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
 }
 
 unsafe extern "system" fn cb_get_file_info(
-    _fs: *mut FspFileSystemHead,
+    fs: *mut FspFileSystemHead,
     ctx: *mut c_void,
     file_info: *mut FspFileInfo,
 ) -> i32 {
+    let st = fs_state(fs);
     let h = &*(ctx as *const OpenHandle);
+    if !h.is_dir {
+        let source_key = st.slot_key(&h.rel_key_lower);
+        if let Some(sz) = st.backend.logical_size_by_rel(&source_key) {
+            h.file_size.store(sz, Ordering::Relaxed);
+        }
+    }
     h.snapshot_file_info(&mut *file_info);
     STATUS_SUCCESS
 }
@@ -487,7 +494,12 @@ unsafe extern "system" fn cb_read(
     if h.is_dir {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    let file_size = h.file_size.load(Ordering::Relaxed);
+    let source_key = st.slot_key(&h.rel_key_lower);
+    let file_size = st
+        .backend
+        .logical_size_by_rel(&source_key)
+        .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed));
+    h.file_size.store(file_size, Ordering::Relaxed);
     if offset >= file_size {
         *p_bytes = 0;
         return STATUS_END_OF_FILE;
@@ -534,49 +546,76 @@ unsafe extern "system" fn cb_write(
     if h.is_dir {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    let cur_size = h.file_size.load(Ordering::Relaxed);
-    let actual_off = if write_to_eof != 0 { cur_size } else { offset };
-    let write_len = if constrained_io != 0 {
-        if actual_off >= cur_size {
+    let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
+    let source_key = st.slot_key(&h.rel_key_lower);
+    let slice = if length == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(buffer as *const u8, length as usize)
+    };
+    let write_res = st.engine.write_file(
+        slice,
+        || {
+            let cur_size = st
+                .backend
+                .logical_size_by_rel(&source_key)
+                .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed));
+            h.file_size.store(cur_size, Ordering::Relaxed);
+            let actual_off = if write_to_eof != 0 { cur_size } else { offset };
+            let write_len = if constrained_io != 0 {
+                if actual_off >= cur_size {
+                    return None;
+                }
+                (length as u64).min(cur_size - actual_off) as usize
+            } else {
+                length as usize
+            };
+            if write_len == 0 {
+                return None;
+            }
+            let new_size = cur_size.max(actual_off + write_len as u64);
+            if new_size > cur_size {
+                st.backend.grow_slot_size(slot_id, new_size);
+            }
+            let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, actual_off);
+            Some((voff, write_len, (cur_size, new_size, write_len)))
+        },
+        |&(cur_size, new_size, _)| {
+            if new_size > cur_size {
+                h.file_size.store(new_size, Ordering::Relaxed);
+            }
+            if !h.wrote_any.swap(true, Ordering::Relaxed) || new_size > cur_size {
+                st.invalidate_meta(&h.rel_key_lower);
+            }
+        },
+        |&(cur_size, new_size, _)| {
+            if new_size > cur_size {
+                st.backend.rollback_grown_slot_size(slot_id, cur_size, new_size);
+                h.file_size.store(cur_size, Ordering::Relaxed);
+            }
+        },
+    );
+    match write_res {
+        Ok(Some((_, _, write_len))) => {
+            st.stats.write.fetch_add(write_len as u64, Ordering::Relaxed);
+            *p_bytes = write_len as u32;
+            if !file_info.is_null() {
+                h.snapshot_file_info(&mut *file_info);
+            }
+            STATUS_SUCCESS
+        }
+        Ok(None) => {
             *p_bytes = 0;
             if !file_info.is_null() {
                 let _ = cb_get_file_info(fs, ctx, file_info);
             }
-            return STATUS_SUCCESS;
+            STATUS_SUCCESS
         }
-        (length as u64).min(cur_size - actual_off) as usize
-    } else {
-        length as usize
-    };
-    if write_len == 0 {
-        *p_bytes = 0;
-        if !file_info.is_null() {
-            let _ = cb_get_file_info(fs, ctx, file_info);
+        Err(e) => {
+            *p_bytes = 0;
+            io_err_to_ntstatus(e)
         }
-        return STATUS_SUCCESS;
     }
-
-    let new_size = cur_size.max(actual_off + write_len as u64);
-    let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-    if new_size > cur_size {
-        h.file_size.store(new_size, Ordering::Relaxed);
-        st.backend.update_slot_size(slot_id, new_size, None, false);
-    }
-    if !h.wrote_any.swap(true, Ordering::Relaxed) || new_size > cur_size {
-        st.invalidate_meta(&h.rel_key_lower);
-    }
-
-    let slice = std::slice::from_raw_parts(buffer as *const u8, write_len);
-    let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, actual_off);
-    if let Err(e) = st.engine.write(voff, slice) {
-        return io_err_to_ntstatus(e);
-    }
-    st.stats.write.fetch_add(write_len as u64, Ordering::Relaxed);
-    *p_bytes = write_len as u32;
-    if !file_info.is_null() {
-        h.snapshot_file_info(&mut *file_info);
-    }
-    STATUS_SUCCESS
 }
 
 unsafe extern "system" fn cb_flush(
@@ -625,19 +664,26 @@ unsafe extern "system" fn cb_set_file_size(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     if set_allocation_size == 0 {
-        st.invalidate_meta(&h.rel_key_lower);
-        let old_size = h.file_size.swap(new_size, Ordering::Relaxed);
         let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-        if new_size < old_size {
-            let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, new_size);
-            let _ = st.engine.trim(voff, old_size - new_size);
-            if st.engine.is_defer_write_enabled() {
-                st.backend.mark_deferred_truncate(slot_id, new_size);
-            } else if let Err(e) = st.backend.truncate_physical(slot_id, &h.full_path, new_size) {
-                return io_err_to_ntstatus(e);
-            }
-        } else {
-            st.backend.update_slot_size(slot_id, new_size, None, false);
+        let source_key = st.slot_key(&h.rel_key_lower);
+        let result = st.engine.resize_file(
+            VirtualFileSpaceBackend::virtual_offset(slot_id, 0),
+            new_size,
+            || st.backend.logical_size_by_rel(&source_key)
+                .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed)),
+            |old_size| {
+                if new_size < old_size && st.engine.is_defer_write_enabled() {
+                    st.backend.mark_deferred_truncate(slot_id, new_size);
+                } else if new_size != old_size {
+                    st.backend.resize_physical(slot_id, &h.full_path, new_size)?;
+                }
+                h.file_size.store(new_size, Ordering::Relaxed);
+                st.invalidate_meta(&h.rel_key_lower);
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            return io_err_to_ntstatus(e);
         }
     }
     if !file_info.is_null() {

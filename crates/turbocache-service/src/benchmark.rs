@@ -24,6 +24,8 @@ pub struct BenchmarkRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkMetricPair {
+    #[serde(default)]
+    pub category: String,
     pub name: String,
     pub unit: String,
     pub direct_value: f64,
@@ -33,8 +35,19 @@ pub struct BenchmarkMetricPair {
 
 impl BenchmarkMetricPair {
     fn new(name: &str, unit: &str, direct: f64, cached: f64) -> Self {
+        Self::categorized("", name, unit, direct, cached)
+    }
+
+    pub(crate) fn categorized(
+        category: &str,
+        name: &str,
+        unit: &str,
+        direct: f64,
+        cached: f64,
+    ) -> Self {
         let round = |v: f64| (v * 100.0).round() / 100.0;
         Self {
+            category: category.into(),
             name: name.into(),
             unit: unit.into(),
             direct_value: round(direct),
@@ -90,7 +103,7 @@ pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport
         l1_read_ratio_percent: None,
         l2_enabled: true,
         l2_storage_path: Some(l2_path),
-        l2_size_mb: (data_size_mb * 2).max(32),
+        l2_size_mb: (data_size_mb * 2).max(32), l2_auto_size: false,
         l2_read_ratio_percent: Some(100),
         l2_gather_interval: GatherInterval::Instant,
         l2_trim_enabled: true,

@@ -79,6 +79,7 @@ namespace TurboCache.Wpf.Models
         public bool l2_enabled { get; set; }
         public string l2_storage_path { get; set; }
         public long l2_size_mb { get; set; } = 128;
+        public bool l2_auto_size { get; set; }
         public int? l2_read_ratio_percent { get; set; } = null;
         public string l2_gather_interval { get; set; } = "Fast";
         public bool l2_trim_enabled { get; set; } = true;
@@ -178,7 +179,8 @@ namespace TurboCache.Wpf.Models
         public bool CanEject => CanOpenDrive || disconnect_failed;
         public bool CanBenchmark => CanOpenDrive && metrics?.paused != true;
         public bool CanControlCache => !NeedsConnection && !native_volume_active && !native_volume_paused;
-        public bool CanEdit => !device_offline && !disconnect_failed;
+        public bool CanEdit => !disconnect_failed && !pending_offline_writes && (!device_offline || DirtyBytes == 0);
+        public bool CanClearCache => !disconnect_failed && (CanControlCache || native_volume_active || NeedsConnection);
         public bool CanDelete => !disconnect_failed && !pending_offline_writes && (!device_offline || DirtyBytes == 0);
         public long DirtyBytes => (metrics?.l1_dirty_bytes ?? 0) + (metrics?.l2_dirty_bytes ?? 0);
         public string DriveDisplay => mounted_drives?.Count > 1 ? string.Join("、", mounted_drives) : mounted_drive;
@@ -192,7 +194,7 @@ namespace TurboCache.Wpf.Models
             : device_offline ? (pending_offline_writes ? "待写数据保留，等待原盘" : "等待原盘连接")
             : safely_detached
             ? "已断开加速，可手动重新接管"
-            : $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? config.l2_size_mb : 0)}MB | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
+            : $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? (config.l2_auto_size ? $"{config.l2_size_mb}MB 自动" : $"{config.l2_size_mb}MB") : "0MB")} | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
         public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
         public bool IsNetworkSource
         {
@@ -257,8 +259,12 @@ namespace TurboCache.Wpf.Models
         public bool shared { get; set; }
         public List<string> used_by_task_ids { get; set; } = new List<string>();
         public long allocated_mb { get; set; }
+        public List<string> auto_task_ids { get; set; } = new List<string>();
+        public long fixed_allocated_mb { get; set; }
         public string StatusLabel => shared
-            ? $"共享 · {used_by_task_ids.Count} 个任务 · 剩 {Math.Max(0, size_mb - allocated_mb)} MiB"
+            ? (auto_task_ids?.Count > 0
+                ? $"共享 · {used_by_task_ids.Count} 任务 ({auto_task_ids.Count} 自动) · 固定 {fixed_allocated_mb} / {size_mb} MiB"
+                : $"共享 · {used_by_task_ids.Count} 个任务 · 剩 {Math.Max(0, size_mb - allocated_mb)} MiB")
             : string.IsNullOrEmpty(used_by_task_id) ? "可用" : $"已分配 · {used_by_task_id}";
         public string id { get; set; }
         public string name { get; set; }
@@ -274,12 +280,14 @@ namespace TurboCache.Wpf.Models
 
     public class BenchmarkMetricPair
     {
+        public string category { get; set; }
         public string name { get; set; }
         public string unit { get; set; }
         public double direct_value { get; set; }
         public double cached_value { get; set; }
         public double speedup_factor { get; set; }
 
+        public string CategoryDisplay => string.IsNullOrEmpty(category) ? "单文件" : category;
         public string DirectDisplay => $"{direct_value:F2} {unit}";
         public string CachedDisplay => $"{cached_value:F2} {unit}";
         public string SpeedupDisplay => $"{speedup_factor:F2}x";
@@ -287,7 +295,10 @@ namespace TurboCache.Wpf.Models
 
     public class BenchmarkReport
     {
+        public string suite { get; set; }
         public long data_size_mb { get; set; }
+        public int multi_file_count { get; set; }
+        public int multi_file_kb { get; set; }
         public string direct_path { get; set; }
         public string cached_path { get; set; }
         public bool unbuffered_reads { get; set; }

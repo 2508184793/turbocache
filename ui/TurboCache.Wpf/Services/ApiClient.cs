@@ -234,16 +234,16 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Delete, $"/api/tasks/{taskId}", null);
         }
 
-        public async Task TaskActionAsync(string taskId, string action)
+        public async Task TaskActionAsync(string taskId, string action, object body = null)
         {
             if (action == "pause" || action == "resume")
             {
                 using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
-                    await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null, client);
+                    await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", body, client);
             }
             else
             {
-                await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", null);
+                await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", body);
             }
         }
 
@@ -358,12 +358,27 @@ namespace TurboCache.Wpf.Services
                     + "结束进程可能丢失尚未写回的数据。");
         }
 
-        public async Task<BenchmarkReport> RunTaskBenchmarkAsync(string taskId, long sizeMb, string volumeLetter)
+        public async Task<BenchmarkReport> RunTaskBenchmarkAsync(
+            string taskId,
+            long sizeMb,
+            string volumeLetter,
+            string suite = "full",
+            int? multiFileCount = null)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
             using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
             {
-                var raw = await SendJsonAsync(HttpMethod.Post, path, new { data_size_mb = sizeMb, volume_letter = volumeLetter }, client);
+                var raw = await SendJsonAsync(
+                    HttpMethod.Post,
+                    path,
+                    new
+                    {
+                        data_size_mb = sizeMb,
+                        volume_letter = volumeLetter,
+                        suite = suite,
+                        multi_file_count = multiFileCount,
+                    },
+                    client);
                 return _json.Deserialize<BenchmarkReport>(raw);
             }
         }

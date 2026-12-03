@@ -3,7 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="所选任务的读写跑分"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="740" Height="480" ResizeMode="NoResize"
+        Width="860" Height="620" MinWidth="760" MinHeight="480"
+        ResizeMode="CanResizeWithGrip"
         WindowStartupLocation="CenterOwner"
         Background="#F3F6FA">
     <Grid Margin="14">
@@ -18,24 +19,39 @@
                 <TextBlock x:Name="TxtTask" FontWeight="SemiBold"/>
                 <TextBlock x:Name="TxtPaths" TextTrimming="CharacterEllipsis"
                            Foreground="{StaticResource TextMutedBrush}" Margin="0,4,0,10"/>
-                <StackPanel Orientation="Horizontal">
-                    <Label Content="每条路径的测试数据量（MiB）" Target="{Binding ElementName=TxtSizeMb}"
+                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Label Content="测试套件" Padding="0" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <ComboBox x:Name="CmbSuite" Width="178" Margin="0,0,14,0" SelectionChanged="CmbSuite_SelectionChanged">
+                        <ComboBoxItem Content="全面测试（单文件+并发+多文件）" Tag="full" IsSelected="True"/>
+                        <ComboBoxItem Content="快速单文件（5 项）" Tag="quick"/>
+                        <ComboBoxItem Content="专项多文件（4 项）" Tag="multi_file"/>
+                    </ComboBox>
+
+                    <Label Content="单文件（MiB）" Target="{Binding ElementName=TxtSizeMb}"
                            Padding="0" VerticalAlignment="Center"/>
-                    <TextBox x:Name="TxtSizeMb" Width="64" Text="32" VerticalContentAlignment="Center" Margin="8,0,16,0"/>
-                    <ComboBox x:Name="CmbBenchmarkVolume" Width="76" Margin="0,0,12,0" Visibility="Collapsed"/>
+                    <TextBox x:Name="TxtSizeMb" Width="56" Text="32" VerticalContentAlignment="Center" Margin="6,0,14,0"/>
+
+                    <Label Content="小文件数（×64KiB）" Target="{Binding ElementName=TxtMultiCount}"
+                           Padding="0" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TxtMultiCount" Width="54" Text="64" VerticalContentAlignment="Center" Margin="6,0,14,0"
+                             ToolTip="多文件测试创建的 64 KiB 小文件数量（16 ~ 256）"/>
+
+                    <ComboBox x:Name="CmbBenchmarkVolume" Width="74" Margin="0,0,12,0" Visibility="Collapsed"/>
                     <Button x:Name="BtnRun" Content="开始对比" Style="{StaticResource PrimaryBtn}" Margin="0" Click="BtnRun_Click"/>
-                </StackPanel>
+                </WrapPanel>
             </StackPanel>
         </Border>
 
         <Border Grid.Row="1" Style="{StaticResource CardBorder}">
             <DockPanel>
-                <TextBlock x:Name="TxtSummary" DockPanel.Dock="Top" Text="使用任务当前配置，在源路径建立临时测试文件。"
+                <TextBlock x:Name="TxtSummary" DockPanel.Dock="Top"
+                           Text="使用任务当前配置，在源路径建立临时文件并自动清理。全面测试涵盖顺序/随机、4 线程并发、70读/30写混合与多小文件批量读写。"
                            TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10"/>
                 <DataGrid x:Name="GridBench" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
-                          BorderThickness="0" Background="White" RowHeight="34" FontSize="13">
+                          BorderThickness="0" Background="White" RowHeight="32" FontSize="13">
                     <DataGrid.Columns>
-                        <DataGridTextColumn Header="测试项目" Binding="{Binding name, Mode=OneWay}" Width="240"/>
+                        <DataGridTextColumn Header="分类" Binding="{Binding CategoryDisplay, Mode=OneWay}" Width="86"/>
+                        <DataGridTextColumn Header="测试项目" Binding="{Binding name, Mode=OneWay}" Width="260"/>
                         <DataGridTextColumn Header="源路径直通" Binding="{Binding DirectDisplay, Mode=OneWay}" Width="140"/>
                         <DataGridTextColumn Header="任务加速路径" Binding="{Binding CachedDisplay, Mode=OneWay}" Width="150" FontWeight="Bold"/>
                         <DataGridTextColumn Header="加速倍率" Binding="{Binding SpeedupDisplay, Mode=OneWay}" Width="*" FontWeight="Bold"/>
@@ -45,7 +61,11 @@
         </Border>
 
         <DockPanel Grid.Row="2" Margin="0,10,0,0" LastChildFill="True">
-            <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="BtnCopy" Content="复制报告" Style="{StaticResource ToolbarBtn}" Width="88" Margin="0,0,8,0"
+                        IsEnabled="False" Click="BtnCopy_Click"/>
+                <Button Content="关闭" Style="{StaticResource ToolbarBtn}" Width="84" Margin="0" Click="BtnClose_Click"/>
+            </StackPanel>
             <TextBlock x:Name="TxtReadMode" Text="命中量来自任务计数器。"
                        TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
         </DockPanel>

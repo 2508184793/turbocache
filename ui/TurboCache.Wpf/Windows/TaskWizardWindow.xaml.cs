@@ -20,7 +20,7 @@ namespace TurboCache.Wpf.Windows
         private bool _syncingRatio;
         public CacheTaskConfig ResultConfig { get; private set; }
 
-        public TaskWizardWindow(ApiClient api, SystemInfo sysInfo, List<L2StorageVolume> l2Volumes, CacheTaskConfig editing)
+        public TaskWizardWindow(ApiClient api, SystemInfo sysInfo, List<L2StorageVolume> l2Volumes, CacheTaskConfig editing, bool allowEditVolumes = true)
         {
             InitializeComponent();
             _api = api;
@@ -67,6 +67,7 @@ namespace TurboCache.Wpf.Windows
                 CmbVolumePicker.SelectedIndex = 0;
             }
 
+            ChkL2AutoSize.IsChecked = _editing?.l2_auto_size == true;
             LoadL2Volumes(l2Volumes, _editing?.l2_storage_path, _editing?.l2_size_mb.ToString());
 
             if (_editing != null)
@@ -96,8 +97,8 @@ namespace TurboCache.Wpf.Windows
                     ChkLockCache.IsChecked = _editing.prefetch.lock_cache_content;
                 }
                 CmbBackendType.IsEnabled = false;
-                CmbVolumePicker.IsEnabled = _editing.target?.ContainsKey("WindowsVolume") == true
-                    || _editing.target?.ContainsKey("WindowsVolumeGroup") == true;
+                CmbVolumePicker.IsEnabled = allowEditVolumes && (_editing.target?.ContainsKey("WindowsVolume") == true
+                    || _editing.target?.ContainsKey("WindowsVolumeGroup") == true);
                 TxtTargetPath.IsEnabled = false;
                 BtnBrowseTarget.IsEnabled = false;
                 PanelPresets.Visibility = Visibility.Collapsed;
@@ -134,12 +135,36 @@ namespace TurboCache.Wpf.Windows
 
         private L2StorageVolume SelectedL2 => (CmbL2Volume.SelectedItem as ComboBoxItem)?.Tag as L2StorageVolume;
 
+        private (long elasticMb, int otherAutoCount) SharedPoolElasticInfo(L2StorageVolume volume)
+        {
+            bool editingSame = _editing != null
+                && _editing.l2_enabled
+                && string.Equals(_editing.l2_storage_path, volume.path, StringComparison.OrdinalIgnoreCase);
+            bool editingWasAuto = editingSame && volume.auto_task_ids != null
+                && volume.auto_task_ids.Any(id => string.Equals(id, _editing.id, StringComparison.Ordinal));
+            long ownFixed = (editingSame && !editingWasAuto) ? _editing.l2_size_mb : 0;
+            long otherFixed = Math.Max(0, volume.fixed_allocated_mb - ownFixed);
+            int otherAuto = volume.auto_task_ids == null
+                ? 0
+                : volume.auto_task_ids.Count(id => !string.Equals(id, _editing?.id, StringComparison.Ordinal));
+            long elastic = Math.Max(0, volume.size_mb - otherFixed);
+            return (elastic, otherAuto);
+        }
+
+        private long PredictedAutoL2Mb(L2StorageVolume volume)
+        {
+            if (volume == null || !volume.shared) return volume?.size_mb ?? 0;
+            var (elastic, otherAuto) = SharedPoolElasticInfo(volume);
+            long n = otherAuto + 1;
+            return elastic >= n ? elastic / n : 0;
+        }
+
         private long AvailableL2Mb(L2StorageVolume volume)
         {
+            if (volume == null) return 0;
             if (!volume.shared) return volume.size_mb;
-            long existing = string.Equals(_editing?.l2_storage_path, volume.path, StringComparison.OrdinalIgnoreCase)
-                ? _editing.l2_size_mb : 0;
-            return Math.Max(0, volume.size_mb - volume.allocated_mb + existing);
+            var (elastic, otherAuto) = SharedPoolElasticInfo(volume);
+            return Math.Max(0, elastic - otherAuto);
         }
 
         private void LoadL2Volumes(List<L2StorageVolume> volumes, string selectedPath, string capacity)
@@ -147,12 +172,19 @@ namespace TurboCache.Wpf.Windows
             CmbL2Volume.Items.Clear();
             foreach (var volume in volumes)
             {
+                long avail = AvailableL2Mb(volume);
+                long predAuto = PredictedAutoL2Mb(volume);
+                bool canSelect = volume.shared
+                    ? predAuto >= 1
+                    : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id;
+                string label = volume.shared
+                    ? $"{volume.name} · 共享池 {volume.size_mb} MiB（自动约 {predAuto} MiB）· {volume.path}"
+                    : $"{volume.name} · 可分配 {avail} MiB · {volume.path}";
                 var item = new ComboBoxItem
                 {
-                    Content = $"{volume.name} · 可分配 {AvailableL2Mb(volume)} MiB · {volume.path}",
+                    Content = label,
                     ToolTip = volume.StatusLabel,
-                    IsEnabled = volume.shared ? AvailableL2Mb(volume) > 0
-                        : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id,
+                    IsEnabled = canSelect,
                     Tag = volume
                 };
                 CmbL2Volume.Items.Add(item);
@@ -172,7 +204,11 @@ namespace TurboCache.Wpf.Windows
                 CmbL2Volume.SelectedItem = item;
             }
             if (SelectedL2 != null)
-                TxtL2Mb.Text = capacity;
+            {
+                TxtL2Mb.Text = (SelectedL2.shared && ChkL2AutoSize.IsChecked == true)
+                    ? PredictedAutoL2Mb(SelectedL2).ToString()
+                    : capacity;
+            }
         }
 
         private async void BtnManageL2_Click(object sender, RoutedEventArgs e)
@@ -193,7 +229,46 @@ namespace TurboCache.Wpf.Windows
         private void CmbL2Volume_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_initialized) return;
-            TxtL2Mb.Text = SelectedL2 == null ? "" : AvailableL2Mb(SelectedL2).ToString();
+            _syncingRatio = true;
+            try
+            {
+                if (SelectedL2 == null)
+                {
+                    ChkL2AutoSize.IsChecked = false;
+                    TxtL2Mb.Text = "";
+                }
+                else if (SelectedL2.shared)
+                {
+                    bool keepEditingFixed = _editing != null
+                        && !_editing.l2_auto_size
+                        && string.Equals(_editing.l2_storage_path, SelectedL2.path, StringComparison.OrdinalIgnoreCase);
+                    ChkL2AutoSize.IsChecked = !keepEditingFixed;
+                    TxtL2Mb.Text = ChkL2AutoSize.IsChecked == true
+                        ? PredictedAutoL2Mb(SelectedL2).ToString()
+                        : AvailableL2Mb(SelectedL2).ToString();
+                }
+                else
+                {
+                    ChkL2AutoSize.IsChecked = false;
+                    TxtL2Mb.Text = AvailableL2Mb(SelectedL2).ToString();
+                }
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+            UpdateCacheOptions();
+        }
+
+        private void ChkL2AutoSize_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            if (SelectedL2 != null && SelectedL2.shared)
+            {
+                TxtL2Mb.Text = ChkL2AutoSize.IsChecked == true
+                    ? PredictedAutoL2Mb(SelectedL2).ToString()
+                    : AvailableL2Mb(SelectedL2).ToString();
+            }
             UpdateCacheOptions();
         }
 
@@ -412,10 +487,16 @@ namespace TurboCache.Wpf.Windows
             var useL2 = ChkL2Enabled.IsChecked == true;
             CmbL2Volume.IsEnabled = useL2;
             CmbGather.IsEnabled = ChkL2Trim.IsEnabled = useL2;
-            TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null;
-            TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 != null
-                ? $"此任务可分配 {AvailableL2Mb(SelectedL2)} MiB"
-                : "选择可用存储，或先在「管理 L2」中创建。";
+            bool isSharedL2 = useL2 && SelectedL2 != null && SelectedL2.shared;
+            ChkL2AutoSize.Visibility = isSharedL2 ? Visibility.Visible : Visibility.Collapsed;
+            ChkL2AutoSize.IsEnabled = isSharedL2;
+            bool l2AutoSize = isSharedL2 && ChkL2AutoSize.IsChecked == true;
+            TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null && !l2AutoSize;
+            TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 == null
+                ? "选择可用存储，或先在「管理 L2」中创建。"
+                : l2AutoSize
+                ? $"自动平分池内剩余空间（预计 {PredictedAutoL2Mb(SelectedL2):N0} MiB，增删自动任务或改池容量自动再平衡）"
+                : $"此任务可分配最多 {AvailableL2Mb(SelectedL2):N0} MiB";
 
             long l1Mb = long.TryParse(TxtL1Mb.Text, out long mb1) && mb1 > 0 ? mb1 : 0;
             long l2Mb = useL2 && long.TryParse(TxtL2Mb.Text, out long mb2) && mb2 > 0 ? mb2 : 0;
@@ -755,11 +836,24 @@ namespace TurboCache.Wpf.Windows
                 MessageBox.Show("请先在“L2 存储管理”创建一个 L2 二级缓存卷，或取消勾选启用 L2。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
+            bool l2AutoSize = l2Enabled && chosenL2.shared && ChkL2AutoSize.IsChecked == true;
             long l2Mb = 0;
-            if (l2Enabled && (!long.TryParse(TxtL2Mb.Text, out l2Mb) || l2Mb < 1 || l2Mb > AvailableL2Mb(chosenL2)))
+            if (l2Enabled)
             {
-                MessageBox.Show($"L2 任务容量必须在 1 到 {AvailableL2Mb(chosenL2)} MiB 之间。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                if (l2AutoSize)
+                {
+                    l2Mb = PredictedAutoL2Mb(chosenL2);
+                    if (l2Mb < 1)
+                    {
+                        MessageBox.Show("该共享 L2 存储池当前没有足够的剩余空间供自动分配，请增大池容量或减少固定任务配额。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                }
+                else if (!long.TryParse(TxtL2Mb.Text, out l2Mb) || l2Mb < 1 || l2Mb > AvailableL2Mb(chosenL2))
+                {
+                    MessageBox.Show($"L2 任务容量必须在 1 到 {AvailableL2Mb(chosenL2)} MiB 之间。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
             }
             var strategy = (CmbStrategy.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ReadWrite";
             int? l1ReadRatio = l1Mb > 0 ? SelectedL1ReadRatio : null;
@@ -838,6 +932,7 @@ namespace TurboCache.Wpf.Windows
                 l2_enabled = l2Enabled,
                 l2_storage_path = l2Enabled ? chosenL2.path : null,
                 l2_size_mb = l2Mb,
+                l2_auto_size = l2AutoSize,
                 l2_read_ratio_percent = l2ReadRatio,
                 l2_gather_interval = (CmbGather.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Fast",
                 l2_trim_enabled = ChkL2Trim.IsChecked == true,

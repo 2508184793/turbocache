@@ -121,6 +121,13 @@ impl AdaptiveLruLfu {
         self.tick = 0;
     }
 
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.protected_limit = ((capacity as f64) * 0.75).round() as usize;
+        self.aging_interval = (capacity.max(64) as u64) * 4;
+        self.rebalance_protected();
+    }
+
     /// 选择一个可淘汰的块（跳过脏块由调用方通过 can_evict 谓词控制，支持 Lock Cache）
     pub fn select_victim<F>(&mut self, lock_protected: bool, mut can_evict: F) -> Option<u64>
     where

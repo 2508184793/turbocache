@@ -709,7 +709,7 @@ namespace TurboCache.Wpf.Windows
             BtnEditTask.IsEnabled = hasTask && !busy && t.CanEdit;
             BtnPauseResume.IsEnabled = hasTask && _deviceActionTaskId == null;
             BtnFlush.IsEnabled = cacheAvailable;
-            BtnClear.IsEnabled = cacheAvailable || (!busy && t?.native_volume_active == true);
+            BtnClear.IsEnabled = hasTask && !busy && t.CanClearCache;
             BtnReset.IsEnabled = cacheAvailable;
             BtnDelete.IsEnabled = hasTask && !busy && t.CanDelete;
             BtnBenchmark.IsEnabled = hasTask && !busy && t.CanBenchmark;
@@ -882,7 +882,7 @@ namespace TurboCache.Wpf.Windows
             MnuTaskEdit.IsEnabled = !busy && t.CanEdit;
             MnuTaskPauseResume.IsEnabled = _deviceActionTaskId == null;
             MnuTaskFlush.IsEnabled = cacheAvailable;
-            MnuTaskClear.IsEnabled = cacheAvailable || (!busy && t.native_volume_active);
+            MnuTaskClear.IsEnabled = !busy && t.CanClearCache;
             MnuTaskReset.IsEnabled = cacheAvailable;
             MnuTaskDelete.IsEnabled = !busy && t.CanDelete;
         }
@@ -929,7 +929,7 @@ namespace TurboCache.Wpf.Windows
             try
             {
                 var l2s = await _api.GetL2StoragesAsync();
-                var win = new TaskWizardWindow(_api, _sysInfo, l2s, editing) { Owner = this };
+                var win = new TaskWizardWindow(_api, _sysInfo, l2s, editing, allowEditVolumes: task.takeover_active) { Owner = this };
                 if (win.ShowDialog() == true && win.ResultConfig != null)
                 {
                     await _api.UpdateTaskAsync(editing.id, win.ResultConfig);
@@ -1052,10 +1052,30 @@ namespace TurboCache.Wpf.Windows
         private async void BtnClear_Click(object sender, RoutedEventArgs e)
         {
             if (CurrentTask == null) return;
+            var task = CurrentTask;
+            if (task?.CanClearCache != true || DeviceActionRunning(task)) return;
+
+            bool hasOfflineDirty = task.NeedsConnection && (task.pending_offline_writes || task.DirtyBytes > 0);
+            object payload = null;
+            if (hasOfflineDirty)
+            {
+                string sizeHint = task.DirtyBytes > 0 ? $"（约 {FmtMb(task.DirtyBytes)}）" : "";
+                var confirm = MessageBox.Show(
+                    this,
+                    $"任务「{task.config.name}」当前未连接原盘，且仍有未落盘的待写数据{sizeHint}。\n\n强制清空缓存将【永久丢弃】这些尚未写入原盘的数据，同时解除该任务的编辑与删除限制。\n\n确定要放弃待写数据并强制清空缓存吗？",
+                    "确认强制清空离线缓存",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (confirm != MessageBoxResult.Yes) return;
+                payload = new { force = true };
+            }
+
             try
             {
-                await _api.TaskActionAsync(CurrentTask.config.id, "clear");
-                TxtStatus.Text = "已刷盘并清空任务缓存内容";
+                await _api.TaskActionAsync(task.config.id, "clear", payload);
+                TxtStatus.Text = hasOfflineDirty
+                    ? "已强制清空离线缓存并放弃未落盘待写数据"
+                    : (task.NeedsConnection ? "已清空该离线任务的缓存索引" : "已刷盘并清空任务缓存内容");
                 await RefreshAllAsync();
             }
             catch (Exception ex)
