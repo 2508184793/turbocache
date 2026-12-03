@@ -3467,10 +3467,12 @@ mod tests {
                 Ok(())
             }
             fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-                if self
-                    .fail_remaining
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
+                let cur = self.fail_remaining.load(Ordering::SeqCst);
+                if cur > 0
+                    && self
+                        .fail_remaining
+                        .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
                 {
                     return Err(io::Error::new(io::ErrorKind::Other, "transient urgent flush error"));
                 }
