@@ -123,8 +123,13 @@
                                                 <TextBlock Text="{Binding L2ListText}" FontWeight="SemiBold" FontSize="11.5" Foreground="#5645BE"
                                                            TextTrimming="CharacterEllipsis"/>
                                             </DockPanel>
-                                            <TextBlock Text="{Binding SubText}" FontSize="11" Foreground="{StaticResource TextMutedBrush}"
-                                                       Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                            <DockPanel Margin="0,4,0,0">
+                                                <TextBlock DockPanel.Dock="Right" Text="{Binding CacheAccessBadge}" FontSize="10.5"
+                                                           Foreground="{StaticResource TextMutedBrush}" Margin="6,0,0,0"
+                                                           ToolTip="缓存读写策略。百分比为读写空间配额。"/>
+                                                <TextBlock Text="{Binding SubText}" ToolTip="{Binding SubText}" FontSize="11"
+                                                           Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
                                         </StackPanel>
                                     </Border>
                                 </DataTemplate>

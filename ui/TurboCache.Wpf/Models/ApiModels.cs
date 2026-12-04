@@ -198,6 +198,19 @@ namespace TurboCache.Wpf.Models
         public bool UsesL2 => config?.l2_enabled == true;
         public bool HasL2Usage => UsesL2 && !NeedsConnection && metrics?.l2_capacity_bytes > 0;
         public string L2Mode => config?.l2_auto_size == true ? "按需" : "固定";
+        public string CacheAccessBadge
+        {
+            get
+            {
+                if (config == null) return "";
+                if (config.strategy == "ReadOnly") return "仅读";
+                if (config.strategy == "WriteOnly") return "仅写";
+                var read = UsesL2 ? config.l2_read_ratio_percent : config.l1_read_ratio_percent;
+                if (read == 100) return "仅读";
+                if (read == 0) return "仅写";
+                return read.HasValue ? $"读 {read}% · 写 {100 - read.Value}%" : "读写自动";
+            }
+        }
         public string L2Quota => FormatCacheMiB(config?.l2_size_mb ?? 0);
         public string L2Used => FormatCacheMiB((metrics?.l2_used_bytes ?? 0) / 1048576.0);
         public string L2ListText => HasL2Usage ? $"L2 {L2Used} / {L2Quota}" : $"L2 配额 {L2Quota}";
