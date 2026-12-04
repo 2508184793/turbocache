@@ -30,6 +30,16 @@ Built on Microsoft-signed [WinFsp](https://winfsp.dev/rel/), TurboCache requires
 
 ---
 
+## Screenshots
+
+### Main Console (In-Place Drive Takeover & Shared L2 On-Demand Pool)
+![TurboCache Main Console](pic/main.png)
+
+### Built-In Real-Task Benchmark (Single-File + 1024 Randomized Multi-File Suite)
+![TurboCache Real-Task Benchmark](pic/test.png)
+
+---
+
 ## Key Features
 
 ### 1. Three Transparent Acceleration Modes (Including Multi-Volume Groups)
