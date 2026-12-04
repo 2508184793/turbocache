@@ -1056,6 +1056,11 @@ impl WinFspMountHandle {
             return Err(format!("FspFileSystemCreate 失败 (NTSTATUS=0x{:08X})", st as u32));
         }
 
+        // A Mount Manager drive lets Win32 resolve file handles back to their
+        // DOS and volume paths. A session-only DOS alias cannot do that.
+        let use_mount_manager = crate::volume_takeover::is_elevated()
+            && (volume_serial.is_some()
+                || source_dir.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\volume{"));
         let stats = Arc::new(VolumeCounters::default());
         let state_box = Box::new(FsState {
             source_dir,
@@ -1073,8 +1078,23 @@ impl WinFspMountHandle {
             (*fs_ptr).user_context = state_ptr as *mut c_void;
         }
 
-        let mp_wide: Vec<u16> = OsStr::new(&mount_point).encode_wide().chain(Some(0)).collect();
-        let st_mp = unsafe { (api.set_mount_point)(fs_ptr, mp_wide.as_ptr()) };
+        let set_mount = |path: &str| {
+            let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+            unsafe { (api.set_mount_point)(fs_ptr, wide.as_ptr()) }
+        };
+        let registered = if use_mount_manager {
+            let status = set_mount(&format!(r"\\.\{mount_point}"));
+            if status != STATUS_SUCCESS {
+                crate::log_util::log_info(&format!(
+                    "[WinFsp] Mount Manager 注册 {mount_point} 失败 (NTSTATUS=0x{:08X})，尝试会话盘符。",
+                    status as u32
+                ));
+            }
+            status == STATUS_SUCCESS
+        } else {
+            false
+        };
+        let st_mp = if registered { STATUS_SUCCESS } else { set_mount(&mount_point) };
         if st_mp != STATUS_SUCCESS {
             unsafe {
                 (api.delete_fs)(fs_ptr);
@@ -1099,7 +1119,7 @@ impl WinFspMountHandle {
             ));
         }
 
-        let cross_session_link = CrossSessionDriveLink::publish(&mount_point);
+        let cross_session_link = if registered { None } else { CrossSessionDriveLink::publish(&mount_point) };
 
         Ok(Self {
             fs_ptr,

@@ -44,7 +44,7 @@ namespace TurboCache.Wpf.Windows
         private bool _exiting;
 
         private Forms.NotifyIcon _trayIcon;
-        private Forms.ToolStripMenuItem _itemAutoStart;
+        private Forms.MenuItem _itemAutoStart;
         private bool _forceExit;
         private bool _trayHintShown;
 
@@ -131,12 +131,12 @@ namespace TurboCache.Wpf.Windows
 
         private void InitTrayIcon()
         {
-            var menu = new Forms.ContextMenuStrip();
-            var itemOpen = new Forms.ToolStripMenuItem("显示 TurboCache 主窗口");
-            itemOpen.Font = new Drawing.Font(itemOpen.Font, Drawing.FontStyle.Bold);
+            // NotifyIcon's native menu uses the shell cursor's screen coordinates.
+            var menu = new Forms.ContextMenu();
+            var itemOpen = new Forms.MenuItem("显示 TurboCache 主窗口") { DefaultItem = true };
             itemOpen.Click += (_, __) => Dispatcher.Invoke(RestoreFromTray);
 
-            var itemFlush = new Forms.ToolStripMenuItem("立即全部刷盘 (Flush)");
+            var itemFlush = new Forms.MenuItem("立即全部刷盘 (Flush)");
             itemFlush.Click += async (_, __) =>
             {
                 try
@@ -150,13 +150,13 @@ namespace TurboCache.Wpf.Windows
                 }
             };
 
-            _itemAutoStart = new Forms.ToolStripMenuItem("开机自动启动（免 UAC 弹窗）")
+            _itemAutoStart = new Forms.MenuItem("开机自动启动（免 UAC 弹窗）")
             {
                 Checked = AutoStartManager.IsEnabled()
             };
             _itemAutoStart.Click += async (_, __) => await ToggleAutoStartAsync();
 
-            var itemLogs = new Forms.ToolStripMenuItem("打开诊断日志 (service.log)");
+            var itemLogs = new Forms.MenuItem("打开诊断日志 (service.log)");
             itemLogs.Click += (_, __) =>
             {
                 try
@@ -179,27 +179,28 @@ namespace TurboCache.Wpf.Windows
                 }
             };
 
-            var itemExit = new Forms.ToolStripMenuItem("退出 TurboCache（安全刷盘）");
+            var itemExit = new Forms.MenuItem("退出 TurboCache（安全刷盘）");
             itemExit.Click += async (_, __) => await ExitApplicationSafelyAsync();
-            var itemExitWithoutFlush = new Forms.ToolStripMenuItem("不刷盘退出…");
+            var itemExitWithoutFlush = new Forms.MenuItem("不刷盘退出…");
             itemExitWithoutFlush.Click += async (_, __) => await ExitApplicationWithoutSourceFlushAsync();
 
-            menu.Items.Add(itemOpen);
-            menu.Items.Add(itemFlush);
-            menu.Items.Add(_itemAutoStart);
-            menu.Items.Add(itemLogs);
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            menu.Items.Add(itemExit);
-            menu.Items.Add(itemExitWithoutFlush);
+            menu.MenuItems.AddRange(new[]
+            {
+                itemOpen, itemFlush, _itemAutoStart, itemLogs, new Forms.MenuItem("-"),
+                itemExit, itemExitWithoutFlush
+            });
 
             _trayIcon = new Forms.NotifyIcon
             {
                 Text = "TurboCache — 硬盘缓存加速运行中",
                 Icon = CreateAppTrayIcon(),
-                ContextMenuStrip = menu,
+                ContextMenu = menu,
                 Visible = true
             };
-            _trayIcon.DoubleClick += (_, __) => Dispatcher.Invoke(RestoreFromTray);
+            _trayIcon.MouseDoubleClick += (_, e) =>
+            {
+                if (e.Button == Forms.MouseButtons.Left) Dispatcher.Invoke(RestoreFromTray);
+            };
         }
 
         private static Drawing.Icon CreateAppTrayIcon()
@@ -440,6 +441,7 @@ namespace TurboCache.Wpf.Windows
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
+                _trayIcon.ContextMenu.Dispose();
                 _trayIcon.Dispose();
                 _trayIcon = null;
             }
@@ -478,13 +480,7 @@ namespace TurboCache.Wpf.Windows
                 System.Diagnostics.Process.Start(psi);
 
                 _forceExit = true;
-                if (_trayIcon != null)
-                {
-                    _trayIcon.Visible = false;
-                    _trayIcon.Dispose();
-                    _trayIcon = null;
-                }
-                Dispatcher.Invoke(() => Application.Current.Shutdown());
+                CloseApplication();
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
