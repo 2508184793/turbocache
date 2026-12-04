@@ -72,16 +72,16 @@ impl FsState {
         }
         self.engine.notify_foreground_activity();
         let meta = fs::metadata(full_path)?;
-        self.put_metadata_cache(rel_lower, meta.clone());
+        self.put_metadata_cache(rel_lower.to_owned(), meta.clone());
         Ok(meta)
     }
 
-    fn put_metadata_cache(&self, rel_lower: &str, meta: fs::Metadata) {
+    fn put_metadata_cache(&self, rel_lower: String, meta: fs::Metadata) {
         let mut cache = self.meta_cache.lock().unwrap();
         if cache.len() > 8192 {
             cache.clear();
         }
-        cache.insert(rel_lower.to_string(), (std::time::Instant::now(), meta));
+        cache.insert(rel_lower, (std::time::Instant::now(), meta));
     }
 
     fn invalidate_meta(&self, rel_lower: &str) {
@@ -410,7 +410,7 @@ unsafe extern "system" fn cb_create(
 
     let mut info = FspFileInfo::default();
     fill_file_info(&meta, &mut info);
-    st.put_metadata_cache(&rel_lower, meta.clone());
+    st.put_metadata_cache(rel_lower.clone(), meta.clone());
     if !file_info.is_null() {
         *file_info = info;
     }
@@ -890,27 +890,45 @@ unsafe extern "system" fn cb_read_directory(
         }
 
         if let Ok(entries) = fs::read_dir(&h.full_path) {
+            let prefix = if h.rel_key_lower.is_empty() {
+                String::new()
+            } else {
+                format!("{}\\", h.rel_key_lower)
+            };
+            let mut slot_path = st.slot_namespace.as_ref().map(|name| format!("{name}\\"));
+            let slot_prefix_len = slot_path.as_ref().map_or(0, String::len);
             for entry in entries.flatten() {
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                let fname_lower = entry.file_name().to_string_lossy().to_lowercase();
-                let child_rel = if h.rel_key_lower.is_empty() {
-                    fname_lower
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                let mut child_rel = String::with_capacity(prefix.len() + name.len());
+                child_rel.push_str(&prefix);
+                if name.is_ascii() {
+                    child_rel.push_str(&name);
+                    child_rel[prefix.len()..].make_ascii_lowercase();
                 } else {
-                    format!("{}\\{}", h.rel_key_lower, fname_lower)
-                };
-                st.put_metadata_cache(&child_rel, meta.clone());
+                    child_rel.push_str(&name.to_lowercase());
+                }
                 fill_file_info(&meta, &mut dir_info.file_info);
                 if !meta.is_dir() {
-                    if let Some(logical) = st.backend.logical_size_by_rel(&st.slot_key(&child_rel)) {
+                    let key = if let Some(path) = &mut slot_path {
+                        path.truncate(slot_prefix_len);
+                        path.push_str(&child_rel);
+                        path.as_str()
+                    } else {
+                        child_rel.as_str()
+                    };
+                    if let Some(logical) = st.backend.logical_size_by_rel(key) {
                         if logical != dir_info.file_info.file_size {
                             dir_info.file_info.file_size = logical;
                             dir_info.file_info.allocation_size = (logical + 4095) & !4095;
                         }
                     }
                 }
-                if dir_info.set_name(&entry.file_name()) {
+                st.put_metadata_cache(child_rel, meta);
+                if dir_info.set_name(&file_name) {
                     if (api.fill_dir_buf)(
                         &mut *db_ptr,
                         (&mut dir_info as *mut FspDirInfoBuf).cast(),

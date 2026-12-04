@@ -35,6 +35,7 @@ namespace TurboCache.Wpf.Windows
         private readonly DispatcherTimer _deviceDebounce = new DispatcherTimer();
         private readonly Dictionary<string, long> _seenDeviceEventSeq = new Dictionary<string, long>();
         private List<TaskSummary> _tasks = new List<TaskSummary>();
+        private List<L2StorageVolume> _sharedL2Pools = new List<L2StorageVolume>();
         private SystemInfo _sysInfo;
         private string _selectedTaskId;
         private string _deviceActionTaskId;
@@ -545,7 +546,9 @@ namespace TurboCache.Wpf.Windows
             try
             {
                 _sysInfo = await _api.GetSystemInfoAsync();
-                _tasks = await _api.GetTasksAsync();
+                var response = await _api.GetTasksAsync();
+                _tasks = response.tasks;
+                _sharedL2Pools = response.shared_l2_pools;
                 ProcessDeviceAlerts();
                 UpdateSystemUi();
                 UpdateTaskListUi();
@@ -700,6 +703,26 @@ namespace TurboCache.Wpf.Windows
             TaskNotice.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
         }
 
+        private void UpdateL2Card(TaskSummary task, L2StorageVolume pool)
+        {
+            bool enabled = task?.UsesL2 == true;
+            bool active = task?.HasL2Usage == true;
+            KpiL2Usage.Text = active ? task.L2Used : enabled
+                ? (task.NeedsConnection ? task.StatusBadge : "未运行")
+                : (task == null ? "—" : "已关闭");
+            KpiL2Quota.Text = enabled ? $"当前配额 {task.L2Quota}" : "";
+            KpiL2Pool.Text = pool == null ? "" : $"共享池 {TaskSummary.FormatCacheMiB(pool.size_mb)}";
+            KpiL2Mode.Text = enabled ? task.L2Mode : "";
+            L2ModeBadge.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            BarL2Usage.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            BarL2Usage.Value = active ? Math.Min(100, 100.0 * task.metrics.l2_used_bytes / task.metrics.l2_capacity_bytes) : 0;
+            string poolHint = pool?.size_mb > 0
+                ? $"\n共享池「{pool.name}」共 {TaskSummary.FormatCacheMiB(pool.size_mb)}，本任务获分 {(double)task.config.l2_size_mb / pool.size_mb:P1}"
+                : "";
+            string autoHint = task?.config.l2_auto_size == true ? "\n需要时借用空闲配额，有待刷数据时暂缓调整。" : "";
+            L2Card.ToolTip = enabled ? $"本任务当前配额 {task.L2Quota}{poolHint}{autoHint}" : null;
+        }
+
         private void UpdateDetailUi()
         {
             var t = CurrentTask;
@@ -713,8 +736,11 @@ namespace TurboCache.Wpf.Windows
             BtnReset.IsEnabled = cacheAvailable;
             BtnDelete.IsEnabled = hasTask && !busy && t.CanDelete;
             BtnBenchmark.IsEnabled = hasTask && !busy && t.CanBenchmark;
-            BtnWorkload.IsEnabled = !busy && t?.IsImageTask == true;
             UpdateTaskNotice(t);
+            var pool = t?.UsesL2 == true
+                ? _sharedL2Pools.FirstOrDefault(p => string.Equals(p.path, t.config.l2_storage_path, StringComparison.OrdinalIgnoreCase))
+                : null;
+            UpdateL2Card(t, pool);
 
             long allDirtyBytes = _tasks.Sum(x => (x.metrics?.l1_dirty_bytes ?? 0) + (x.metrics?.l2_dirty_bytes ?? 0));
             var offlineTask = _tasks.FirstOrDefault(x => x.device_offline);
@@ -745,8 +771,6 @@ namespace TurboCache.Wpf.Windows
                 KpiHitSub.Text = "L1: 0.0 MB | L2: 0.0 MB";
                 KpiL1Usage.Text = "0.0 / 0.0 MB";
                 KpiDirtySub.Text = "延迟写脏数据: 0.00 MB";
-                KpiL2Usage.Text = "0.0 / 0.0 MB";
-                KpiL2Sub.Text = "待收集队列: 0 块";
                 KpiWriteReduce.Text = "0.00%";
                 KpiWriteSub.Text = "重复写修剪: 0.00 MB";
                 LiveChart.SetSamples(null);
@@ -785,18 +809,6 @@ namespace TurboCache.Wpf.Windows
                 ? $"待刷脏数据: {FmtMb(totalDirtyBytes)} (L2: {FmtMb(m.l2_dirty_bytes)})"
                 : $"延迟写脏数据: {FmtMb(totalDirtyBytes)} ({totalDirtyBlocks} 块)";
 
-            KpiL2Usage.Text = t.NeedsConnection ? t.StatusBadge
-                : (m.l2_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l2_used_bytes)} / {FmtMbNum(m.l2_capacity_bytes)} MB");
-            KpiL2Sub.Text = t.NeedsConnection ? (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB" : "未配置 L2")
-                : t.IsWholeVolume && !t.takeover_active
-                ? (t.native_volume_active ? "从原盘符读取 · 写入直通"
-                    : (c.l2_enabled ? $"已配置 {c.l2_size_mb} MB（待接管原盘）" : "仅 L1 模式（待接管原盘）"))
-                : (!c.l2_read_ratio_percent.HasValue
-                    ? $"L2 写脏: {FmtMb(m.l2_dirty_bytes)} | 读/写: 自动共享"
-                    : (c.l2_read_ratio_percent.Value < 100
-                        ? $"L2 写脏: {FmtMb(m.l2_dirty_bytes)} | 读/写: {c.l2_read_ratio_percent.Value}%/{100 - c.l2_read_ratio_percent.Value}%"
-                        : $"Gather 待收集: {m.l2_pending_gather_blocks} 块 | 间隔: {c.l2_gather_interval}"));
-
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
             KpiWriteSub.Text = $"重复写修剪: {FmtMb(m.trimmed_write_bytes)}";
 
@@ -817,6 +829,28 @@ namespace TurboCache.Wpf.Windows
                 new StatRow { MetricName = "L2 累计写入量", MetricValue = FmtMb(m.l2_written_bytes), Description = $"L2 TRIM: {(c.l2_trim_enabled ? "启用" : "关闭")} | 收集间隔: {c.l2_gather_interval}" },
                 new StatRow { MetricName = "顺序预读 / 预取 / TRIM", MetricValue = $"{m.readahead_blocks} / {m.prefetched_blocks} / {m.trim_discarded_blocks} 块", Description = $"连续冷读自动预读 | 开机预取: {(c.prefetch?.prefetch_last_cache == true ? "启用" : "关闭")} | 锁定热块: {(c.prefetch?.lock_cache_content == true ? "启用" : "关闭")}" },
             };
+            if (t.UsesL2)
+            {
+                string poolLabel = pool == null ? "" : $"共享池「{pool.name}」共 {TaskSummary.FormatCacheMiB(pool.size_mb)}。";
+                string quotaState = c.l2_auto_size
+                    ? (t.DirtyBytes > 0 ? "有待刷数据，暂缓调整配额。" : "配额随同池任务的使用情况调整。")
+                    : "本任务使用固定配额。";
+                rows.Insert(2, new StatRow
+                {
+                    MetricName = t.HasL2Usage ? "L2 已用 / 当前配额" : "L2 当前配额",
+                    MetricValue = t.HasL2Usage ? $"{t.L2Used} / {t.L2Quota}" : t.L2Quota,
+                    Description = poolLabel + quotaState
+                });
+                string ratio = c.l2_read_ratio_percent.HasValue
+                    ? $"{c.l2_read_ratio_percent.Value}% / {100 - c.l2_read_ratio_percent.Value}%"
+                    : "共享任务配额";
+                rows.Insert(3, new StatRow
+                {
+                    MetricName = "L2 读 / 写空间",
+                    MetricValue = t.native_volume_active ? "只缓存读取" : ratio,
+                    Description = $"待刷 {FmtMb(m.l2_dirty_bytes)} · 待收集 {m.l2_pending_gather_blocks} 块"
+                });
+            }
             GridStats.ItemsSource = t.mounted_drives?.Count > 1 && t.volume_stats != null
                 ? rows.Concat(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
                 {
@@ -829,7 +863,7 @@ namespace TurboCache.Wpf.Windows
 
         private void LstTasks_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
-            if (LstTasks.SelectedItem is TaskSummary ts && ts.config != null)
+            if (LstTasks.SelectedItem is TaskSummary ts && ts.config != null && ts.config.id != _selectedTaskId)
             {
                 _selectedTaskId = ts.config.id;
                 UpdateDetailUi();
@@ -1176,27 +1210,6 @@ namespace TurboCache.Wpf.Windows
             }
             var win = new BenchmarkWindow(_api, task) { Owner = this };
             win.ShowDialog();
-        }
-
-        private async void BtnWorkload_Click(object sender, RoutedEventArgs e)
-        {
-            if (CurrentTask == null) return;
-            BtnWorkload.IsEnabled = false;
-            TxtStatus.Text = "正在施加 1200 次热点+随机混合读写负载...";
-            try
-            {
-                await _api.SimulateWorkloadAsync(CurrentTask.config.id, 1200);
-                TxtStatus.Text = "演示负载完成，请观察上方命中率、脏数据与实时吞吐曲线";
-                await RefreshAllAsync();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message, "负载执行失败", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            finally
-            {
-                BtnWorkload.IsEnabled = true;
-            }
         }
 
         private static string FmtMb(long bytes) => $"{bytes / 1048576.0:F2} MB";

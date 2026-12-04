@@ -106,12 +106,15 @@ impl FspDirInfoBuf {
     }
 
     pub fn set_name(&mut self, name: &OsStr) -> bool {
-        let wide: Vec<u16> = name.encode_wide().collect();
-        if wide.len() > 255 {
-            return false;
+        let mut length = 0;
+        for unit in name.encode_wide() {
+            let Some(dest) = self.file_name.get_mut(length) else {
+                return false;
+            };
+            *dest = unit;
+            length += 1;
         }
-        self.file_name[..wide.len()].copy_from_slice(&wide);
-        self.size = (104 + wide.len() * 2) as u16;
+        self.size = (104 + length * 2) as u16;
         true
     }
 }

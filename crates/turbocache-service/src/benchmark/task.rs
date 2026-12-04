@@ -1,11 +1,11 @@
 use super::BenchmarkMetricPair;
-use crate::winfsp::ffi::SLOT_OFFSET_MASK;
+use crate::winfsp::ffi::{query_path_free_space, SLOT_OFFSET_MASK};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::thread;
@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use turbocache_core::CacheEngine;
 
 const MIB: usize = 1024 * 1024;
+const SECTOR_ALIGNMENT: usize = 4 * 1024;
 const DEFAULT_MULTI_FILE_KB: usize = 256; // 默认 256 KiB（64 × 256 KiB = 16 MiB，避免 4 MiB 落入硬盘硬件缓存）
 const CONCURRENT_THREADS: usize = 4;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x20000000;
@@ -79,6 +80,8 @@ pub struct TaskBenchmarkRequest {
     pub multi_file_count: Option<usize>,
     #[serde(default)]
     pub multi_file_kb: Option<usize>,
+    #[serde(default)]
+    pub multi_file_random: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +90,8 @@ pub struct TaskBenchmarkReport {
     pub data_size_mb: u64,
     pub multi_file_count: usize,
     pub multi_file_kb: usize,
+    pub multi_file_random: bool,
+    pub multi_file_bytes: u64,
     pub direct_path: String,
     pub cached_path: String,
     pub unbuffered_reads: bool,
@@ -105,33 +110,112 @@ pub struct TaskBenchmarkReport {
     pub elapsed_total_ms: u64,
 }
 
+struct MultiFileLayout {
+    count: usize,
+    max_kb: usize,
+    random: bool,
+    sizes: Vec<usize>,
+    total_bytes: u64,
+}
+
+impl MultiFileLayout {
+    fn new(count: usize, size_kb: usize, random: bool) -> Result<Self, String> {
+        if count == 0 {
+            return Err("文件数量必须是正整数".into());
+        }
+        let mut max_kb = size_kb.clamp(16, 4096);
+        if random {
+            max_kb -= max_kb % (SECTOR_ALIGNMENT / 1024);
+        }
+        let max_bytes = max_kb * 1024;
+        let sizes = if random {
+            // Reuse a shuffled set of sizes with a different starting point per cycle.
+            // Each full cycle has the same byte total, even for very large counts.
+            let mut sizes: Vec<_> = (SECTOR_ALIGNMENT..=max_bytes)
+                .step_by(SECTOR_ALIGNMENT)
+                .collect();
+            let mut seed = 0x7D33_4F20_19A6_5C8Bu64;
+            for index in (1..sizes.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                sizes.swap(index, (seed % (index + 1) as u64) as usize);
+            }
+            sizes
+        } else {
+            vec![max_bytes]
+        };
+        let cycle_bytes: u64 = sizes.iter().map(|&size| size as u64).sum();
+        let last_cycle = count / sizes.len();
+        let start = Self::cycle_start(last_cycle, sizes.len());
+        let remainder: u64 = (0..count % sizes.len())
+            .map(|index| sizes[(start + index) % sizes.len()] as u64)
+            .sum();
+        let total_bytes = cycle_bytes
+            .checked_mul(last_cycle as u64)
+            .and_then(|bytes| bytes.checked_add(remainder))
+            .ok_or("测试临时数据总量超出支持范围")?;
+        Ok(Self {
+            count,
+            max_kb,
+            random,
+            sizes,
+            total_bytes,
+        })
+    }
+
+    fn file_bytes(&self, index: usize) -> usize {
+        let length = self.sizes.len();
+        let start = Self::cycle_start(index / length, length);
+        self.sizes[(start + index % length) % length]
+    }
+
+    fn cycle_start(cycle: usize, length: usize) -> usize {
+        let mut seed = cycle as u64;
+        seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        seed = (seed ^ (seed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((seed ^ (seed >> 31)) % length as u64) as usize
+    }
+
+    fn max_bytes(&self) -> usize {
+        self.max_kb * 1024
+    }
+
+    fn description(&self) -> String {
+        if self.random {
+            format!("{} 个，随机 4–{} KiB", self.count, self.max_kb)
+        } else {
+            format!("{} × {} KiB", self.count, self.max_kb)
+        }
+    }
+}
+
 pub fn run(
     source: &Path,
     mount: &Path,
     engine: &CacheEngine,
-    data_size_mb: u64,
     local_volume: bool,
-    suite: BenchmarkSuite,
-    multi_file_count: Option<usize>,
-    multi_file_kb: Option<usize>,
+    request: &TaskBenchmarkRequest,
 ) -> Result<TaskBenchmarkReport, String> {
+    let suite = request.suite;
+    let data_size_mb = request.data_size_mb;
     if suite.includes_single_file() && data_size_mb == 0 {
         return Err("测试数据量必须为正整数".into());
     }
-    let effective_size_mb = data_size_mb.max(1);
-    let file_count = if suite.includes_multi_file() {
-        multi_file_count.unwrap_or(64).clamp(16, 256)
+    let effective_size_mb = if suite.includes_single_file() {
+        data_size_mb
     } else {
         0
     };
-    // 严格按 4 KiB 对齐，满足本地卷 FILE_FLAG_NO_BUFFERING 要求
-    let small_file_kb = if suite.includes_multi_file() {
-        let raw = multi_file_kb.unwrap_or(DEFAULT_MULTI_FILE_KB).clamp(16, 4096);
-        ((raw + 3) / 4) * 4
+    let multi = if suite.includes_multi_file() {
+        Some(MultiFileLayout::new(
+            request.multi_file_count.unwrap_or(64),
+            request.multi_file_kb.unwrap_or(DEFAULT_MULTI_FILE_KB),
+            request.multi_file_random,
+        )?)
     } else {
-        0
+        None
     };
-    let small_file_bytes = small_file_kb * 1024;
 
     // WinFsp packs the file offset and slot ID into one address. Keep the EOF
     // representable as well as the offsets of the reads and writes.
@@ -139,6 +223,21 @@ pub fn run(
         .checked_mul(MIB as u64)
         .filter(|&bytes| bytes <= SLOT_OFFSET_MASK)
         .ok_or("测试文件超过当前 WinFsp 缓存引擎可寻址的单文件大小（小于 1 TiB）")?;
+    let multi_bytes = multi.as_ref().map_or(0, |layout| layout.total_bytes);
+    let multi_copies = if suite.includes_multi_file_writes() { 4 } else { 2 };
+    let required_bytes = multi_bytes
+        .checked_mul(multi_copies)
+        .and_then(|bytes| bytes.checked_add(total_bytes * 2))
+        .ok_or("测试临时数据总量超出支持范围")?;
+    if let Some((_, free)) = query_path_free_space(source) {
+        if required_bytes > free {
+            return Err(format!(
+                "源路径剩余 {:.1} MiB，测试数据至少需要 {:.1} MiB",
+                free as f64 / MIB as f64,
+                required_bytes as f64 / MIB as f64,
+            ));
+        }
+    }
     let start = Instant::now();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,6 +263,10 @@ pub fn run(
     let mut cached_file_opened = false;
     let mut cached_multi_r_opened = false;
     let mut cached_multi_w_created = false;
+    let mut direct_multi_r_count = 0;
+    let mut cached_multi_r_count = 0;
+    let mut direct_multi_w_count = 0;
+    let mut cached_multi_w_count = 0;
 
     let cfg = engine.config();
     let defer_write_enabled = cfg.defer_write.enabled;
@@ -310,9 +413,10 @@ pub fn run(
             }
         }
 
-        if suite.includes_multi_file() {
+        if let Some(layout) = &multi {
+            let file_count = layout.count;
             if !suite.includes_single_file() {
-                expected_first_read_bytes = (file_count * small_file_bytes) as u64;
+                expected_first_read_bytes = layout.total_bytes;
             }
             fs::create_dir(&direct_multi_r)?;
             fs::create_dir(&cached_multi_r_backing)?;
@@ -322,10 +426,13 @@ pub fn run(
                 cached_multi_w_created = true;
             }
 
-            // 预置两组完全冷态的多文件（small_file_kb KiB × file_count）
-            let mut seed_storage = vec![0x6B; small_file_bytes + IO_BUFFER_ALIGNMENT];
-            let seed = aligned_buffer(&mut seed_storage, small_file_bytes);
-            for dir in [&direct_multi_r, &cached_multi_r_backing] {
+            // 两条路径使用相同文件大小和顺序，预置过程直接访问源路径。
+            let mut seed_storage = vec![0x6B; layout.max_bytes() + IO_BUFFER_ALIGNMENT];
+            let seed = aligned_buffer(&mut seed_storage, layout.max_bytes());
+            for (dir, created) in [
+                (&direct_multi_r, &mut direct_multi_r_count),
+                (&cached_multi_r_backing, &mut cached_multi_r_count),
+            ] {
                 for idx in 0..file_count {
                     let path = dir.join(small_file_name(idx));
                     let mut file = OpenOptions::new()
@@ -333,7 +440,8 @@ pub fn run(
                         .create_new(true)
                         .custom_flags(read_flags(unbuffered_reads))
                         .open(&path)?;
-                    file.write_all(seed)?;
+                    *created += 1;
+                    file.write_all(&seed[..layout.file_bytes(idx)])?;
                     if idx + 1 == file_count {
                         file.sync_all()?;
                     }
@@ -342,20 +450,17 @@ pub fn run(
 
             let direct_first = measure_multi_file_reads(
                 &direct_multi_r,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
             )?;
             let direct_repeat = measure_multi_file_reads(
                 &direct_multi_r,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
             )?;
             let direct_conc_mbps = measure_multi_file_concurrent_reads(
                 &direct_multi_r,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
                 CONCURRENT_THREADS,
             )?;
@@ -364,8 +469,8 @@ pub fn run(
             let direct_write_fps = if suite.includes_multi_file_writes() {
                 Some(measure_multi_file_writes(
                     &direct_multi_w,
-                    file_count,
-                    small_file_bytes,
+                    layout,
+                    &mut direct_multi_w_count,
                 )?)
             } else {
                 None
@@ -374,8 +479,7 @@ pub fn run(
             cached_multi_r_opened = true;
             let cached_first = measure_multi_file_reads(
                 &cached_multi_r_mount,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
             )?;
             if !suite.includes_single_file() {
@@ -383,14 +487,12 @@ pub fn run(
             }
             let cached_repeat = measure_multi_file_reads(
                 &cached_multi_r_mount,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
             )?;
             let cached_conc_mbps = measure_multi_file_concurrent_reads(
                 &cached_multi_r_mount,
-                file_count,
-                small_file_bytes,
+                layout,
                 unbuffered_reads,
                 CONCURRENT_THREADS,
             )?;
@@ -399,16 +501,17 @@ pub fn run(
             let cached_write_fps = if suite.includes_multi_file_writes() {
                 Some(measure_multi_file_writes(
                     &cached_multi_w_mount,
-                    file_count,
-                    small_file_bytes,
+                    layout,
+                    &mut cached_multi_w_count,
                 )?)
             } else {
                 None
             };
 
+            let description = layout.description();
             results.push(BenchmarkMetricPair::categorized(
                 "多文件",
-                &format!("多文件首读（{file_count} × {small_file_kb} KiB）"),
+                &format!("多文件首读（{description}）"),
                 "文件/s",
                 direct_first.files_per_sec,
                 cached_first.files_per_sec,
@@ -418,7 +521,7 @@ pub fn run(
             ));
             results.push(BenchmarkMetricPair::categorized(
                 "多文件",
-                &format!("多文件复读（{file_count} × {small_file_kb} KiB）"),
+                &format!("多文件复读（{description}）"),
                 "文件/s",
                 direct_repeat.files_per_sec,
                 cached_repeat.files_per_sec,
@@ -483,13 +586,13 @@ pub fn run(
                 "当前任务使用直写。批量创建的耗时包含 WinFsp 转发、源文件创建、写入和末文件刷盘。".into(),
             );
         }
-        if l1_size_mb == 0 && l2_size_mb > 0 && suite.includes_multi_file() && small_file_kb <= 64 {
+        if l1_size_mb == 0 && l2_size_mb > 0 && multi.as_ref().is_some_and(|l| l.max_kb <= 64) {
             notes.push(
-                "当前任务仅启用 L2（L1 = 0 MiB）且单文件仅 64 KiB，每次打开/关闭转发开销占比较高；可尝试将多文件单大小调至 256~512 KiB，或分配少量 L1 内存以提升散文件热读。".into(),
+                "当前任务仅启用 L2，且每个测试文件不超过 64 KiB。打开及关闭文件的开销占比较高。".into(),
             );
         }
-        if suite.includes_multi_file() && (file_count * small_file_bytes) <= 8 * MIB {
-            let total_mib = (file_count * small_file_bytes) as f64 / MIB as f64;
+        if multi.is_some() && multi_bytes <= 8 * MIB as u64 {
+            let total_mib = multi_bytes as f64 / MIB as f64;
             notes.push(format!(
                 "本次多文件数据总量仅 {total_mib:.1} MiB，易全部命中移动硬盘自带硬件缓存；建议调大文件数或单文件大小（256~512 KiB）以更真实反映磁盘与缓存差距。"
             ));
@@ -500,10 +603,12 @@ pub fn run(
             data_size_mb: if suite.includes_single_file() {
                 effective_size_mb
             } else {
-                ((file_count * small_file_bytes) as u64).div_ceil(MIB as u64)
+                multi_bytes.div_ceil(MIB as u64)
             },
-            multi_file_count: file_count,
-            multi_file_kb: small_file_kb,
+            multi_file_count: multi.as_ref().map_or(0, |layout| layout.count),
+            multi_file_kb: multi.as_ref().map_or(0, |layout| layout.max_kb),
+            multi_file_random: multi.as_ref().is_some_and(|layout| layout.random),
+            multi_file_bytes: multi_bytes,
             direct_path: source.display().to_string(),
             cached_path: mount.display().to_string(),
             unbuffered_reads,
@@ -540,7 +645,7 @@ pub fn run(
             } else {
                 &cached_multi_r_backing
             },
-            file_count,
+            cached_multi_r_count,
         ));
         if suite.includes_multi_file_writes() {
             cleanup_res = cleanup_res.and(cleanup_multi_dir(
@@ -549,11 +654,11 @@ pub fn run(
                 } else {
                     &cached_multi_w_backing
                 },
-                file_count,
+                cached_multi_w_count,
             ));
-            cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_w, file_count));
+            cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_w, direct_multi_w_count));
         }
-        cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_r, file_count));
+        cleanup_res = cleanup_res.and(cleanup_multi_dir(&direct_multi_r, direct_multi_r_count));
     }
     cleanup_res = cleanup_res.and(remove_dir_if_exists(&scratch));
 
@@ -767,7 +872,7 @@ impl FileTimings {
     fn from_samples(start: Instant, mut samples: Vec<f64>) -> Self {
         let files_per_sec = samples.len() as f64 / start.elapsed().as_secs_f64().max(1e-6);
         samples.sort_unstable_by(f64::total_cmp);
-        let rank = (samples.len() * 95).div_ceil(100);
+        let rank = samples.len() - samples.len() / 20;
         Self { files_per_sec, p95_ms: samples[rank - 1] }
     }
 }
@@ -796,18 +901,20 @@ fn measure_file_opens(dir: &Path, count: usize, unbuffered: bool) -> io::Result<
 
 fn measure_multi_file_reads(
     dir: &Path,
-    count: usize,
-    file_bytes: usize,
+    layout: &MultiFileLayout,
     unbuffered: bool,
 ) -> io::Result<FileTimings> {
+    let file_bytes = layout.max_bytes();
     let mut storage = vec![0u8; file_bytes + IO_BUFFER_ALIGNMENT];
     let buf = aligned_buffer(&mut storage, file_bytes);
-    let mut samples = Vec::with_capacity(count);
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(layout.count)
+        .map_err(|_| io::Error::other("内存不足，无法保存本次文件耗时样本"))?;
     let start = Instant::now();
-    for idx in 0..count {
+    for idx in 0..layout.count {
         let begin = Instant::now();
         let mut f = open_read(&dir.join(small_file_name(idx)), unbuffered)?;
-        f.read_exact(buf)?;
+        f.read_exact(&mut buf[..layout.file_bytes(idx)])?;
         drop(f);
         samples.push(begin.elapsed().as_secs_f64() * 1000.0);
     }
@@ -816,33 +923,31 @@ fn measure_multi_file_reads(
 
 fn measure_multi_file_concurrent_reads(
     dir: &Path,
-    count: usize,
-    file_bytes: usize,
+    layout: &MultiFileLayout,
     unbuffered: bool,
     threads: usize,
 ) -> io::Result<f64> {
     let threads = threads.max(1);
-    let paths: Vec<PathBuf> = (0..count).map(|i| dir.join(small_file_name(i))).collect();
+    let count = layout.count;
+    let file_bytes = layout.max_bytes();
     let ready = Barrier::new(threads + 1);
     let start_gate = Barrier::new(threads + 1);
-    let total_bytes = (threads * count * file_bytes) as f64;
+    let total_bytes = threads as f64 * layout.total_bytes as f64;
     let start: Instant = thread::scope(|scope| -> io::Result<Instant> {
         let mut handles = Vec::with_capacity(threads);
         let stride = (count / threads).max(1);
         for tid in 0..threads {
-            let paths_ref = &paths;
             let ready = &ready;
             let start_gate = &start_gate;
             handles.push(scope.spawn(move || -> io::Result<()> {
                 let mut storage = vec![0u8; file_bytes + IO_BUFFER_ALIGNMENT];
                 let buf = aligned_buffer(&mut storage, file_bytes);
-                let start_idx = (tid * stride) % paths_ref.len();
+                let start_idx = (tid * stride) % count;
                 ready.wait();
                 start_gate.wait();
-                for step in 0..paths_ref.len() {
-                    let idx = (start_idx + step) % paths_ref.len();
-                    let mut f = open_read(&paths_ref[idx], unbuffered)?;
-                    f.read_exact(buf)?;
+                for idx in (start_idx..count).chain(0..start_idx) {
+                    let mut f = open_read(&dir.join(small_file_name(idx)), unbuffered)?;
+                    f.read_exact(&mut buf[..layout.file_bytes(idx)])?;
                 }
                 Ok(())
             }));
@@ -859,19 +964,26 @@ fn measure_multi_file_concurrent_reads(
     Ok((total_bytes / MIB as f64) / start.elapsed().as_secs_f64().max(1e-6))
 }
 
-fn measure_multi_file_writes(dir: &Path, count: usize, file_bytes: usize) -> io::Result<FileTimings> {
-    let payload = vec![0xA5u8; file_bytes];
-    let mut samples = Vec::with_capacity(count);
+fn measure_multi_file_writes(
+    dir: &Path,
+    layout: &MultiFileLayout,
+    created: &mut usize,
+) -> io::Result<FileTimings> {
+    let payload = vec![0xA5u8; layout.max_bytes()];
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(layout.count)
+        .map_err(|_| io::Error::other("内存不足，无法保存本次文件耗时样本"))?;
     let start = Instant::now();
-    for idx in 0..count {
+    for idx in 0..layout.count {
         let begin = Instant::now();
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dir.join(small_file_name(idx)))?;
-        f.write_all(&payload)?;
+        *created += 1;
+        f.write_all(&payload[..layout.file_bytes(idx)])?;
         let mut sync_time = std::time::Duration::ZERO;
-        if idx + 1 == count {
+        if idx + 1 == layout.count {
             let sync_start = Instant::now();
             f.sync_all()?;
             sync_time = sync_start.elapsed();
@@ -925,19 +1037,26 @@ mod tests {
             prefetch: PrefetchConfig::default(),
         };
         let engine = CacheEngine::new(cfg, backend as Arc<dyn BlockBackend>).unwrap();
+        let run_suite = |suite, data_size_mb, multi_file_count, multi_file_kb, multi_file_random| {
+            run(
+                &source,
+                &source,
+                &engine,
+                true,
+                &TaskBenchmarkRequest {
+                    suite,
+                    data_size_mb,
+                    volume_letter: None,
+                    multi_file_count,
+                    multi_file_kb,
+                    multi_file_random,
+                },
+            )
+            .unwrap()
+        };
 
         // 全面套件覆盖数据吞吐、延迟、并发和目录操作。
-        let full = run(
-            &source,
-            &source,
-            &engine,
-            2,
-            true,
-            BenchmarkSuite::Full,
-            Some(16),
-            Some(128),
-        )
-        .unwrap();
+        let full = run_suite(BenchmarkSuite::Full, 2, Some(16), Some(128), false);
         assert_eq!(full.suite, "full");
         assert_eq!(full.multi_file_count, 16);
         assert_eq!(full.multi_file_kb, 128);
@@ -951,41 +1070,30 @@ mod tests {
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0, "跑分结束后必须彻底清理临时目录");
 
         // 游戏与素材加载包含目录操作，但没有写入测试。
-        let read_heavy = run(
-            &source,
-            &source,
-            &engine,
-            2,
-            true,
-            BenchmarkSuite::ReadHeavy,
-            Some(16),
-            Some(64),
-        )
-        .unwrap();
+        let read_heavy = run_suite(BenchmarkSuite::ReadHeavy, 2, Some(16), Some(64), false);
         assert_eq!(read_heavy.suite, "read_heavy");
         assert_eq!(read_heavy.results.len(), 9);
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
 
-        // 多文件套件允许省略单文件大小。
-        let multi = run(
-            &source,
-            &source,
-            &engine,
-            0,
-            true,
-            BenchmarkSuite::MultiFile,
-            Some(16),
-            Some(256),
-        )
-        .unwrap();
+        // 多文件套件支持超过 256 个文件，并使用相同的随机大小进行读写。
+        let layout = MultiFileLayout::new(300, 32, true).unwrap();
+        let sizes: Vec<_> = (0..layout.count).map(|index| layout.file_bytes(index)).collect();
+        assert_eq!(sizes.iter().copied().min(), Some(4 * 1024));
+        assert_eq!(sizes.iter().copied().max(), Some(32 * 1024));
+        assert_eq!(sizes.iter().sum::<usize>() as u64, layout.total_bytes);
+        let multi = run_suite(BenchmarkSuite::MultiFile, 0, Some(300), Some(32), true);
         assert_eq!(multi.suite, "multi_file");
-        assert_eq!(multi.multi_file_kb, 256);
+        assert_eq!(multi.multi_file_count, 300);
+        assert_eq!(multi.multi_file_kb, 32);
+        assert!(multi.multi_file_random);
+        assert_eq!(multi.multi_file_bytes, layout.total_bytes);
+        assert_eq!(multi.expected_first_read_bytes, layout.total_bytes);
         assert_eq!(multi.results.len(), 8);
         assert!(multi.results.iter().all(|r| r.category == "多文件"));
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
 
         // 4. 快速单文件套件：5 项单文件
-        let quick = run(&source, &source, &engine, 2, true, BenchmarkSuite::Quick, None, None).unwrap();
+        let quick = run_suite(BenchmarkSuite::Quick, 2, None, None, false);
         assert_eq!(quick.suite, "quick");
         assert_eq!(quick.results.len(), 5);
         assert_eq!(fs::read_dir(&source).unwrap().count(), 0);

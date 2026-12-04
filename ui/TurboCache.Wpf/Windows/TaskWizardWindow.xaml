@@ -185,9 +185,9 @@
                             <CheckBox x:Name="ChkL2Trim" Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="2" Content="启用 SSD TRIM 回收" IsChecked="True" VerticalAlignment="Center"/>
                         </Grid>
                         <DockPanel Margin="0,5,0,0">
-                            <TextBlock Width="135" Text="L2 任务容量 (MB)：" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="LblL2Mb" Width="135" Text="L2 任务容量 (MiB)" VerticalAlignment="Center"/>
                             <TextBox x:Name="TxtL2Mb" DockPanel.Dock="Left" Width="85" VerticalContentAlignment="Center" TextChanged="CacheOptions_Changed"/>
-                            <CheckBox x:Name="ChkL2AutoSize" DockPanel.Dock="Left" Content="自动分配" VerticalAlignment="Center" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="与同一共享 L2 存储池内的其他自动任务平分池内剩余空间，增删任务或调整池容量时自动再平衡" Checked="ChkL2AutoSize_Changed" Unchecked="ChkL2AutoSize_Changed"/>
+                            <CheckBox x:Name="ChkL2AutoSize" DockPanel.Dock="Left" Content="自动分配" VerticalAlignment="Center" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="起始配额均分。缓存接近用满时可借用空闲任务的配额，其他任务需要时可收回应有份额。" Checked="ChkL2AutoSize_Changed" Unchecked="ChkL2AutoSize_Changed"/>
                             <TextBlock x:Name="TxtL2CapacityHint" Margin="10,0,0,0" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#5A6B82"/>
                         </DockPanel>
 

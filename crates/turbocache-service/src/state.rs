@@ -10,6 +10,8 @@ use turbocache_core::{
     TargetBackendConfig,
 };
 
+mod l2_auto;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThroughputSample {
     pub timestamp_sec: u64,
@@ -232,6 +234,7 @@ pub struct AppState {
     pub l2_storages: Mutex<Vec<L2StorageVolume>>,
     pub last_cpu_busy: Mutex<f64>,
     config_change: Mutex<()>,
+    l2_auto_written: Mutex<HashMap<String, (u64, bool)>>,
     skip_source_flush_on_exit: AtomicBool,
 }
 
@@ -268,6 +271,7 @@ impl AppState {
             l2_storages: Mutex::new(Vec::new()),
             last_cpu_busy: Mutex::new(5.0),
             config_change: Mutex::new(()),
+            l2_auto_written: Mutex::new(HashMap::new()),
             skip_source_flush_on_exit: AtomicBool::new(false),
         };
         if state.store_path().exists() {
@@ -290,6 +294,10 @@ impl AppState {
     }
 
     pub fn save_to_disk(&self) {
+        let _ = self.write_store(&self.persisted_store());
+    }
+
+    fn persisted_store(&self) -> PersistedStore {
         let tasks_cfg: Vec<CacheTaskConfig> = self
             .tasks
             .lock()
@@ -298,13 +306,21 @@ impl AppState {
             .map(|t| t.engine.config())
             .collect();
         let l2 = self.l2_storages.lock().unwrap().clone();
-        let store = PersistedStore {
+        PersistedStore {
             tasks: tasks_cfg,
             l2_storages: l2,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&store) {
-            let _ = std::fs::write(self.store_path(), json);
         }
+    }
+
+    fn write_store(&self, store: &PersistedStore) -> io::Result<()> {
+        use std::io::Write;
+        let path = self.store_path();
+        let staging = path.with_extension("json.tmp");
+        let mut file = std::fs::File::create(&staging)?;
+        file.write_all(&serde_json::to_vec_pretty(store)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(staging, path)
     }
 
     fn load_from_disk(&self) {
@@ -1298,11 +1314,7 @@ impl AppState {
     pub fn benchmark_task(
         &self,
         id: &str,
-        size_mb: u64,
-        volume_letter: Option<&str>,
-        suite: crate::benchmark::task::BenchmarkSuite,
-        multi_file_count: Option<usize>,
-        multi_file_kb: Option<usize>,
+        request: &crate::benchmark::task::TaskBenchmarkRequest,
     ) -> Result<crate::benchmark::task::TaskBenchmarkReport, String> {
         let _change = self
             .config_change
@@ -1319,7 +1331,7 @@ impl AppState {
                 }
                 TargetBackendConfig::WindowsVolume { .. } | TargetBackendConfig::WindowsVolumeGroup { .. } => {
                     let guard = task.volume_takeovers.iter()
-                        .find(|guard| volume_letter.map_or(true, |letter| guard.record().drive_letter.eq_ignore_ascii_case(letter)))
+                        .find(|guard| request.volume_letter.as_deref().map_or(true, |letter| guard.record().drive_letter.eq_ignore_ascii_case(letter)))
                         .ok_or("当前原盘模式没有可用的直通测试路径")?;
                     (guard.source_root_path(), true, guard.record().drive_letter.as_str())
                 }
@@ -1337,11 +1349,8 @@ impl AppState {
             &source,
             &mount,
             &engine,
-            size_mb,
             local_volume,
-            suite,
-            multi_file_count,
-            multi_file_kb,
+            request,
         )
     }
 
@@ -3086,7 +3095,7 @@ mod tests {
             name: id.into(),
             target: TargetBackendConfig::FileImage {
                 path: dir.join(format!("{id}.img")),
-                size_mb: 1,
+                size_mb: 24,
                 simulated_hdd_latency_us: 0,
             },
             block_size: BlockSize::Kb16,
@@ -3134,7 +3143,11 @@ mod tests {
         assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, 24);
 
         // 2. 加入第 2 个自动任务 -> 两者自动平分 12 + 12 MiB，且 task-a 热缓存索引仍保留
-        let b = state.create_task(make_cfg("task-b", true, 0)).unwrap();
+        let mut cfg_b = make_cfg("task-b", true, 0);
+        cfg_b.defer_write.enabled = true;
+        cfg_b.defer_write.latency_secs = 3600;
+        cfg_b.defer_write.mode = turbocache_core::DeferWriteMode::Native;
+        let b = state.create_task(cfg_b).unwrap();
         assert_eq!(b.config.l2_size_mb, 12);
         let a_after = state.get_task_summary("task-a").unwrap();
         assert_eq!(a_after.config.l2_size_mb, 12);
@@ -3149,6 +3162,50 @@ mod tests {
         let listed = state.list_l2_storages().pop().unwrap();
         assert_eq!(listed.auto_task_ids, ["task-a", "task-b"]);
         assert_eq!(listed.fixed_allocated_mb, 4);
+
+        // Fill one cache, then verify the idle task lends space and can take its
+        // share back when it starts filling. The fixed allocation stays reserved.
+        let warm_cache = |id: &str, mb: u64| {
+            let engine = Arc::clone(&state.tasks.lock().unwrap()[id].engine);
+            let mut buffer = vec![0; 1_048_576];
+            for offset in 0..mb {
+                engine.read(offset * 1_048_576, &mut buffer).unwrap();
+            }
+            for _ in 0..200 {
+                if engine.metrics_snapshot().l2_used_bytes >= mb * 1_048_576 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("L2 cache did not fill for {id}");
+        };
+        let check_shares = |a, b| {
+            assert_eq!(state.get_task_summary("task-a").unwrap().config.l2_size_mb, a);
+            assert_eq!(state.get_task_summary("task-b").unwrap().config.l2_size_mb, b);
+            assert_eq!(state.pool_reservations(&pool, None).unwrap(), 24);
+            let saved: PersistedStore =
+                serde_json::from_slice(&std::fs::read(state.store_path()).unwrap()).unwrap();
+            assert_eq!(saved.tasks.iter().find(|cfg| cfg.id == "task-a").unwrap().l2_size_mb, a);
+            assert_eq!(saved.tasks.iter().find(|cfg| cfg.id == "task-b").unwrap().l2_size_mb, b);
+            assert_eq!(saved.tasks.iter().find(|cfg| cfg.id == "task-c").unwrap().l2_size_mb, 4);
+        };
+
+        warm_cache("task-a", 9);
+        state.redistribute_shared_l2();
+        check_shares(19, 1);
+
+        let engine_b = Arc::clone(&state.tasks.lock().unwrap()["task-b"].engine);
+        engine_b.write(0, &[0x5A; 16 * 1024]).unwrap();
+        assert_eq!(engine_b.metrics_snapshot().l2_dirty_blocks, 1);
+        assert_eq!(engine_b.try_resize_shared_l2(2, None).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(engine_b.metrics_snapshot().l2_dirty_blocks, 1);
+        check_shares(19, 1);
+        engine_b.flush_all().unwrap();
+
+        warm_cache("task-a", 18);
+        warm_cache("task-b", 1);
+        state.redistribute_shared_l2();
+        check_shares(10, 10);
 
         // 4. 扩容共享池 24 -> 44 MiB：固定任务不变，自动任务自动涨到 20 + 20 MiB
         state.update_l2_storage(&storage.id, "AutoPool".into(), 44).unwrap();

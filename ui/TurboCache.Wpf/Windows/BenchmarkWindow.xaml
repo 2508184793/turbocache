@@ -76,18 +76,32 @@
                              VerticalContentAlignment="Center" Margin="0,0,4,0"/>
                     <TextBlock Text="MiB" Foreground="#64748B" FontSize="12" VerticalAlignment="Center" Margin="0,0,14,0"/>
 
-                    <TextBlock Text="多文件" Foreground="#475569" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBox x:Name="TxtMultiCount" Width="48" Height="28" Text="64" HorizontalContentAlignment="Center"
-                             VerticalContentAlignment="Center" Margin="0,0,4,0"
-                             ToolTip="多文件数量（16 ~ 256）"/>
-                    <TextBlock Text="×" Foreground="#64748B" FontSize="12" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                    <ComboBox x:Name="CmbMultiKb" Width="92" Height="28" VerticalContentAlignment="Center" Margin="0,0,14,0"
-                              ToolTip="每个小文件大小（推荐 256 KiB 或 512 KiB，避免落入硬盘硬件缓存）">
-                        <ComboBoxItem Content="64 KiB" Tag="64"/>
-                        <ComboBoxItem Content="256 KiB" Tag="256" IsSelected="True"/>
-                        <ComboBoxItem Content="512 KiB" Tag="512"/>
-                        <ComboBoxItem Content="1024 KiB" Tag="1024"/>
-                    </ComboBox>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
+                        <TextBlock Text="多文件" Foreground="#475569" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBox x:Name="TxtMultiCount" Width="68" Height="28" Text="64" HorizontalContentAlignment="Center"
+                                 VerticalContentAlignment="Center" Margin="0,0,4,0" ToolTip="多文件数量"/>
+                        <TextBlock Foreground="#64748B" FontSize="12" VerticalAlignment="Center" Margin="0,0,4,0">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Text" Value="×"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsChecked, ElementName=ChkMultiRandom}" Value="True">
+                                            <Setter Property="Text" Value="个 · 上限"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <ComboBox x:Name="CmbMultiKb" Width="92" Height="28" VerticalContentAlignment="Center" Margin="0,0,8,0"
+                                  ToolTip="固定大小或随机大小的上限">
+                            <ComboBoxItem Content="64 KiB" Tag="64"/>
+                            <ComboBoxItem Content="256 KiB" Tag="256" IsSelected="True"/>
+                            <ComboBoxItem Content="512 KiB" Tag="512"/>
+                            <ComboBoxItem Content="1024 KiB" Tag="1024"/>
+                        </ComboBox>
+                        <CheckBox x:Name="ChkMultiRandom" Content="随机大小" VerticalAlignment="Center"
+                                  ToolTip="文件大小从 4 KiB 到所选上限，直通和加速路径采用同一组大小"/>
+                    </StackPanel>
 
                     <ComboBox x:Name="CmbBenchmarkVolume" Width="74" Height="28" VerticalContentAlignment="Center"
                               Margin="0,0,10,0" Visibility="Collapsed"/>

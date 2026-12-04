@@ -7,6 +7,13 @@
         Width="1220" Height="780" MinWidth="1020" MinHeight="660"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource AppBgBrush}">
+    <Window.Resources>
+        <Style x:Key="StatCellText" TargetType="TextBlock">
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -16,8 +23,7 @@
 
         <!-- 顶部工具栏 -->
         <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="0,0,0,1" Padding="14,10">
-            <DockPanel LastChildFill="True">
-                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="TurboCache" FontSize="17" FontWeight="Bold" Foreground="{StaticResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,14,0"/>
                     <Button x:Name="BtnNewTask" Content="+ 新建缓存任务" Style="{StaticResource PrimaryBtn}" Click="BtnNewTask_Click"/>
                     <Button x:Name="BtnEditTask" Content="编辑配置" Style="{StaticResource ToolbarBtn}" Click="BtnEditTask_Click"/>
@@ -26,14 +32,12 @@
                     <Button x:Name="BtnClear" Content="清空缓存" Style="{StaticResource ToolbarBtn}" Click="BtnClear_Click"/>
                     <Button x:Name="BtnReset" Content="重置统计" Style="{StaticResource ToolbarBtn}" Click="BtnReset_Click"/>
                     <Button x:Name="BtnDelete" Content="删除任务" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentRedBrush}" Click="BtnDelete_Click"/>
-                    <Separator Margin="4,0,10,0" Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}"/>
+                    <Separator Height="24" Margin="4,0,10,0" Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}"/>
                     <Button x:Name="BtnL2Mgr" Content="L2 存储管理" Style="{StaticResource ToolbarBtn}" Click="BtnL2Mgr_Click"/>
                     <Button x:Name="BtnOpenDrive" Content="打开加速盘" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="Bold" Visibility="Collapsed" Click="BtnOpenDrive_Click"/>
                     <Button x:Name="BtnEject" Content="刷盘并断开" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentAmberBrush}" FontWeight="SemiBold" Visibility="Collapsed" ToolTip="停止加速并刷盘。拔盘前仍需在 Windows 托盘安全弹出。" Click="BtnEject_Click"/>
                     <Button x:Name="BtnBenchmark" Content="读写加速跑分" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Click="BtnBenchmark_Click"/>
-                    <Button x:Name="BtnWorkload" Content="施加演示负载" Style="{StaticResource ToolbarBtn}" Foreground="{StaticResource AccentGreenBrush}" FontWeight="SemiBold" Click="BtnWorkload_Click"/>
-                </StackPanel>
-            </DockPanel>
+            </WrapPanel>
         </Border>
 
         <!-- 主体区域：左侧任务与主机面板 + 右侧实时监控台 -->
@@ -48,8 +52,8 @@
             <Grid Grid.Column="0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                    <RowDefinition Height="210"/>
+                    <RowDefinition Height="3*"/>
+                    <RowDefinition Height="2*" MaxHeight="210"/>
                 </Grid.RowDefinitions>
 
                 <!-- 主机资源与后端状态卡 -->
@@ -75,6 +79,8 @@
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="缓存任务列表" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,8"/>
                         <ListBox x:Name="LstTasks" BorderThickness="0" Background="Transparent"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 HorizontalContentAlignment="Stretch"
                                  SelectionChanged="LstTasks_SelectionChanged"
                                  PreviewMouseRightButtonDown="LstTasks_PreviewMouseRightButtonDown"
                                  ContextMenuOpening="LstTasks_ContextMenuOpening">
@@ -94,16 +100,32 @@
                             </ListBox.ContextMenu>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Padding="8,7" Margin="0,0,0,5" CornerRadius="6" Background="#F7FAFE" BorderBrush="#DCE5F2" BorderThickness="1">
-                                        <DockPanel>
-                                            <Border DockPanel.Dock="Right" Background="{Binding StatusBadgeBg, Mode=OneWay}" CornerRadius="4" Padding="6,2" Margin="6,0,0,0" VerticalAlignment="Top">
-                                                <TextBlock Text="{Binding StatusBadge, Mode=OneWay}" FontSize="10.5" Foreground="{Binding StatusBadgeFg, Mode=OneWay}" FontWeight="SemiBold"/>
-                                            </Border>
-                                            <StackPanel>
-                                                <TextBlock Text="{Binding TitleText, Mode=OneWay}" FontWeight="SemiBold" FontSize="12.5" Foreground="#1B263B" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock Text="{Binding SubText, Mode=OneWay}" FontSize="11" Foreground="#5A6B82" Margin="0,3,0,0"/>
-                                            </StackPanel>
-                                        </DockPanel>
+                                    <Border Padding="9,7" Margin="0,0,0,5" CornerRadius="6" Background="#F7FAFE" BorderBrush="#DCE5F2" BorderThickness="1">
+                                        <StackPanel>
+                                            <DockPanel>
+                                                <Border DockPanel.Dock="Right" Background="{Binding StatusBadgeBg}" CornerRadius="4" Padding="6,2" Margin="6,0,0,0">
+                                                    <TextBlock Text="{Binding StatusBadge}" FontSize="10.5" Foreground="{Binding StatusBadgeFg}" FontWeight="SemiBold"/>
+                                                </Border>
+                                                <TextBlock Text="{Binding TitleText}" ToolTip="{Binding TitleText}" FontWeight="SemiBold"
+                                                           FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                            <DockPanel Margin="0,5,0,0">
+                                                <DockPanel.Style>
+                                                    <Style TargetType="DockPanel">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding UsesL2}" Value="False">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </DockPanel.Style>
+                                                <TextBlock DockPanel.Dock="Right" Text="{Binding L2Mode}" FontSize="10.5" Foreground="#5645BE" Margin="6,0,0,0"/>
+                                                <TextBlock Text="{Binding L2ListText}" FontWeight="SemiBold" FontSize="11.5" Foreground="#5645BE"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                            <TextBlock Text="{Binding SubText}" FontSize="11" Foreground="{StaticResource TextMutedBrush}"
+                                                       Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
                                     </Border>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
@@ -115,11 +137,13 @@
                 <Border Grid.Row="2" Style="{StaticResource CardBorder}">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="本机 Windows 逻辑卷" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,8"/>
-                        <ListBox x:Name="LstVolumes" BorderThickness="0" Background="Transparent">
+                        <ListBox x:Name="LstVolumes" BorderThickness="0" Background="Transparent"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <StackPanel Margin="0,2,0,6" Width="255">
-                                        <TextBlock Text="{Binding DisplayLabel, Mode=OneWay}" FontSize="11.5" Foreground="#2C3E50"/>
+                                    <StackPanel Margin="0,2,0,6">
+                                        <TextBlock Text="{Binding DisplayLabel, Mode=OneWay}" ToolTip="{Binding DisplayLabel}"
+                                                   TextTrimming="CharacterEllipsis" FontSize="11.5" Foreground="#2C3E50"/>
                                         <ProgressBar Value="{Binding UsedPercent, Mode=OneWay}" Minimum="0" Maximum="100" Height="5" Margin="0,3,0,0" Foreground="#4A90D9" Background="#E5ECF5" BorderThickness="0"/>
                                     </StackPanel>
                                 </DataTemplate>
@@ -133,8 +157,8 @@
             <Grid Grid.Column="2">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="200"/>
-                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="2*" MaxHeight="200"/>
+                    <RowDefinition Height="3*"/>
                 </Grid.RowDefinitions>
 
                 <!-- KPI 顶部卡片栏 -->
@@ -150,14 +174,28 @@
                         <StackPanel>
                             <TextBlock Text="L1 内存缓存占用" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
                             <TextBlock x:Name="KpiL1Usage" Text="0 / 0 MB" FontSize="20" FontWeight="Bold" Foreground="{StaticResource PrimaryBrush}" Margin="0,6,0,4"/>
-                            <TextBlock x:Name="KpiDirtySub" Text="延迟写脏数据: 0 MB" FontSize="11" Foreground="{StaticResource AccentAmberBrush}"/>
+                            <TextBlock x:Name="KpiDirtySub" Text="延迟写脏数据: 0 MB" FontSize="11" TextWrapping="Wrap"
+                                       Foreground="{StaticResource AccentAmberBrush}"/>
                         </StackPanel>
                     </Border>
-                    <Border Style="{StaticResource CardBorder}" Margin="4,0,4,0">
+                    <Border x:Name="L2Card" Style="{StaticResource CardBorder}" Margin="4,0,4,0" MinHeight="113">
                         <StackPanel>
-                            <TextBlock Text="L2 SSD 缓存占用" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
-                            <TextBlock x:Name="KpiL2Usage" Text="0 / 0 MB" FontSize="20" FontWeight="Bold" Foreground="#5C4EE5" Margin="0,6,0,4"/>
-                            <TextBlock x:Name="KpiL2Sub" Text="待收集队列: 0 块" FontSize="11" Foreground="{StaticResource TextMutedBrush}"/>
+                            <DockPanel>
+                                <Border x:Name="L2ModeBadge" DockPanel.Dock="Right" Visibility="Collapsed" Background="#EEEAFE"
+                                        CornerRadius="4" Padding="5,1" Margin="4,0,0,0">
+                                    <TextBlock x:Name="KpiL2Mode" FontSize="10.5" FontWeight="SemiBold" Foreground="#5645BE"/>
+                                </Border>
+                                <TextBlock Text="L2 SSD 已用" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
+                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="KpiL2Usage" Text="—" FontSize="21" FontWeight="Bold" Foreground="#5645BE"
+                                       TextTrimming="CharacterEllipsis" Margin="0,4,0,2"/>
+                            <ProgressBar x:Name="BarL2Usage" Height="4" Margin="0,2,0,4" Maximum="100" Visibility="Collapsed"
+                                         Foreground="#6755DE" Background="#EAE7F5" BorderThickness="0"/>
+                            <TextBlock x:Name="KpiL2Quota" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="KpiL2Pool" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}"
+                                       Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
                     </Border>
                     <Border Style="{StaticResource CardBorder}" Margin="8,0,0,0">
@@ -197,9 +235,12 @@
                                   GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#EDF2F7"
                                   BorderThickness="0" Background="White" RowHeight="26" FontSize="12">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="统计指标 / 配置项" Binding="{Binding MetricName, Mode=OneWay}" Width="210"/>
-                                <DataGridTextColumn Header="实时数值" Binding="{Binding MetricValue, Mode=OneWay}" Width="220" FontWeight="SemiBold"/>
-                                <DataGridTextColumn Header="说明" Binding="{Binding Description, Mode=OneWay}" Width="*"/>
+                                <DataGridTextColumn Header="统计指标 / 配置项" Binding="{Binding MetricName, Mode=OneWay}" Width="1.05*" MinWidth="125"
+                                                    ElementStyle="{StaticResource StatCellText}"/>
+                                <DataGridTextColumn Header="实时数值" Binding="{Binding MetricValue, Mode=OneWay}" Width="1.1*" MinWidth="125"
+                                                    ElementStyle="{StaticResource StatCellText}" FontWeight="SemiBold"/>
+                                <DataGridTextColumn Header="说明" Binding="{Binding Description, Mode=OneWay}" Width="2*" MinWidth="150"
+                                                    ElementStyle="{StaticResource StatCellText}"/>
                             </DataGrid.Columns>
                         </DataGrid>
                     </DockPanel>

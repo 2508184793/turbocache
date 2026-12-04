@@ -78,7 +78,7 @@ namespace TurboCache.Wpf.Windows
             ChkSharedL2.IsChecked = true;
             BtnCreate.Content = "创建";
             BtnCancelEdit.Visibility = Visibility.Collapsed;
-            TxtFormHint.Text = "在 SSD 上创建 L2 存储。共享存储允许多个任务各分一段额度，分配总量受存储容量限制。";
+            TxtFormHint.Text = "多个任务可以使用同一个 L2 存储池。启用按需分配的任务可以借用池内空闲配额。";
             TxtFormHint.Foreground = new SolidColorBrush(Color.FromRgb(74, 85, 104));
             CardForm.BorderBrush = (Brush)FindResource("CardBorderBrush");
         }

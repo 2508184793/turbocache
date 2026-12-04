@@ -257,7 +257,11 @@ fn route(
     }
     if method == "GET" && path == "/api/tasks" {
         let list = state.list_tasks();
-        return (200, json!({ "tasks": list }));
+        let shared_pools: Vec<_> = state.l2_storages.lock().unwrap().iter()
+            .filter(|pool| pool.shared)
+            .map(|pool| json!({ "path": pool.path, "name": pool.name, "size_mb": pool.size_mb }))
+            .collect();
+        return (200, json!({ "tasks": list, "shared_l2_pools": shared_pools }));
     }
     if method == "POST" && path == "/api/tasks" {
         return match serde_json::from_str::<CacheTaskConfig>(body) {
@@ -462,14 +466,7 @@ fn route(
                 let Ok(req) = serde_json::from_str::<crate::benchmark::task::TaskBenchmarkRequest>(body) else {
                     return (400, json!({ "error": "跑分参数无效" }));
                 };
-                return match state.benchmark_task(
-                    id,
-                    req.data_size_mb,
-                    req.volume_letter.as_deref(),
-                    req.suite,
-                    req.multi_file_count,
-                    req.multi_file_kb,
-                ) {
+                return match state.benchmark_task(id, &req) {
                     Ok(report) => (200, json!(report)),
                     Err(error) => (400, json!({ "error": error })),
                 };

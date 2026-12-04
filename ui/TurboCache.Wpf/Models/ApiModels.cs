@@ -194,7 +194,16 @@ namespace TurboCache.Wpf.Models
             : device_offline ? (pending_offline_writes ? "待写数据保留，等待原盘" : "等待原盘连接")
             : safely_detached
             ? "已断开加速，可手动重新接管"
-            : $"L1: {config?.l1_size_mb ?? 0}MB | L2: {(config?.l2_enabled == true ? (config.l2_auto_size ? $"{config.l2_size_mb}MB 自动" : $"{config.l2_size_mb}MB") : "0MB")} | 命中: {metrics?.cache_hit_rate_percent ?? 0:F1}%";
+            : $"L1 {(config?.l1_size_mb > 0 ? FormatCacheMiB(config.l1_size_mb) : "关闭")} · 命中 {metrics?.cache_hit_rate_percent ?? 0:F1}%";
+        public bool UsesL2 => config?.l2_enabled == true;
+        public bool HasL2Usage => UsesL2 && !NeedsConnection && metrics?.l2_capacity_bytes > 0;
+        public string L2Mode => config?.l2_auto_size == true ? "按需" : "固定";
+        public string L2Quota => FormatCacheMiB(config?.l2_size_mb ?? 0);
+        public string L2Used => FormatCacheMiB((metrics?.l2_used_bytes ?? 0) / 1048576.0);
+        public string L2ListText => HasL2Usage ? $"L2 {L2Used} / {L2Quota}" : $"L2 配额 {L2Quota}";
+
+        internal static string FormatCacheMiB(double mib) =>
+            mib >= 1024 ? $"{mib / 1024:0.##} GiB" : $"{mib:0.##} MiB";
         public bool IsImageTask => config?.target?.ContainsKey("FileImage") == true;
         public bool IsNetworkSource
         {
@@ -243,6 +252,7 @@ namespace TurboCache.Wpf.Models
     public class TaskListResponse
     {
         public List<TaskSummary> tasks { get; set; } = new List<TaskSummary>();
+        public List<L2StorageVolume> shared_l2_pools { get; set; } = new List<L2StorageVolume>();
     }
 
     public class DirtySummary
@@ -319,8 +329,10 @@ namespace TurboCache.Wpf.Models
     {
         public string suite { get; set; }
         public long data_size_mb { get; set; }
-        public int multi_file_count { get; set; }
+        public long multi_file_count { get; set; }
         public int multi_file_kb { get; set; }
+        public bool multi_file_random { get; set; }
+        public long multi_file_bytes { get; set; }
         public string direct_path { get; set; }
         public string cached_path { get; set; }
         public bool unbuffered_reads { get; set; }

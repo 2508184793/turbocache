@@ -178,7 +178,7 @@ namespace TurboCache.Wpf.Windows
                     ? predAuto >= 1
                     : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id;
                 string label = volume.shared
-                    ? $"{volume.name} · 共享池 {volume.size_mb} MiB（自动约 {predAuto} MiB）· {volume.path}"
+                    ? $"{volume.name} · 共享池 {volume.size_mb} MiB（自动起始约 {predAuto} MiB）· {volume.path}"
                     : $"{volume.name} · 可分配 {avail} MiB · {volume.path}";
                 var item = new ComboBoxItem
                 {
@@ -492,11 +492,22 @@ namespace TurboCache.Wpf.Windows
             ChkL2AutoSize.IsEnabled = isSharedL2;
             bool l2AutoSize = isSharedL2 && ChkL2AutoSize.IsChecked == true;
             TxtL2Mb.IsEnabled = useL2 && SelectedL2 != null && !l2AutoSize;
-            TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 == null
-                ? "选择可用存储，或先在「管理 L2」中创建。"
-                : l2AutoSize
-                ? $"自动平分池内剩余空间（预计 {PredictedAutoL2Mb(SelectedL2):N0} MiB，增删自动任务或改池容量自动再平衡）"
-                : $"此任务可分配最多 {AvailableL2Mb(SelectedL2):N0} MiB";
+            LblL2Mb.Visibility = TxtL2Mb.Visibility = l2AutoSize ? Visibility.Collapsed : Visibility.Visible;
+            if (l2AutoSize)
+            {
+                bool existing = _editing?.l2_auto_size == true
+                    && string.Equals(_editing.l2_storage_path, SelectedL2.path, StringComparison.OrdinalIgnoreCase);
+                var poolSize = TaskSummary.FormatCacheMiB(SelectedL2.size_mb);
+                TxtL2CapacityHint.Text = existing
+                    ? $"当前配额 {TaskSummary.FormatCacheMiB(_editing.l2_size_mb)} · 共享池 {poolSize}，保存时重新均分。"
+                    : $"起始配额约 {TaskSummary.FormatCacheMiB(PredictedAutoL2Mb(SelectedL2))} · 共享池 {poolSize}，运行中按需调整。";
+            }
+            else
+            {
+                TxtL2CapacityHint.Text = !useL2 ? "" : SelectedL2 == null
+                    ? "选择可用存储，或先在「管理 L2」中创建。"
+                    : $"此任务可分配最多 {TaskSummary.FormatCacheMiB(AvailableL2Mb(SelectedL2))}";
+            }
 
             long l1Mb = long.TryParse(TxtL1Mb.Text, out long mb1) && mb1 > 0 ? mb1 : 0;
             long l2Mb = useL2 && long.TryParse(TxtL2Mb.Text, out long mb2) && mb2 > 0 ? mb2 : 0;

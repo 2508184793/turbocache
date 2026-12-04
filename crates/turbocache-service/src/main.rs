@@ -126,6 +126,9 @@ fn main() {
                 if tick_count % 2 == 0 {
                     st.check_device_health();
                 }
+                if tick_count % 5 == 0 {
+                    st.redistribute_shared_l2();
+                }
                 thread::sleep(Duration::from_secs(1));
             }
         });

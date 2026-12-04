@@ -656,6 +656,7 @@ impl L2SsdCache {
         read_ratio_percent: Option<u8>,
         gather_interval: GatherInterval,
         trim_enabled: bool,
+        resize_file: bool,
     ) -> io::Result<()> {
         if !self.dirty_blocks.is_empty() {
             return Err(io::Error::new(
@@ -684,8 +685,9 @@ impl L2SsdCache {
             ));
         }
 
-        // 扩容时先扩展底层文件，若磁盘空间不足直接返回 Err，内存索引与磁盘状态保持原样
-        if self.file.metadata()?.len() < expected_len {
+        // 调整底层文件失败时保留原容量和索引。
+        let file_len = self.file.metadata()?.len();
+        if file_len < expected_len || (resize_file && file_len > expected_len) {
             self.file.set_len(expected_len)?;
         }
 

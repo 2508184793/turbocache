@@ -88,14 +88,14 @@ dependencies = [
 
 [[package]]
 name = "turbocache-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "turbocache-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "turbocache-service"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "serde",
  "serde_json",

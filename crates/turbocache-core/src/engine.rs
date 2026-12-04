@@ -311,6 +311,7 @@ impl CacheEngine {
                         new_cfg.l2_read_ratio_percent,
                         new_cfg.l2_gather_interval,
                         new_cfg.l2_trim_enabled,
+                        false,
                     )?;
                 } else {
                     guard.l2 = Self::open_l2(&new_cfg)?;
@@ -334,6 +335,36 @@ impl CacheEngine {
             );
         }
         guard.config = new_cfg;
+        Ok(())
+    }
+
+    /// Adjust shared-cache capacity without flushing outstanding writes to the source.
+    pub fn try_resize_shared_l2(
+        &self,
+        new_size_mb: u64,
+        free_headroom_mb: Option<u64>,
+    ) -> io::Result<()> {
+        let busy = || io::Error::from(io::ErrorKind::WouldBlock);
+        let _operation = self.operation.try_write().map_err(|_| busy())?;
+        self.check_running()?;
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.config.l2_auto_size || inner.l1.dirty_block_count() != 0 {
+            return Err(busy());
+        }
+        let block_size = inner.config.block_size.bytes() as u64;
+        let ratio = inner.config.l2_read_ratio_percent;
+        let gather = inner.config.l2_gather_interval;
+        let trim = inner.config.l2_trim_enabled;
+        let l2 = inner.l2.as_mut().ok_or_else(busy)?;
+        if let Some(headroom) = free_headroom_mb {
+            let occupied_mb = (l2.used_bytes() + l2.pending_gather_count() as u64 * block_size)
+                .div_ceil(1_048_576);
+            if occupied_mb.saturating_add(headroom) > new_size_mb {
+                return Err(busy());
+            }
+        }
+        l2.resize_in_place(new_size_mb, ratio, gather, trim, true)?;
+        inner.config.l2_size_mb = new_size_mb;
         Ok(())
     }
 

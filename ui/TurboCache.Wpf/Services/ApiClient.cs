@@ -211,11 +211,10 @@ namespace TurboCache.Wpf.Services
             return _json.Deserialize<SystemInfo>(raw);
         }
 
-        public async Task<List<TaskSummary>> GetTasksAsync()
+        public async Task<TaskListResponse> GetTasksAsync()
         {
             var raw = await GetRawAsync("/api/tasks");
-            var wrap = _json.Deserialize<TaskListResponse>(raw);
-            return wrap?.tasks ?? new List<TaskSummary>();
+            return _json.Deserialize<TaskListResponse>(raw) ?? new TaskListResponse();
         }
 
         public async Task<TaskSummary> CreateTaskAsync(CacheTaskConfig cfg)
@@ -259,11 +258,6 @@ namespace TurboCache.Wpf.Services
         public async Task CheckDevicesAsync()
         {
             await SendJsonAsync(HttpMethod.Post, "/api/device-check", null);
-        }
-
-        public async Task SimulateWorkloadAsync(string taskId, int ops = 800)
-        {
-            await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/workload", new { ops });
         }
 
         public async Task<List<L2StorageVolume>> GetL2StoragesAsync()
@@ -363,8 +357,9 @@ namespace TurboCache.Wpf.Services
             long sizeMb,
             string volumeLetter,
             string suite = "full",
-            int? multiFileCount = null,
-            int? multiFileKb = null)
+            long? multiFileCount = null,
+            int? multiFileKb = null,
+            bool multiFileRandom = false)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
             using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
@@ -379,6 +374,7 @@ namespace TurboCache.Wpf.Services
                         suite = suite,
                         multi_file_count = multiFileCount,
                         multi_file_kb = multiFileKb,
+                        multi_file_random = multiFileRandom,
                     },
                     client);
                 return _json.Deserialize<BenchmarkReport>(raw);

@@ -19,7 +19,7 @@
                     <Button x:Name="BtnCancelEdit" DockPanel.Dock="Right" Content="取消编辑" Style="{StaticResource ToolbarBtn}"
                             Padding="10,2" Margin="8,0,0,0" Visibility="Collapsed" Click="BtnCancelEdit_Click"/>
                     <TextBlock x:Name="TxtFormHint"
-                               Text="在 SSD 上创建 L2 存储。共享存储允许多个任务各分一段额度，分配总量受存储容量限制。"
+                               Text="多个任务可以使用同一个 L2 存储池。启用按需分配的任务可以借用池内空闲配额。"
                                TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#4A5568"/>
                 </DockPanel>
                 <Grid>
@@ -42,7 +42,7 @@
                     <Button x:Name="BtnBrowseL2" Grid.Row="1" Grid.Column="2" Content="选择文件夹…" Style="{StaticResource ToolbarBtn}" Margin="0,2,8,2" Click="BtnBrowseL2_Click"/>
                     <Button x:Name="BtnCreate" Grid.Row="1" Grid.Column="3" Content="创建" Style="{StaticResource PrimaryBtn}" Margin="0,2" Click="BtnCreate_Click"/>
                 </Grid>
-                <CheckBox x:Name="ChkSharedL2" Content="允许多个任务分别分配容量" IsChecked="True" Margin="0,6,0,0"/>
+                <CheckBox x:Name="ChkSharedL2" Content="创建共享存储池" IsChecked="True" Margin="0,6,0,0"/>
             </StackPanel>
         </Border>
 

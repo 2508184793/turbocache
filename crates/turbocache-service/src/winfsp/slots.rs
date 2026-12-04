@@ -397,6 +397,23 @@ impl VirtualFileSpaceBackend {
         last_write_time: u64,
         engine: &CacheEngine,
     ) -> (u32, u64) {
+        {
+            let reg = self.registry.read().unwrap();
+            let Some(&id) = reg.by_rel_key.get(rel_key_lower) else {
+                drop(reg);
+                let id = self.resolve_slot(rel_key_lower, full_path, disk_file_size, last_write_time);
+                return (id, disk_file_size);
+            };
+            if reg.by_id.get(&id).is_some_and(|entry| {
+                !entry.written_locally
+                    && entry.pending_truncate.is_none()
+                    && entry.file_size == disk_file_size
+                    && entry.last_write_time == last_write_time
+            }) {
+                // The normal open reuses an unchanged slot without locking the cache engine.
+                return (id, disk_file_size);
+            }
+        }
         let mut stale_to_trim: Option<(u32, u64)> = None;
         {
             let mut reg = self.registry.write().unwrap();

@@ -61,7 +61,7 @@ namespace TurboCache.Wpf.Controls
             {
                 var emptyText = new TextBlock
                 {
-                    Text = "等待实时 I/O 采样数据（可点击顶部“施加演示负载”立即观察曲线）",
+                    Text = "等待所选任务的读写数据",
                     Foreground = new SolidColorBrush(Color.FromRgb(120, 136, 156)),
                     FontSize = 12
                 };

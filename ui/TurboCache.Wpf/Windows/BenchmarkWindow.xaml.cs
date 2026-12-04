@@ -70,6 +70,7 @@ namespace TurboCache.Wpf.Windows
             bool hasMulti = suite != "quick";
             TxtMultiCount.IsEnabled = hasMulti;
             CmbMultiKb.IsEnabled = hasMulti;
+            ChkMultiRandom.IsEnabled = hasMulti;
         }
 
         private async void BtnRun_Click(object sender, RoutedEventArgs e)
@@ -81,13 +82,13 @@ namespace TurboCache.Wpf.Windows
                 TxtSummary.Text = "单文件大小请输入正整数（单位 MiB）。";
                 return;
             }
-            int? multiCount = null;
+            long? multiCount = null;
             int? multiKb = null;
             if (suite != "quick")
             {
-                if (!int.TryParse(TxtMultiCount.Text, out int parsed) || parsed < 16 || parsed > 256)
+                if (!long.TryParse(TxtMultiCount.Text, out long parsed) || parsed <= 0)
                 {
-                    TxtSummary.Text = "小文件数量请输入 16 到 256 之间的整数。";
+                    TxtSummary.Text = "文件数量请输入大于 0 的整数。";
                     return;
                 }
                 multiCount = parsed;
@@ -109,7 +110,8 @@ namespace TurboCache.Wpf.Windows
                     CmbBenchmarkVolume.SelectedItem as string,
                     suite,
                     multiCount,
-                    multiKb);
+                    multiKb,
+                    multiCount.HasValue && ChkMultiRandom.IsChecked == true);
                 _lastReport = rep;
                 GridBench.ItemsSource = rep.results;
                 ApplyResultFilter();
@@ -149,6 +151,7 @@ namespace TurboCache.Wpf.Windows
                 TxtSizeMb.IsEnabled = false;
                 TxtMultiCount.IsEnabled = false;
                 CmbMultiKb.IsEnabled = false;
+                ChkMultiRandom.IsEnabled = false;
                 BtnCopy.IsEnabled = false;
                 PrgRunning.Visibility = Visibility.Visible;
             }
@@ -201,13 +204,16 @@ namespace TurboCache.Wpf.Windows
 
         private static string FormatSuiteScope(BenchmarkReport rep)
         {
-            if (rep.suite == "multi_file")
-                return $"多文件专项（{rep.multi_file_count} × {rep.multi_file_kb} KiB）";
             if (rep.suite == "quick")
                 return $"快速单文件（{rep.data_size_mb} MiB）";
+            var multi = rep.multi_file_random
+                ? $"{rep.multi_file_count} 个文件，随机 4–{rep.multi_file_kb} KiB，共 {FormatMib(rep.multi_file_bytes)}"
+                : $"{rep.multi_file_count} × {rep.multi_file_kb} KiB";
+            if (rep.suite == "multi_file")
+                return $"多文件专项（{multi}）";
             if (rep.suite == "read_heavy")
-                return $"游戏与素材加载（{rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB）";
-            return $"全面测试（{rep.data_size_mb} MiB + {rep.multi_file_count} × {rep.multi_file_kb} KiB）";
+                return $"游戏与素材加载（{rep.data_size_mb} MiB + {multi}）";
+            return $"全面测试（{rep.data_size_mb} MiB + {multi}）";
         }
 
         private void CmbResultCategory_SelectionChanged(object sender, SelectionChangedEventArgs e)
