@@ -1,4 +1,4 @@
-use super::{same_path, AppState, L2StorageVolume};
+use super::{l2_has_pending_log, same_path, AppState, L2StorageVolume};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -11,8 +11,11 @@ struct Share {
     engine: Arc<CacheEngine>,
     size_mb: u64,
     used_mb: u64,
+    new_cache_writes: bool,
     wants_more: bool,
+    near_full: bool,
     can_resize: bool,
+    inactive: bool,
 }
 
 impl AppState {
@@ -31,7 +34,6 @@ impl AppState {
                 for (id, task) in tasks.iter() {
                     let cfg = task.engine.config();
                     if !cfg.l2_enabled || !cfg.l2_auto_size || task.disconnect_failed
-                        || task.device_offline || task.safely_detached
                         || !cfg.l2_storage_path.as_deref().is_some_and(|p| same_path(p, &pool.path))
                     {
                         continue;
@@ -41,14 +43,17 @@ impl AppState {
                         continue;
                     }
                     let stats = task.engine.metrics_snapshot();
-                    if stats.l2_capacity_bytes == 0 {
+                    let inactive = task.device_offline || task.safely_detached;
+                    if !inactive && stats.l2_capacity_bytes == 0 {
                         continue;
                     }
                     let (last_written, recently_changed) = previous.get(id).copied().unwrap_or_default();
                     let changed = stats.l2_written_bytes > last_written;
                     samples.insert(id.clone(), (stats.l2_written_bytes, changed));
-                    let can_resize = stats.l1_dirty_blocks == 0 && stats.l2_dirty_blocks == 0;
-                    let near_full = stats.l2_free_bytes <= stats.l2_capacity_bytes / 5;
+                    let can_resize = stats.l1_dirty_blocks == 0 && stats.l2_dirty_blocks == 0
+                        && (!inactive || !l2_has_pending_log(&cfg).unwrap_or(true));
+                    let near_full = !inactive && !stats.paused
+                        && stats.l2_free_bytes <= stats.l2_capacity_bytes / 5;
                     shares.push(Share {
                         id: id.clone(),
                         engine: Arc::clone(&task.engine),
@@ -56,8 +61,11 @@ impl AppState {
                         used_mb: (stats.l2_used_bytes
                             + stats.l2_pending_gather_blocks as u64 * cfg.block_size.bytes() as u64)
                             .div_ceil(MIB),
-                        wants_more: !stats.paused && (changed || recently_changed) && near_full,
+                        new_cache_writes: changed,
+                        wants_more: near_full && (changed || recently_changed),
+                        near_full,
                         can_resize,
+                        inactive,
                     });
                 }
             }
@@ -69,7 +77,9 @@ impl AppState {
     }
 
     fn lend_l2_capacity(&self, pool: &L2StorageVolume, shares: &[Share]) -> io::Result<()> {
-        if !shares.iter().any(|s| s.wants_more && s.can_resize) {
+        let inactive_space = shares.iter().any(|s| s.inactive && s.can_resize && s.size_mb > 1);
+        let wants_space = |s: &Share| s.can_resize && (s.wants_more || (s.near_full && inactive_space));
+        if !shares.iter().any(wants_space) {
             return Ok(());
         }
         let reserved = self.pool_reservations(&pool.path, None)?;
@@ -82,20 +92,23 @@ impl AppState {
         let reserve_mb = (fair_mb / 16).clamp(1, 256);
         let Some(receiver) = shares
             .iter()
-            .filter(|s| s.wants_more && s.can_resize)
-            .min_by_key(|s| (s.size_mb >= fair_mb, s.size_mb, &s.id))
+            .filter(|s| wants_space(s))
+            .min_by_key(|s| (!s.new_cache_writes, !s.wants_more, s.size_mb >= fair_mb, s.size_mb, &s.id))
         else {
             return Ok(());
         };
 
-        // A task below its fair share can take back capacity previously lent out.
-        // Extra lending uses unused space and leaves room for the donor to resume.
         let mut donors: Vec<_> = shares
             .iter()
             .filter(|s| s.id != receiver.id && s.can_resize)
             .collect();
         donors.sort_by(|a, b| a.id.cmp(&b.id));
-        for donor in donors {
+        for donor in donors.iter().filter(|s| s.inactive) {
+            available += self.lend_inactive_space(donor, 1, true)?;
+        }
+
+        // A task below its fair share can take back capacity previously lent out.
+        for donor in donors.iter().filter(|s| !s.inactive && receiver.wants_more) {
             let fair_deficit = fair_mb.saturating_sub(receiver.size_mb + available);
             let reclaim = fair_deficit.min(donor.size_mb.saturating_sub(fair_mb));
             let unused = if donor.wants_more {
@@ -119,6 +132,18 @@ impl AppState {
                 Err(err) => return Err(err),
             }
         }
+
+        // Wait for renewed cache pressure after lending unused space. Reclaim
+        // from at most one inactive cache per pass, in small increments.
+        if available == 0 && receiver.near_full && receiver.new_cache_writes {
+            for donor in donors.iter().filter(|s| s.inactive && s.size_mb > 1) {
+                let step_mb = (donor.size_mb / 16).clamp(1, 256);
+                available = self.lend_inactive_space(donor, donor.size_mb - step_mb, false)?;
+                if available != 0 {
+                    break;
+                }
+            }
+        }
         if available == 0 {
             return Ok(());
         }
@@ -136,5 +161,18 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    fn lend_inactive_space(&self, donor: &Share, target_mb: u64, preserve_read_cache: bool) -> io::Result<u64> {
+        match donor.engine.try_shrink_inactive_shared_l2(target_mb, preserve_read_cache) {
+            Ok(released) => {
+                if released > 0 {
+                    self.write_store(&self.persisted_store())?;
+                }
+                Ok(released)
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(err) => Err(err),
+        }
     }
 }

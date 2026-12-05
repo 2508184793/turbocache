@@ -5,6 +5,7 @@ use crate::l1::L1RamCache;
 use crate::l2::{pread_exact, L2SsdCache};
 use crate::metrics::{CacheMetrics, MetricsSnapshot};
 use crate::prefetch;
+use std::fs::OpenOptions;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -366,6 +367,79 @@ impl CacheEngine {
         l2.resize_in_place(new_size_mb, ratio, gather, trim, true)?;
         inner.config.l2_size_mb = new_size_mb;
         Ok(())
+    }
+
+    /// Return the quota released by a disconnected task, without opening its source disk.
+    pub fn try_shrink_inactive_shared_l2(&self, target_mb: u64, preserve_read_cache: bool) -> io::Result<u64> {
+        const MIB: u64 = 1_048_576;
+        let busy = || io::Error::from(io::ErrorKind::WouldBlock);
+        let _operation = self.operation.try_write().map_err(|_| busy())?;
+        let mut inner = self.inner.lock().unwrap();
+        let mut cfg = inner.config.clone();
+        let old_size_mb = cfg.l2_size_mb;
+        if (self.backend.is_available() && !self.io_frozen.load(Ordering::Acquire))
+            || !cfg.l2_enabled || !cfg.l2_auto_size || inner.l1.dirty_block_count() != 0
+        {
+            return Err(busy());
+        }
+        let target_mb = target_mb.max(1);
+        if target_mb >= old_size_mb {
+            return Ok(0);
+        }
+        let block_size = cfg.block_size.bytes();
+        let resize = |cache: &mut L2SsdCache, size_mb| {
+            cache.resize_in_place(size_mb, cfg.l2_read_ratio_percent,
+                cfg.l2_gather_interval, cfg.l2_trim_enabled, true)
+        };
+        let new_size_mb = if let Some(cache) = &mut inner.l2 {
+            let size_mb = if preserve_read_cache {
+                let occupied = cache.occupied_tail_bytes()
+                    + cache.pending_gather_count() as u64 * block_size as u64;
+                target_mb.max(occupied.div_ceil(MIB)).min(old_size_mb)
+            } else {
+                target_mb
+            };
+            if size_mb < old_size_mb {
+                resize(cache, size_mb)?;
+            }
+            size_mb
+        } else {
+            let storage_path = cfg.l2_storage_path.as_ref().ok_or_else(busy)?;
+            let file = L2SsdCache::task_storage_path(storage_path, &cfg.id);
+            let data_file = match OpenOptions::new().write(true).open(&file) {
+                Ok(file) => Some(file),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            if let Some(data_file) = data_file {
+                let occupied_mb = L2SsdCache::closed_cache_tail_bytes(
+                    &file, &cfg.cache_identity(), block_size, old_size_mb,
+                )?.div_ceil(MIB);
+                let size_mb = if preserve_read_cache {
+                    target_mb.max(occupied_mb).min(old_size_mb)
+                } else {
+                    target_mb
+                };
+                if size_mb < occupied_mb {
+                    // Opening the smaller cache rewrites the index so a later expansion
+                    // cannot recover mappings to cache data that has been truncated.
+                    drop(data_file);
+                    let mut cfg = cfg.clone();
+                    cfg.l2_size_mb = size_mb;
+                    let mut cache = Self::open_l2(&cfg)?.ok_or_else(busy)?;
+                    resize(&mut cache, size_mb)?;
+                    cache.shutdown_cleanly()?;
+                } else if size_mb < old_size_mb && data_file.metadata()?.len() > size_mb * MIB {
+                    data_file.set_len(size_mb * MIB)?;
+                }
+                size_mb
+            } else {
+                target_mb
+            }
+        };
+        cfg.l2_size_mb = new_size_mb;
+        inner.config = cfg;
+        Ok(old_size_mb - new_size_mb)
     }
 
     pub fn total_bytes(&self) -> u64 {

@@ -55,6 +55,67 @@ mod recovery_tests {
     use super::*;
 
     #[test]
+    fn clean_index_does_not_restore_truncated_slots_after_growth() {
+        let root = std::env::temp_dir().join(format!("turbocache-truncated-index-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mib = 1_048_576;
+        let block_size = 512 * 1024;
+        let data = vec![0xa5; block_size];
+        for resize_through_service in [true, false] {
+            let storage = root.join(format!("cache-{resize_through_service}.tcl2"));
+            let open = || L2SsdCache::open_or_create(
+                "resize-test", &storage, 2, block_size, None, GatherInterval::Instant, true,
+            ).unwrap();
+            let mut cache = open();
+            for block in 0..4 {
+                cache.write_block_now(block, &data).unwrap();
+            }
+            cache.shutdown_cleanly().unwrap();
+            drop(cache);
+
+            let file = OpenOptions::new().write(true).open(&storage).unwrap();
+            if resize_through_service {
+                L2SsdCache::truncate_storage_file(&storage, mib).unwrap();
+                file.set_len(2 * mib).unwrap();
+            } else {
+                // An older release truncated the data file and left the old index behind.
+                file.set_len(mib).unwrap();
+            }
+            drop(file);
+            let mut cache = open();
+            assert_eq!(cache.read_block(0).unwrap().as_deref(), Some(data.as_slice()));
+            assert_eq!(cache.read_block(1).unwrap().as_deref(), Some(data.as_slice()));
+            assert!(cache.read_block(2).unwrap().is_none());
+            assert!(cache.read_block(3).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn truncated_dirty_slot_stops_recovery_without_growing_or_discarding_the_log() {
+        let root = std::env::temp_dir().join(format!("turbocache-truncated-dirty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let block_size = 512 * 1024;
+        let open = || L2SsdCache::open_or_create(
+            "dirty-resize-test", &storage, 2, block_size, None, GatherInterval::Instant, true,
+        );
+        let mut cache = open().unwrap();
+        let data = vec![0xcc; block_size];
+        let plan = cache.prepare_dirty_write(&[(0, &data), (1, &data), (2, &data)]).unwrap();
+        L2SsdCache::execute_dirty_write(&plan).unwrap();
+        cache.commit_dirty_write(plan, true, Instant::now()).unwrap();
+        let wal = L2SsdCache::wal_path_for(&storage);
+        let original_wal = std::fs::read(&wal).unwrap();
+        drop(cache);
+        OpenOptions::new().write(true).open(&storage).unwrap().set_len(1_048_576).unwrap();
+        assert!(matches!(open(), Err(err) if err.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(std::fs::metadata(storage).unwrap().len(), 1_048_576);
+        assert_eq!(std::fs::read(wal).unwrap(), original_wal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unmapped_dirty_block_is_retired_only_after_backup_is_written() {
         let root = std::env::temp_dir().join(format!("turbocache-orphaned-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -524,9 +585,8 @@ impl L2SsdCache {
             .create(true)
             .open(&data_path)?;
         let expected_len = (max_slots as u64) * (block_size as u64);
-        if file.metadata()?.len() < expected_len {
-            file.set_len(expected_len)?;
-        }
+        let existing_len = file.metadata()?.len();
+        let backed_slots = (existing_len / block_size as u64).min(max_slots as u64) as usize;
 
         let mut block_to_slot: HashMap<u64, u32> = HashMap::new();
         let mut used_slots: HashSet<u32> = HashSet::new();
@@ -543,7 +603,7 @@ impl L2SsdCache {
             block_to_slot.reserve(pairs.len());
             used_slots.reserve(pairs.len());
             for (bid, slot) in pairs {
-                if (slot as usize) < max_slots && used_slots.insert(slot) {
+                if (slot as usize) < backed_slots && used_slots.insert(slot) {
                     block_to_slot.insert(bid, slot);
                     evictor.insert(bid, false);
                 }
@@ -552,8 +612,10 @@ impl L2SsdCache {
 
         // 2. 无论上次是否异常断电，始终重放 *.dirty.wal，恢复 SSD 中尚未刷回原盘的脏块，并记录最后一条有效帧末尾
         //    注意：仅把 NotFound 视为空日志；任何读取/锁冲突错误必须直接上抛，绝不能误判为空日志并截断！
-        let (recovered_dirty, valid_wal_end, wal_needs_repair) =
-            Self::replay_dirty_wal(&wal_path, max_slots)?;
+        let (recovered_dirty, valid_wal_end, wal_needs_repair) = Self::replay_dirty_wal(&wal_path)?;
+        if recovered_dirty.values().any(|&slot| slot as usize >= backed_slots) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "L2 待写日志引用了不可用的缓存块，已保留日志"));
+        }
         if !recovered_dirty.is_empty() {
             // 标记为已过期，使后台线程启动后立刻把恢复的脏块安全刷回原盘
             let expired_ts = Instant::now()
@@ -642,11 +704,94 @@ impl L2SsdCache {
 
         // 启动时写入 clean_shutdown = false 标记，若异常断电则下次启动仅信任 WAL 脏块并废弃旧干净索引
         cache.persist_index(false)?;
+        if existing_len < expected_len {
+            cache.file.set_len(expected_len)?;
+        }
         Ok(cache)
+    }
+
+    /// Limit the stored index to bytes that will still exist after a storage resize.
+    pub fn truncate_storage_file(path: &Path, new_len: u64) -> io::Result<()> {
+        let file = OpenOptions::new().write(true).open(path)?;
+        let old_len = file.metadata()?.len();
+        let retained_len = old_len.min(new_len);
+        let sidecar = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let binary = sidecar(".idx.bin");
+        match std::fs::read(&binary) {
+            Ok(mut bytes) if bytes.len() >= 19 && bytes.starts_with(L2_BIN_INDEX_MAGIC) && bytes[16] != 0 => {
+                let block_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                let slots = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                if block_size != 0 {
+                    let retained_slots = (retained_len / u64::from(block_size)).min(u64::from(slots)) as u32;
+                    if retained_slots < slots {
+                        bytes[12..16].copy_from_slice(&retained_slots.to_le_bytes());
+                        Self::replace_index_file(&binary, &bytes)?;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let legacy = sidecar(".idx.json");
+        match std::fs::read(&legacy) {
+            Ok(bytes) => {
+                if let Ok(mut index) = serde_json::from_slice::<L2IndexFile>(&bytes) {
+                    if index.clean_shutdown && index.block_size != 0 {
+                        let retained_slots = retained_len / index.block_size as u64;
+                        let before = index.mapping.len();
+                        index.mapping.retain(|(_, slot)| (*slot as u64) < retained_slots);
+                        if index.mapping.len() != before {
+                            Self::replace_index_file(&legacy, &serde_json::to_vec(&index)?)?;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if retained_len < old_len {
+            file.set_len(retained_len)?;
+        }
+        Ok(())
     }
 
     pub fn capacity_bytes(&self) -> u64 {
         (self.max_slots * self.block_size) as u64
+    }
+
+    pub(crate) fn occupied_tail_bytes(&self) -> u64 {
+        self.block_to_slot.values().max()
+            .map_or(0, |&slot| (u64::from(slot) + 1) * self.block_size as u64)
+    }
+
+    pub(crate) fn closed_cache_tail_bytes(
+        data_path: &Path,
+        task_id: &str,
+        block_size: usize,
+        size_mb: u64,
+    ) -> io::Result<u64> {
+        let sidecar = |suffix: &str| {
+            let mut name = data_path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let binary_index = sidecar(".idx.bin");
+        let legacy_index = sidecar(".idx.json");
+        let max_slots = (size_mb * 1_048_576 / block_size as u64).min(u64::from(u32::MAX)) as usize;
+        if let Some(blocks) = Self::load_binary_index(&binary_index, task_id, block_size, max_slots) {
+            return Ok(blocks.into_iter().map(|(_, slot)| u64::from(slot) + 1).max().unwrap_or(0)
+                * block_size as u64);
+        }
+        if binary_index.try_exists()? || legacy_index.try_exists()? {
+            // A legacy or unverified index must go through normal cache startup before lending.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(0)
     }
 
     /// 内存内原地扩缩容：先完成扩容 set_len（失败则不改动任何状态），绝不向磁盘写入 `clean_shutdown = true`！
@@ -1589,10 +1734,7 @@ impl L2SsdCache {
         self.wal_file.sync_data()
     }
 
-    fn replay_dirty_wal(
-        path: &Path,
-        max_slots: usize,
-    ) -> io::Result<(HashMap<u64, u32>, u64, bool)> {
+    fn replay_dirty_wal(path: &Path) -> io::Result<(HashMap<u64, u32>, u64, bool)> {
         let mut dirty = HashMap::new();
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -1631,9 +1773,7 @@ impl L2SsdCache {
                     for chunk in payload.chunks_exact(12) {
                         let bid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
                         let slot = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
-                        if (slot as usize) < max_slots {
-                            dirty.insert(bid, slot);
-                        }
+                        dirty.insert(bid, slot);
                     }
                 }
                 WAL_OP_CLEAN | WAL_OP_DISCARD => {
@@ -1667,7 +1807,7 @@ impl L2SsdCache {
         let block_size = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
         let max_slots = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
         let clean = bytes[16] != 0;
-        if !clean || block_size != expected_block_size || max_slots == 0 {
+        if !clean || block_size != expected_block_size {
             return None;
         }
         let id_len = u16::from_le_bytes(bytes[17..19].try_into().ok()?) as usize;
@@ -1690,11 +1830,12 @@ impl L2SsdCache {
         if crc32_ieee(payload) != expected_crc {
             return None;
         }
-        let mut pairs = Vec::with_capacity(count.min(expected_max_slots));
+        let valid_slots = max_slots.min(expected_max_slots);
+        let mut pairs = Vec::with_capacity(count.min(valid_slots));
         for chunk in payload.chunks_exact(12) {
             let bid = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
             let slot = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
-            if (slot as usize) < expected_max_slots {
+            if (slot as usize) < valid_slots {
                 pairs.push((bid, slot));
             }
         }
@@ -1754,22 +1895,29 @@ impl L2SsdCache {
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&payload);
 
-        let mut tmp_os = self.index_path.as_os_str().to_os_string();
+        if Self::replace_index_file(&self.index_path, &buf).is_err() {
+            let mut f = File::create(&self.index_path)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+        }
+        if clean_shutdown && self.legacy_json_index_path.exists() {
+            let _ = std::fs::remove_file(&self.legacy_json_index_path);
+        }
+        Ok(())
+    }
+
+    fn replace_index_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+        let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
         {
             let mut tf = File::create(&tmp_path)?;
-            tf.write_all(&buf)?;
+            tf.write_all(contents)?;
             tf.sync_all()?;
         }
-        if std::fs::rename(&tmp_path, &self.index_path).is_err() {
-            let mut f = File::create(&self.index_path)?;
-            f.write_all(&buf)?;
-            f.sync_all()?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
             let _ = std::fs::remove_file(&tmp_path);
-        }
-        if clean_shutdown && self.legacy_json_index_path.exists() {
-            let _ = std::fs::remove_file(&self.legacy_json_index_path);
+            return Err(err);
         }
         Ok(())
     }

@@ -217,9 +217,12 @@
                     <DockPanel>
                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6" LastChildFill="True">
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
-                                <TextBlock Text="■ 读 MB/s  " FontSize="11" Foreground="#0F6CBD" FontWeight="SemiBold"/>
-                                <TextBlock Text="■ 写 MB/s  " FontSize="11" Foreground="#D97706" FontWeight="SemiBold"/>
-                                <TextBlock Text="┄ 命中率 %" FontSize="11" Foreground="#10893E" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="TxtChartRead" Text="■ 读 — MB/s" Margin="0,0,10,0"
+                                           FontSize="11" Foreground="#0F6CBD" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="TxtChartWrite" Text="■ 写 — MB/s" Margin="0,0,10,0"
+                                           FontSize="11" Foreground="#D97706" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="TxtChartHitRate" Text="┄ 命中率 —" ToolTip="所选任务当前累计缓存命中率"
+                                           FontSize="11" Foreground="#10893E" FontWeight="SemiBold"/>
                             </StackPanel>
                             <TextBlock x:Name="TxtSelectedTaskHeader" Text="实时 I/O 吞吐与命中率趋势 (近 60 秒)" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                         </DockPanel>

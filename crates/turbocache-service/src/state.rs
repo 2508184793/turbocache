@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,8 @@ pub struct TaskSummary {
 struct PersistedStore {
     tasks: Vec<CacheTaskConfig>,
     l2_storages: Vec<L2StorageVolume>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    detached_task_ids: BTreeSet<String>,
 }
 
 pub struct ManagedTask {
@@ -298,18 +300,16 @@ impl AppState {
     }
 
     fn persisted_store(&self) -> PersistedStore {
-        let tasks_cfg: Vec<CacheTaskConfig> = self
-            .tasks
-            .lock()
-            .unwrap()
-            .values()
-            .map(|t| t.engine.config())
-            .collect();
-        let l2 = self.l2_storages.lock().unwrap().clone();
-        PersistedStore {
-            tasks: tasks_cfg,
-            l2_storages: l2,
+        let mut store = PersistedStore::default();
+        for task in self.tasks.lock().unwrap().values() {
+            let cfg = task.engine.config();
+            if task.safely_detached {
+                store.detached_task_ids.insert(cfg.id.clone());
+            }
+            store.tasks.push(cfg);
         }
+        store.l2_storages = self.l2_storages.lock().unwrap().clone();
+        store
     }
 
     fn write_store(&self, store: &PersistedStore) -> io::Result<()> {
@@ -332,7 +332,8 @@ impl AppState {
         };
         *self.l2_storages.lock().unwrap() = store.l2_storages;
         for cfg in store.tasks {
-            match self.create_task_internal(cfg, false) {
+            let safely_detached = store.detached_task_ids.contains(&cfg.id);
+            match self.create_task_internal(cfg, false, safely_detached) {
                 Ok(task) => self.register_legacy_storage(&task.config),
                 Err(err) => eprintln!("无法恢复缓存任务: {err}"),
             }
@@ -400,7 +401,7 @@ impl AppState {
         self.prepare_shared_l2_for_task(&mut cfg, None)?;
         let res = (|| {
             self.check_l2_binding(&mut cfg, None, true)?;
-            self.create_task_internal(cfg, true)
+            self.create_task_internal(cfg, true, false)
         })();
         if res.is_err() {
             self.rebalance_pool_if_shared(target_pool.as_deref());
@@ -433,20 +434,29 @@ impl AppState {
         Ok(())
     }
 
-    fn create_task_internal(&self, mut cfg: CacheTaskConfig, persist: bool) -> Result<TaskSummary, String> {
+    fn create_task_internal(
+        &self,
+        mut cfg: CacheTaskConfig,
+        persist: bool,
+        safely_detached: bool,
+    ) -> Result<TaskSummary, String> {
         cfg.validate()?;
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
         }
         let volume_task = cfg.target.is_windows_volume();
-        let binding = self.check_l2_binding(&mut cfg, None, volume_task && persist);
+        let binding = if safely_detached {
+            Ok(())
+        } else {
+            self.check_l2_binding(&mut cfg, None, volume_task && persist)
+        };
         if !volume_task {
             binding.as_ref().map_err(Clone::clone)?;
         }
 
         // 方案 1：WindowsVolume 优先通过 WinFsp 原盘符无缝接管（免签名、保留原路径如 F:\，完整支持 L1+L2/延迟写）
         #[cfg(windows)]
-        if volume_task {
+        if volume_task && !safely_detached {
             let letters = cfg.target.volume_letters();
             if let Ok(()) = binding {
                 match start_winfsp_takeover(&self.data_dir, &cfg, letters) {
@@ -522,6 +532,7 @@ impl AppState {
         #[allow(unused_mut)]
         let mut device_offline = false;
         let (backend, mut backend_mode): (Arc<dyn BlockBackend>, String) = match &cfg.target {
+            _ if safely_detached => (Arc::new(InactiveVolume), "已断开加速，等待手动恢复".into()),
             TargetBackendConfig::FileImage {
                 path,
                 size_mb,
@@ -636,7 +647,7 @@ impl AppState {
             backend_mode,
             mounted_drive,
             device_offline,
-            safely_detached: false,
+            safely_detached,
             disconnect_failed: false,
             device_alert,
             device_event_seq,
@@ -690,7 +701,10 @@ impl AppState {
     #[cfg(windows)]
     pub fn reattach_task(&self, id: &str) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
-        self.reattach_task_locked(id, false)
+        let summary = self.reattach_task_locked(id, false)?;
+        self.write_store(&self.persisted_store())
+            .map_err(|e| format!("加速已恢复，但无法保存连接状态：{e}"))?;
+        Ok(summary)
     }
 
     #[cfg(windows)]
@@ -896,7 +910,11 @@ impl AppState {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
             if task.safely_detached {
-                return Ok(task.summary());
+                let summary = task.summary();
+                drop(tasks);
+                self.write_store(&self.persisted_store())
+                    .map_err(|e| format!("加速已断开，但无法保存断开状态：{e}"))?;
+                return Ok(summary);
             }
             let cfg = task.engine.config();
             if matches!(cfg.target, TargetBackendConfig::FileImage { .. }) {
@@ -995,6 +1013,9 @@ impl AppState {
         task.device_offline = false;
         task.safely_detached = true;
         task.disconnect_failed = false;
+        task.last_read_bytes = 0;
+        task.last_write_bytes = 0;
+        task.history.clear();
 
         let alert = if is_whole_vol {
             format!("已刷盘、停止接管并还原原盘符 {drives_label}。拔盘前请在 Windows 托盘安全弹出，等待系统确认。")
@@ -1009,8 +1030,12 @@ impl AppState {
             format!("已关闭加速盘 {drives_label}")
         };
         task.push_device_alert(alert.clone());
+        let summary = task.summary();
+        drop(tasks);
+        self.write_store(&self.persisted_store())
+            .map_err(|e| format!("加速已断开，但无法保存断开状态：{e}"))?;
         crate::log_util::log_info(&format!("[Device] 任务 {} 安全弹出完成: {}", id, alert));
-        Ok(task.summary())
+        Ok(summary)
     }
 
     /// 检测硬盘热拔出与重新接入（支持后台定时巡检和 Windows WM_DEVICECHANGE 即时触发）
@@ -1222,7 +1247,7 @@ impl AppState {
             tasks
                 .iter()
                 .filter_map(|(id, t)| {
-                    if t.device_offline && !t.disconnect_failed {
+                    if t.device_offline && !t.safely_detached && !t.disconnect_failed {
                         Some((id.clone(), t.engine.config().target))
                     } else {
                         None
@@ -2174,7 +2199,17 @@ impl AppState {
             }) {
                 return Err("请先暂停原盘 L2 任务，再调整存储容量".into());
             }
+            let offline_or_unassigned = owner_id.as_ref().is_none_or(|id| {
+                self.tasks.lock().unwrap().get(id)
+                    .is_none_or(|task| task.device_offline || task.safely_detached)
+            });
+            if offline_or_unassigned {
+                ensure_no_pending_pool_writes(&pool_sidecar(&path, ".dirty.wal"))
+                    .map_err(|e| e.to_string())?;
+            }
             if size_mb > old_size_mb {
+                turbocache_core::l2::L2SsdCache::truncate_storage_file(&path, new_bytes)
+                    .map_err(|e| format!("校验扩容前的 L2 索引失败: {e}"))?;
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -2207,12 +2242,7 @@ impl AppState {
             }
 
             if size_mb < old_size_mb {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| format!("打开 L2 存储文件失败: {e}"))?;
-                file.set_len(new_bytes)
+                turbocache_core::l2::L2SsdCache::truncate_storage_file(&path, new_bytes)
                     .map_err(|e| format!("调整 L2 文件容量失败: {e}"))?;
             }
         }
@@ -2338,6 +2368,9 @@ impl AppState {
 
         let mut g = self.tasks.lock().unwrap();
         for task in g.values_mut() {
+            if task.safely_detached {
+                continue;
+            }
             task.engine.set_system_idle(idle);
             let snap = task.current_metrics();
             let d_read = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
@@ -2641,7 +2674,7 @@ fn release_l2_allocation(old: &CacheTaskConfig, current: Option<&CacheTaskConfig
     let file = turbocache_core::l2::L2SsdCache::task_storage_path(pool, &old.id);
     if let Some(cfg) = current.filter(|cfg| cfg.l2_enabled && cfg.l2_storage_path.as_ref().is_some_and(|p| same_path(pool, p))) {
         if cfg.l2_size_mb < old.l2_size_mb && file.is_file() {
-            OpenOptions::new().write(true).open(&file)?.set_len(cfg.l2_size_mb * 1_048_576)?;
+            turbocache_core::l2::L2SsdCache::truncate_storage_file(&file, cfg.l2_size_mb * 1_048_576)?;
         }
         return Ok(());
     }
@@ -3168,11 +3201,12 @@ mod tests {
         let warm_cache = |id: &str, mb: u64| {
             let engine = Arc::clone(&state.tasks.lock().unwrap()[id].engine);
             let mut buffer = vec![0; 1_048_576];
-            for offset in 0..mb {
+            for offset in (0..mb).rev() {
                 engine.read(offset * 1_048_576, &mut buffer).unwrap();
             }
             for _ in 0..200 {
                 if engine.metrics_snapshot().l2_used_bytes >= mb * 1_048_576 {
+                    engine.flush_all().unwrap();
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3204,6 +3238,63 @@ mod tests {
 
         warm_cache("task-a", 18);
         warm_cache("task-b", 1);
+        state.redistribute_shared_l2();
+        check_shares(10, 10);
+
+        // Lend from a closed cache without touching its indexed data or its pending writes.
+        warm_cache("task-b", 4);
+        let cfg_b = engine_b.config();
+        engine_b.shutdown().unwrap();
+        let child_b = turbocache_core::l2::L2SsdCache::task_storage_path(&pool, "task-b");
+        let wal = pool_sidecar(&child_b, ".dirty.wal");
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            let task = tasks.get_mut("task-b").unwrap();
+            task.engine = Arc::new(CacheEngine::new(cfg_b.clone(), Arc::new(InactiveVolume)).unwrap());
+            task.device_offline = true;
+        }
+        warm_cache("task-a", 9);
+        std::fs::write(&wal, b"pending journal").unwrap();
+        state.redistribute_shared_l2();
+        check_shares(10, 10);
+        std::fs::remove_file(wal).unwrap();
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            let task = tasks.get_mut("task-b").unwrap();
+            task.device_offline = false;
+            task.safely_detached = true;
+        }
+        state.redistribute_shared_l2();
+        check_shares(16, 4);
+        assert_eq!(std::fs::metadata(&child_b).unwrap().len(), 4 * 1_048_576);
+        state.redistribute_shared_l2();
+        check_shares(16, 4);
+
+        // Renewed demand later reclaims one increment of read cache.
+        warm_cache("task-a", 16);
+        state.redistribute_shared_l2();
+        check_shares(17, 3);
+        assert_eq!(std::fs::metadata(&child_b).unwrap().len(), 3 * 1_048_576);
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            let task = tasks.get_mut("task-b").unwrap();
+            task.safely_detached = false;
+            let backend = FileBlockBackend::open_or_create(&dir.join("task-b.img"), 24, 0).unwrap();
+            task.engine = Arc::new(CacheEngine::new(task.engine.config(), Arc::new(backend)).unwrap());
+        }
+        let restarted = Arc::clone(&state.tasks.lock().unwrap()["task-b"].engine);
+        let mut buffer = vec![0; 1_048_576];
+        restarted.read(0, &mut buffer).unwrap();
+        assert_eq!(restarted.metrics_snapshot().l2_read_bytes, 1_048_576);
+        restarted.read(12 * 1_048_576, &mut buffer).unwrap();
+        for _ in 0..200 {
+            if restarted.metrics_snapshot().l2_written_bytes > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(restarted.metrics_snapshot().l2_written_bytes > 0);
+        restarted.flush_all().unwrap();
         state.redistribute_shared_l2();
         check_shares(10, 10);
 

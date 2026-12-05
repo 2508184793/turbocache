@@ -719,6 +719,16 @@ namespace TurboCache.Wpf.Windows
             L2Card.ToolTip = enabled ? $"本任务当前配额 {task.L2Quota}{poolHint}{autoHint}" : null;
         }
 
+        private void UpdateLiveChart(TaskSummary task)
+        {
+            var samples = task?.NeedsConnection == false ? task.history : null;
+            var latest = samples?.LastOrDefault();
+            TxtChartRead.Text = $"■ 读 {(latest == null ? "—" : latest.read_mb_s.ToString("F2"))} MB/s";
+            TxtChartWrite.Text = $"■ 写 {(latest == null ? "—" : latest.write_mb_s.ToString("F2"))} MB/s";
+            TxtChartHitRate.Text = $"┄ 命中率 {(latest == null ? "—" : $"{latest.hit_rate_percent:F2}%")}";
+            LiveChart.SetSamples(samples);
+        }
+
         private void UpdateDetailUi()
         {
             var t = CurrentTask;
@@ -732,6 +742,7 @@ namespace TurboCache.Wpf.Windows
             BtnReset.IsEnabled = cacheAvailable;
             BtnDelete.IsEnabled = hasTask && !busy && t.CanDelete;
             BtnBenchmark.IsEnabled = hasTask && !busy && t.CanBenchmark;
+            UpdateLiveChart(t);
             UpdateTaskNotice(t);
             var pool = t?.UsesL2 == true
                 ? _sharedL2Pools.FirstOrDefault(p => string.Equals(p.path, t.config.l2_storage_path, StringComparison.OrdinalIgnoreCase))
@@ -769,7 +780,6 @@ namespace TurboCache.Wpf.Windows
                 KpiDirtySub.Text = "延迟写脏数据: 0.00 MB";
                 KpiWriteReduce.Text = "0.00%";
                 KpiWriteSub.Text = "重复写修剪: 0.00 MB";
-                LiveChart.SetSamples(null);
                 GridStats.ItemsSource = null;
                 return;
             }
@@ -807,8 +817,6 @@ namespace TurboCache.Wpf.Windows
 
             KpiWriteReduce.Text = $"{m.write_reduction_percent:F2}%";
             KpiWriteSub.Text = $"重复写修剪: {FmtMb(m.trimmed_write_bytes)}";
-
-            LiveChart.SetSamples(t.history);
 
             var rows = new List<StatRow>
             {
@@ -1051,8 +1059,8 @@ namespace TurboCache.Wpf.Windows
                 {
                     _seenDeviceEventSeq[task.config.id] = updated.device_event_seq;
                 }
-                string doneMsg = updated?.device_alert ?? "加速盘已关闭。如需拔盘，请先在 Windows 托盘安全弹出。";
-                TxtStatus.Text = doneMsg;
+                string doneMsg = updated?.device_alert ?? "加速盘已关闭。";
+                TxtStatus.Text = $"{doneMsg} 重启后仍保持断开，可手动恢复。";
             }
             catch (Exception ex)
             {
