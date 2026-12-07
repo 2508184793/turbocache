@@ -1335,14 +1335,19 @@ impl CacheEngine {
         self.stop(false)
     }
 
-    /// Close an already-frozen engine after its local write log was synced.
-    pub fn shutdown_without_source_flush(&self) {
+    /// Save the local L2 cache and its pending writes without accessing the source.
+    pub fn shutdown_without_source_flush(&self) -> io::Result<()> {
         self.shutdown_flag.store(true, Ordering::Relaxed);
         if let Some(handle) = self.worker.lock().unwrap().take() {
             let _ = handle.join();
         }
         let _operation = self.operation.write().unwrap();
-        self.inner.lock().unwrap().l2 = None;
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(l2) = &mut inner.l2 {
+            l2.shutdown_cleanly()?;
+        }
+        inner.l2 = None;
+        Ok(())
     }
 
     pub fn remove_cache(&self) -> io::Result<()> {

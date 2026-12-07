@@ -2463,17 +2463,25 @@ impl AppState {
         let _change = self.config_change.lock().unwrap();
         let skip_source_flush = self.skip_source_flush_on_exit.load(Ordering::Acquire);
         let mut g = self.tasks.lock().unwrap();
-        for task in g.values_mut() {
+        for (id, task) in g.iter_mut() {
             #[cfg(windows)]
             { task.native = None; }
             #[cfg(windows)]
             for mount in &mut task.winfsp_mounts {
                 mount.unmount_now();
             }
-            if skip_source_flush {
-                task.engine.shutdown_without_source_flush();
+            let save_local = if skip_source_flush {
+                true
+            } else if let Err(error) = task.engine.shutdown() {
+                crate::log_util::log_info(&format!("[Shutdown] {id} 正常关闭失败，尝试保留本地 L2：{error}"));
+                true
             } else {
-                let _ = task.engine.shutdown();
+                false
+            };
+            if save_local {
+                if let Err(error) = task.engine.shutdown_without_source_flush() {
+                    crate::log_util::log_info(&format!("[Shutdown] {id} 保存本地 L2 失败：{error}"));
+                }
             }
             #[cfg(windows)]
             for guard in &mut task.volume_takeovers {

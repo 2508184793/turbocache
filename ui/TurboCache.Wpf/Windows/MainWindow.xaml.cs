@@ -311,21 +311,16 @@ namespace TurboCache.Wpf.Windows
             try
             {
                 _forceExit = true;
+                _exiting = true;
                 _timer.Stop();
+                _deviceDebounce.Stop();
                 SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 try { hwnd = new WindowInteropHelper(this).Handle; } catch { }
                 if (hwnd != IntPtr.Zero)
                 {
-                    ShutdownBlockReasonCreate(hwnd, "TurboCache 正在将缓存脏数据安全刷回磁盘并还原原盘符...");
+                    ShutdownBlockReasonCreate(hwnd, "TurboCache 正在保存缓存索引、刷盘并还原原盘符…");
                 }
-                // 关机/注销时先全量刷盘（最长等 50 秒），再发安全退出指令等待原盘符还原
-                try { _api.FlushAllAsync(sleepOnly: false).Wait(50000); } catch { }
-                try { _api.ShutdownServiceAsync().Wait(5000); } catch { }
-                for (int i = 0; i < 40; i++)
-                {
-                    if (!_api.CheckHealthAsync().GetAwaiter().GetResult()) break;
-                    System.Threading.Thread.Sleep(100);
-                }
+                _api.ShutdownServiceForSessionEnding(TimeSpan.FromSeconds(45));
             }
             catch { }
             finally

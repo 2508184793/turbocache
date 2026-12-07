@@ -186,7 +186,10 @@ fn route(
 ) -> (u16, serde_json::Value) {
     // 1. 健康检查与系统信息
     if method == "GET" && path == "/api/health" {
-        return (200, json!({ "ok": true, "service": "TurboCache", "version": env!("CARGO_PKG_VERSION") }));
+        return (200, json!({
+            "ok": true, "service": "TurboCache", "version": env!("CARGO_PKG_VERSION"),
+            "process_id": std::process::id()
+        }));
     }
     if method == "GET" && path == "/api/logs" {
         return (
@@ -383,7 +386,10 @@ fn route(
         };
     }
     if method == "POST" && path == "/api/shutdown" {
-        if !state.can_shutdown_with_offline_devices() {
+        let ending_session = serde_json::from_str::<serde_json::Value>(body).ok()
+            .and_then(|v| v.get("ending_session").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        if !ending_session && !state.can_shutdown_with_offline_devices() {
             return (409, json!({ "error": "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务" }));
         }
         shutdown_flag.store(true, Ordering::Relaxed);

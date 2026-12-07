@@ -164,6 +164,7 @@ fn main() {
 
     thread::sleep(Duration::from_millis(120));
     state.shutdown_all();
+    log_util::log_info("[Shutdown] 后台关闭流程已完成");
     #[cfg(windows)]
     CTRL_SHUTDOWN_DONE.store(true, Ordering::SeqCst);
     if state.exits_without_source_flush() {
