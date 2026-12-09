@@ -1203,6 +1203,18 @@ impl CacheEngine {
         self.flush_all_locked()
     }
 
+    /// WinFsp serializes writes with a flush on the same file. Keep the cache
+    /// configuration stable while allowing I/O on other files to continue.
+    pub fn flush_file_from_client(&self, flush_source: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let _op = self.operation.read().unwrap();
+        self.check_running()?;
+        if self.is_defer_write_enabled() {
+            self.sync_l2_wal()
+        } else {
+            flush_source()
+        }
+    }
+
     fn flush_all_locked(&self) -> io::Result<usize> {
         let (block_size, free_on_written, l1_candidates, l2_job) = {
             let mut g = self.inner.lock().unwrap();
@@ -1702,6 +1714,7 @@ impl CacheEngine {
             let mut consecutive_flush_errors: u32 = 0;
             let mut flush_backoff_until: Option<Instant> = None;
             let mut last_meta_sync = Instant::now();
+            let mut more_metadata_ready = false;
 
             while !shutdown.load(Ordering::Relaxed) {
                 if !rapid_gather {
@@ -2013,13 +2026,13 @@ impl CacheEngine {
                 }
 
                 // 1C. 前台空闲时定期同步纯元数据待落盘项（如 0 字节延迟截断、延迟时间戳与文件属性）
-                if last_meta_sync.elapsed() >= Duration::from_secs(1)
+                if (more_metadata_ready || last_meta_sync.elapsed() >= Duration::from_secs(1))
                     && source_writer.is_some()
                     && !should_yield_to_foreground(started_at, &last_fg_io_ms, 0.0, false)
                     && !flush_backoff_until.is_some_and(|u| Instant::now() < u)
                 {
                     last_meta_sync = Instant::now();
-                    let _ = backend.sync_pending_metadata();
+                    more_metadata_ready = backend.sync_pending_metadata().unwrap_or(false);
                 }
                 drop(source_writer);
 

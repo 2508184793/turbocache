@@ -1,6 +1,6 @@
 use super::ffi::{FileTime, SetFileAttributesW, SetFileTime, SLOT_OFFSET_MASK, SLOT_SHIFT};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -234,6 +234,7 @@ pub struct VirtualFileSpaceBackend {
     read_pool: Mutex<HandlePool>,
     write_pool: Mutex<HandlePool>,
     io_gate: RwLock<()>,
+    metadata_writes: [Mutex<()>; 64],
     dirty_table: AtomicBool,
     last_slot_save: Mutex<std::time::Instant>,
 }
@@ -320,6 +321,7 @@ impl VirtualFileSpaceBackend {
             read_pool: Mutex::new(HandlePool::new(128)),
             write_pool: Mutex::new(HandlePool::new(64)),
             io_gate: RwLock::new(()),
+            metadata_writes: std::array::from_fn(|_| Mutex::new(())),
             dirty_table: AtomicBool::new(false),
             last_slot_save: Mutex::new(std::time::Instant::now()),
         })
@@ -633,9 +635,10 @@ impl VirtualFileSpaceBackend {
 
     pub fn resize_physical(&self, slot_id: u32, path: &Path, new_size: u64) -> io::Result<()> {
         let _gate = self.io_gate.write().unwrap();
-        let pending_truncate = self.registry.read().unwrap().by_id.get(&slot_id)
-            .and_then(|entry| entry.pending_truncate);
-        self.apply_source_size_with_retry(slot_id, path, pending_truncate, new_size)?;
+        let (source_path, pending_truncate) = self.registry.read().unwrap().by_id.get(&slot_id)
+            .map(|entry| (entry.full_path.clone(), entry.pending_truncate))
+            .unwrap_or_else(|| (path.to_path_buf(), None));
+        self.apply_source_size_with_retry(slot_id, &source_path, pending_truncate, new_size)?;
         let mut reg = self.registry.write().unwrap();
         if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             entry.pending_truncate = None;
@@ -751,28 +754,86 @@ impl VirtualFileSpaceBackend {
                 Some((id, entry.file_size, entry.pending_truncate.is_some() || entry.pending_basic.is_some()))
             })
         };
-        let needs_flush = is_dir || affected_slots.iter().flatten().any(|&(id, _, pending)| {
-            let start = Self::virtual_offset(id, 0);
-            pending || engine.has_dirty_in_range(start, start.saturating_add(SLOT_OFFSET_MASK))
-        });
+        let needs_flush = if is_dir {
+            let stats = engine.metrics_snapshot();
+            stats.l1_dirty_blocks > 0 || stats.l2_dirty_blocks > 0
+        } else {
+            affected_slots.iter().flatten().any(|&(id, _, pending)| {
+                let start = Self::virtual_offset(id, 0);
+                pending || engine.has_dirty_in_range(start, start.saturating_add(SLOT_OFFSET_MASK))
+            })
+        };
         if needs_flush {
             engine.flush_from_client()?;
         }
 
         let invalidated = {
             let _gate = self.io_gate.write().unwrap();
-            if is_dir {
-                self.release_all_handles();
-            } else {
-                for &(id, _, _) in affected_slots.iter().flatten() {
-                    self.read_pool.lock().unwrap().evict_slot(id);
-                    self.write_pool.lock().unwrap().evict_slot(id);
+            let source_prefix = format!("{old_rel_lower}\\");
+            let destination_prefix = format!("{new_rel_lower}\\");
+            let matches_path = |key: &str, exact: &str, prefix: &str| {
+                key == exact || (is_dir && key.starts_with(prefix))
+            };
+            let (moving, replaced) = {
+                let registry = self.registry.read().unwrap();
+                if is_dir {
+                    let mut moving = Vec::new();
+                    let mut replaced = Vec::new();
+                    for (key, &id) in &registry.by_rel_key {
+                        if matches_path(key, old_rel_lower, &source_prefix) {
+                            moving.push((key.clone(), id));
+                        } else if matches_path(key, new_rel_lower, &destination_prefix) {
+                            replaced.push((key.clone(), id));
+                        }
+                    }
+                    (moving, replaced)
+                } else {
+                    let lookup = |key: &str| registry.by_rel_key.get(key).map(|&id| (key.to_owned(), id));
+                    let moving = lookup(old_rel_lower).into_iter().collect();
+                    let replaced = if old_rel_lower == new_rel_lower {
+                        Vec::new()
+                    } else {
+                        lookup(new_rel_lower).into_iter().collect()
+                    };
+                    (moving, replaced)
                 }
+            };
+            {
+                let mut reads = self.read_pool.lock().unwrap();
+                let mut writes = self.write_pool.lock().unwrap();
+                let ids: HashSet<_> = moving.iter().chain(&replaced).map(|(_, id)| *id).collect();
+                reads.entries.retain(|(id, _, _)| !ids.contains(id));
+                writes.entries.retain(|(id, _, _)| !ids.contains(id));
             }
             fs::rename(old_full, new_full)?;
-            [old_rel_lower, new_rel_lower].map(|key| self.invalidate_rel_path(key))
+            let invalidated: Vec<_> = replaced.iter()
+                .filter_map(|(key, _)| self.invalidate_rel_path(key))
+                .collect();
+            let mut registry = self.registry.write().unwrap();
+            for (key, id) in moving {
+                if let Some(entry) = registry.by_id.get_mut(&id) {
+                    // Keep source slot IDs stable across a rename so cache data,
+                    // later flushes and pending metadata follow the new path.
+                    let old_fingerprint = (key.clone(), entry.file_size, entry.last_write_time);
+                    let new_key = format!("{new_rel_lower}{}", &key[old_rel_lower.len()..]);
+                    let suffix: PathBuf = entry.full_path.components().skip(old_full.components().count()).collect();
+                    entry.full_path = if suffix.as_os_str().is_empty() {
+                        new_full.to_path_buf()
+                    } else {
+                        new_full.join(suffix)
+                    };
+                    entry.rel_key = new_key.clone();
+                    let new_fingerprint = (new_key.clone(), entry.file_size, entry.last_write_time);
+                    registry.by_fingerprint.remove(&old_fingerprint);
+                    registry.by_fingerprint.insert(new_fingerprint, id);
+                    registry.by_rel_key.remove(&key);
+                    registry.by_rel_key.insert(new_key, id);
+                    self.dirty_table.store(true, Ordering::Relaxed);
+                }
+            }
+            invalidated
         };
-        for (slot, size) in invalidated.into_iter().flatten() {
+        for (slot, size) in invalidated {
             if size > 0 {
                 let _ = engine.trim(Self::virtual_offset(slot, 0), size);
             }
@@ -885,42 +946,28 @@ impl VirtualFileSpaceBackend {
         ((slot_id as u64) << SLOT_SHIFT) | (file_offset & SLOT_OFFSET_MASK)
     }
 
-    fn sync_pending_items(&self, flush_all_truncates: bool) -> io::Result<()> {
-        let _gate = self.io_gate.read().unwrap();
-        let pending_truncs: Vec<_> = {
+    fn sync_file_metadata(&self, slot_id: u32, flush_all_truncates: bool) -> io::Result<()> {
+        let _metadata = self.metadata_writes[slot_id as usize % self.metadata_writes.len()].lock().unwrap();
+        let (path, size, truncate, basic) = {
             let reg = self.registry.read().unwrap();
-            reg.by_id
-                .iter()
-                .filter_map(|(&id, e)| {
-                    e.pending_truncate
-                        .filter(|_| flush_all_truncates || e.file_size == 0 || e.persisted_size >= e.file_size)
-                        .map(|cutoff| (id, e.full_path.clone(), cutoff, e.file_size))
-                })
-                .collect()
+            let Some(entry) = reg.by_id.get(&slot_id) else { return Ok(()); };
+            (
+                entry.full_path.clone(),
+                entry.file_size,
+                entry.pending_truncate.filter(|_| flush_all_truncates || entry.persisted_size >= entry.file_size),
+                entry.pending_basic.clone().filter(|info| !info.is_empty()),
+            )
         };
-        for (slot_id, path, cutoff, sz) in pending_truncs {
-            self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), sz)?;
+        if let Some(cutoff) = truncate {
+            self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), size)?;
             if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
-                if entry.file_size == sz && entry.pending_truncate == Some(cutoff) {
+                if entry.file_size == size && entry.pending_truncate == Some(cutoff) {
                     entry.pending_truncate = None;
-                    entry.persisted_size = sz;
+                    entry.persisted_size = size;
                 }
             }
         }
-
-        let pending_basics: Vec<(u32, PathBuf, PendingBasicInfo)> = {
-            let reg = self.registry.read().unwrap();
-            let mut list = Vec::new();
-            for (&id, e) in reg.by_id.iter() {
-                if let Some(info) = &e.pending_basic {
-                    if !info.is_empty() {
-                        list.push((id, e.full_path.clone(), info.clone()));
-                    }
-                }
-            }
-            list
-        };
-        for (slot_id, path, info) in pending_basics {
+        if let Some(info) = basic {
             let rw = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path).ok();
             apply_basic_info_to_disk(&path, &info, rw.as_deref())?;
             if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
@@ -928,6 +975,45 @@ impl VirtualFileSpaceBackend {
                     entry.pending_basic = None;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn sync_pending_items(&self, flush_all_truncates: bool, max_files: usize) -> io::Result<bool> {
+        let files: Vec<_> = self.registry.read().unwrap().by_id.iter()
+            .filter(|(_, entry)| {
+                entry.pending_basic.as_ref().is_some_and(|info| !info.is_empty())
+                    || (entry.pending_truncate.is_some() && (flush_all_truncates || entry.persisted_size >= entry.file_size))
+            })
+            .take(max_files)
+            .map(|(&slot_id, _)| slot_id)
+            .collect();
+        let more_ready = files.len() == max_files;
+        for slot_id in files {
+            let _gate = self.io_gate.read().unwrap();
+            self.sync_file_metadata(slot_id, flush_all_truncates)?;
+        }
+        Ok(more_ready)
+    }
+
+    pub fn flush_file(&self, slot_id: u32, has_write_access: bool) -> io::Result<()> {
+        let _gate = self.io_gate.read().unwrap();
+        let cached_file = self.write_pool.lock().unwrap().entries.iter()
+            .find(|(id, _, _)| *id == slot_id)
+            .map(|(_, file, _)| Arc::clone(file));
+        let file = match (cached_file, has_write_access) {
+            (Some(file), _) => Some(file),
+            (None, true) => {
+                let path = self.registry.read().unwrap().by_id.get(&slot_id)
+                    .map(|entry| entry.full_path.clone())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位要刷盘的源文件"))?;
+                Some(Arc::new(OpenOptions::new().write(true).open(path)?))
+            }
+            (None, false) => None,
+        };
+        self.sync_file_metadata(slot_id, true)?;
+        if let Some(file) = file {
+            file.sync_all()?;
         }
         Ok(())
     }
@@ -1036,8 +1122,11 @@ impl BlockBackend for VirtualFileSpaceBackend {
         Ok(())
     }
 
-    fn sync_pending_metadata(&self) -> io::Result<()> {
-        self.sync_pending_items(false)?;
+    fn sync_pending_metadata(&self) -> io::Result<bool> {
+        // The engine holds its source-write lock for this idle pass.
+        // Limit the work so a mass copy cannot leave foreground writes queued
+        // behind metadata updates for the entire file registry.
+        let more_ready = self.sync_pending_items(false, 32)?;
         // 回收空闲超过 2 秒的写句柄与超过 5 秒的读句柄，防止其他设备/程序访问 NAS 或本地文件时发生句柄占用冲突！
         self.write_pool
             .lock()
@@ -1048,11 +1137,11 @@ impl BlockBackend for VirtualFileSpaceBackend {
             .unwrap()
             .evict_idle(std::time::Duration::from_secs(5));
         self.save_slot_table_throttled();
-        Ok(())
+        Ok(more_ready)
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.sync_pending_items(true)?;
+        self.sync_pending_items(true, usize::MAX)?;
         let handles: Vec<Arc<File>> = self
             .write_pool
             .lock()
@@ -1082,6 +1171,71 @@ impl Drop for VirtualFileSpaceBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_rename_and_file_flush_leave_unrelated_metadata_alone() {
+        use std::os::windows::fs::MetadataExt;
+        use turbocache_core::{BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig,
+            GatherInterval, PrefetchConfig, TargetBackendConfig};
+        let dir = std::env::temp_dir().join(format!("turbocache-scoped-flush-{}", std::process::id()));
+        let source = dir.join("old");
+        let destination = dir.join("new");
+        fs::create_dir_all(&source).unwrap();
+        let path = source.join("Payload.bin");
+        fs::write(&path, b"payload").unwrap();
+        let backend = Arc::new(VirtualFileSpaceBackend::new(dir.clone(), dir.join("slots.bin")));
+        let slot_id = backend.resolve_slot("old\\payload.bin", &path, 7, 0);
+        let unrelated_id = backend.resolve_slot("unavailable.bin", &dir.join("unavailable.bin"), 0, 0);
+        let file_time = 133_000_000_000_000_000;
+        backend.record_pending_basic_info(slot_id, None, None, None, Some(file_time));
+        backend.record_pending_basic_info(unrelated_id, None, None, None, Some(file_time));
+        let config = CacheTaskConfig {
+            id: "scoped-flush".into(),
+            name: "Scoped flush".into(),
+            target: TargetBackendConfig::DirectoryProxy { source_dir: dir.clone(), mount_point: None },
+            block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 1, l1_read_ratio_percent: Some(100),
+            l2_enabled: false, l2_storage_path: None, l2_size_mb: 0, l2_auto_size: false,
+            l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant, l2_trim_enabled: true,
+            defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = Arc::new(CacheEngine::new(config, Arc::clone(&backend) as Arc<dyn BlockBackend>).unwrap());
+        backend.rename_path_safely("old", "new", &source, &destination, true, &engine).unwrap();
+        assert_eq!(backend.logical_size_by_rel("old\\payload.bin"), None);
+        assert_eq!(backend.logical_size_by_rel("new\\payload.bin"), Some(7));
+        engine.flush_file_from_client(|| backend.flush_file(slot_id, true)).unwrap();
+        let renamed = destination.join("Payload.bin");
+        assert_eq!(fs::metadata(&renamed).unwrap().last_write_time(), file_time);
+        assert_eq!(fs::read(&renamed).unwrap(), b"payload");
+        assert!(backend.registry.read().unwrap().by_id[&unrelated_id].pending_basic.is_some());
+        if std::env::var_os("TURBOCACHE_TEST_WINFSP_MOUNTS").is_some() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetLogicalDrives() -> u32;
+            }
+            let used = unsafe { GetLogicalDrives() };
+            assert_ne!(used, 0);
+            let free = (3u8..26).rev().find(|index| used & (1 << index) == 0).unwrap();
+            let drive = format!("{}:", char::from(b'A' + free));
+            let mount = super::super::WinFspMountHandle::mount_with_options(
+                dir.clone(), drive.clone(), "TurboCache flush test".into(), Arc::clone(&backend),
+                Arc::clone(&engine), false, None, None, None,
+            ).unwrap();
+            fs::rename(format!(r"{drive}\new"), format!(r"{drive}\final")).unwrap();
+            let file = OpenOptions::new().write(true).open(format!(r"{drive}\final\Payload.bin")).unwrap();
+            seek_write_all(&file, 0, b"changed").unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            assert_eq!(fs::read(dir.join("final").join("Payload.bin")).unwrap(), b"changed");
+            drop(mount);
+        }
+        backend.invalidate_rel_path("unavailable.bin");
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn deletion_retires_dirty_blocks_beyond_the_recorded_file_size() {

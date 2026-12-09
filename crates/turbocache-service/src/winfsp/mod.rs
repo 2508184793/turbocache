@@ -97,6 +97,7 @@ struct OpenHandle {
     file_size: AtomicU64,
     wrote_any: AtomicBool,
     new_write_only: AtomicBool,
+    has_write_access: bool,
     delete_on_close: AtomicBool,
     dir_buf: Mutex<*mut c_void>,
     write_handle: Mutex<Option<File>>,
@@ -312,7 +313,7 @@ unsafe extern "system" fn cb_open(
     fs: *mut FspFileSystemHead,
     file_name: *mut u16,
     create_options: u32,
-    _granted_access: u32,
+    granted_access: u32,
     p_ctx: *mut *mut c_void,
     file_info: *mut FspFileInfo,
 ) -> i32 {
@@ -354,6 +355,7 @@ unsafe extern "system" fn cb_open(
         file_size: AtomicU64::new(logical_size),
         wrote_any: AtomicBool::new(false),
         new_write_only: AtomicBool::new(false),
+        has_write_access: granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
         delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
         dir_buf: Mutex::new(null_mut()),
         write_handle: Mutex::new(None),
@@ -367,7 +369,7 @@ unsafe extern "system" fn cb_create(
     fs: *mut FspFileSystemHead,
     file_name: *mut u16,
     create_options: u32,
-    _granted_access: u32,
+    granted_access: u32,
     _file_attributes: u32,
     _sd: *mut c_void,
     _allocation_size: u64,
@@ -433,6 +435,7 @@ unsafe extern "system" fn cb_create(
         file_size: AtomicU64::new(0),
         wrote_any: AtomicBool::new(false),
         new_write_only: AtomicBool::new(!is_dir),
+        has_write_access: granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
         delete_on_close: AtomicBool::new((create_options & FILE_DELETE_ON_CLOSE) != 0),
         dir_buf: Mutex::new(null_mut()),
         write_handle: Mutex::new(None),
@@ -483,8 +486,8 @@ unsafe extern "system" fn cb_get_file_info(
     let st = fs_state(fs);
     let h = &*(ctx as *const OpenHandle);
     if !h.is_dir {
-        let source_key = st.slot_key(&h.rel_key_lower);
-        if let Some(sz) = st.backend.logical_size_by_rel(&source_key) {
+        let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
+        if let Some(sz) = st.backend.logical_file_size(slot_id) {
             h.file_size.store(sz, Ordering::Relaxed);
         }
     }
@@ -505,10 +508,10 @@ unsafe extern "system" fn cb_read(
     if h.is_dir {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    let source_key = st.slot_key(&h.rel_key_lower);
+    let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
     let file_size = st
         .backend
-        .logical_size_by_rel(&source_key)
+        .logical_file_size(slot_id)
         .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed));
     h.file_size.store(file_size, Ordering::Relaxed);
     if offset >= file_size {
@@ -522,7 +525,6 @@ unsafe extern "system" fn cb_read(
     }
     let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
     h.new_write_only.store(false, Ordering::Relaxed);
-    let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
     let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, offset);
     match st.engine.read_with_breakdown(voff, slice) {
         Ok(read) => {
@@ -638,6 +640,22 @@ unsafe extern "system" fn cb_flush(
     if st.engine.io_is_frozen() {
         return io_err_to_ntstatus(io::Error::new(io::ErrorKind::NotConnected, "缓存正在停止"));
     }
+    let handle = (ctx as *const OpenHandle).as_ref();
+    if let Some(h) = handle.filter(|h| !h.is_dir) {
+        let result = st.engine.flush_file_from_client(|| {
+            st.backend.flush_file(
+                h.slot_id.load(Ordering::Relaxed) as u32,
+                !st.read_only && (h.has_write_access || h.wrote_any.load(Ordering::Relaxed)),
+            )
+        });
+        if let Err(e) = result {
+            return io_err_to_ntstatus(e);
+        }
+        if !file_info.is_null() {
+            h.snapshot_file_info(&mut *file_info);
+        }
+        return STATUS_SUCCESS;
+    }
     if !st.engine.is_defer_write_enabled() {
         // 非延迟写模式：严格同步数据与元数据，绝不吞掉底层刷盘错误！
         if let Err(e) = st.engine.flush_from_client() {
@@ -649,8 +667,7 @@ unsafe extern "system" fn cb_flush(
             return io_err_to_ntstatus(e);
         }
     }
-    if !ctx.is_null() {
-        let h = &*(ctx as *const OpenHandle);
+    if let Some(h) = handle {
         if !file_info.is_null() {
             h.snapshot_file_info(&mut *file_info);
         }
@@ -676,11 +693,10 @@ unsafe extern "system" fn cb_set_file_size(
     }
     if set_allocation_size == 0 {
         let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-        let source_key = st.slot_key(&h.rel_key_lower);
         let result = st.engine.resize_file(
             VirtualFileSpaceBackend::virtual_offset(slot_id, 0),
             new_size,
-            || st.backend.logical_size_by_rel(&source_key)
+            || st.backend.logical_file_size(slot_id)
                 .unwrap_or_else(|| h.file_size.load(Ordering::Relaxed)),
             |old_size| {
                 if new_size < old_size && st.engine.is_defer_write_enabled() {
@@ -772,17 +788,20 @@ unsafe extern "system" fn cb_set_basic_info(
 unsafe extern "system" fn cb_can_delete(
     fs: *mut FspFileSystemHead,
     ctx: *mut c_void,
-    _file_name: *mut u16,
+    file_name: *mut u16,
 ) -> i32 {
     if fs_state(fs).read_only {
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
     let h = &*(ctx as *const OpenHandle);
     if h.is_dir {
-        if let Ok(mut rd) = fs::read_dir(&h.full_path) {
-            if rd.next().is_some() {
-                return STATUS_DIRECTORY_NOT_EMPTY;
-            }
+        let current_path = (!file_name.is_null())
+            .then(|| resolve_paths(fs_state(fs), &wide_to_string(file_name)).1);
+        let path = current_path.as_deref().unwrap_or(&h.full_path);
+        match fs::read_dir(path).and_then(|mut entries| entries.next().transpose()) {
+            Ok(Some(_)) => return STATUS_DIRECTORY_NOT_EMPTY,
+            Err(error) => return io_err_to_ntstatus(error),
+            Ok(None) => {}
         }
     }
     STATUS_SUCCESS
@@ -791,7 +810,7 @@ unsafe extern "system" fn cb_can_delete(
 unsafe extern "system" fn cb_cleanup(
     fs: *mut FspFileSystemHead,
     ctx: *mut c_void,
-    _file_name: *mut u16,
+    file_name: *mut u16,
     flags: u32,
 ) {
     let st = fs_state(fs);
@@ -802,16 +821,18 @@ unsafe extern "system" fn cb_cleanup(
     if (flags & FSP_CLEANUP_DELETE) != 0 || h.delete_on_close.load(Ordering::Relaxed) {
         st.engine.notify_foreground_activity();
         drop(h.write_handle.lock().unwrap().take());
-        st.invalidate_meta(&h.rel_key_lower);
-        st.backend
-            .delete_path_safely(&st.slot_key(&h.rel_key_lower), &h.full_path, h.is_dir, &st.engine);
+        let current = (!file_name.is_null()).then(|| resolve_paths(st, &wide_to_string(file_name)));
+        let (rel, path) = current.as_ref().map(|(rel, path)| (rel, path))
+            .unwrap_or((&h.rel_key_lower, &h.full_path));
+        st.invalidate_meta(rel);
+        st.backend.delete_path_safely(&st.slot_key(rel), path, h.is_dir, &st.engine);
     }
 }
 
 unsafe extern "system" fn cb_rename(
     fs: *mut FspFileSystemHead,
     ctx: *mut c_void,
-    _file_name: *mut u16,
+    file_name: *mut u16,
     new_file_name: *mut u16,
     replace_if_exists: u8,
 ) -> i32 {
@@ -821,23 +842,26 @@ unsafe extern "system" fn cb_rename(
     }
     st.engine.notify_foreground_activity();
     let h = &*(ctx as *const OpenHandle);
+    let (old_rel, old_full) = resolve_paths(st, &wide_to_string(file_name));
     let new_name = wide_to_string(new_file_name);
     let (new_rel, new_full) = resolve_paths(st, &new_name);
     if new_full.exists() && replace_if_exists == 0 {
         return STATUS_OBJECT_NAME_COLLISION;
     }
     drop(h.write_handle.lock().unwrap().take());
-    st.invalidate_meta(&h.rel_key_lower);
-    st.invalidate_meta(&new_rel);
     match st.backend.rename_path_safely(
-        &st.slot_key(&h.rel_key_lower),
+        &st.slot_key(&old_rel),
         &st.slot_key(&new_rel),
-        &h.full_path,
+        &old_full,
         &new_full,
         h.is_dir,
         &st.engine,
     ) {
-        Ok(()) => STATUS_SUCCESS,
+        Ok(()) => {
+            st.invalidate_meta(&old_rel);
+            st.invalidate_meta(&new_rel);
+            STATUS_SUCCESS
+        }
         Err(e) => io_err_to_ntstatus(e),
     }
 }
@@ -889,7 +913,8 @@ unsafe extern "system" fn cb_read_directory(
             }
         }
 
-        if let Ok(entries) = fs::read_dir(&h.full_path) {
+        let entries = fs::read_dir(&h.full_path);
+        if let Ok(entries) = entries {
             let prefix = if h.rel_key_lower.is_empty() {
                 String::new()
             } else {
@@ -897,9 +922,13 @@ unsafe extern "system" fn cb_read_directory(
             };
             let mut slot_path = st.slot_namespace.as_ref().map(|name| format!("{name}\\"));
             let slot_prefix_len = slot_path.as_ref().map_or(0, String::len);
-            for entry in entries.flatten() {
-                let Ok(meta) = entry.metadata() else {
-                    continue;
+            for result in entries {
+                let (entry, meta) = match result.and_then(|entry| entry.metadata().map(|meta| (entry, meta))) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        status = io_err_to_ntstatus(error);
+                        break;
+                    }
                 };
                 let file_name = entry.file_name();
                 let name = file_name.to_string_lossy();
@@ -939,9 +968,15 @@ unsafe extern "system" fn cb_read_directory(
                     }
                 }
             }
+        } else if let Err(error) = entries {
+            status = io_err_to_ntstatus(error);
         }
 
         (api.release_dir_buf)(&mut *db_ptr);
+        if status != STATUS_SUCCESS {
+            (api.delete_dir_buf)(&mut *db_ptr);
+            *db_ptr = null_mut();
+        }
     }
 
     if status != STATUS_SUCCESS {

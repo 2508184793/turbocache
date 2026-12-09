@@ -12,6 +12,8 @@ pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 pub(crate) const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 pub(crate) const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+pub(crate) const FILE_WRITE_DATA: u32 = 0x0000_0002;
+pub(crate) const FILE_APPEND_DATA: u32 = 0x0000_0004;
 pub(crate) const FSP_CLEANUP_DELETE: u32 = 0x01;
 
 pub(crate) const STATUS_SUCCESS: i32 = 0;

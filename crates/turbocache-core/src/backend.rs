@@ -25,9 +25,9 @@ pub trait BlockBackend: Send + Sync {
     fn sync_cache_metadata(&self) -> io::Result<()> {
         Ok(())
     }
-    /// 将仅涉及元数据（如延迟 0 字节截断、延迟时间戳/属性）的待落盘项异步同步到底层盘
-    fn sync_pending_metadata(&self) -> io::Result<()> {
-        Ok(())
+    /// Sync a batch of pending metadata. Return whether more may be ready.
+    fn sync_pending_metadata(&self) -> io::Result<bool> {
+        Ok(false)
     }
     fn trim(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())

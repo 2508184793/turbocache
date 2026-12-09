@@ -72,11 +72,11 @@ jobs:
             - **`turbocache-cli.exe`**：命令行管理工具（支持 `sys` / `ls` / `status` / `flush` / `bench` 等命令）。
             - **前提依赖**：如需使用「原盘符整盘加速」或「指定文件夹 / NAS 共享目录加速」，请先安装微软签名的 [WinFsp](https://winfsp.dev/rel/)（`winget install WinFsp.WinFsp`）。
 
-            ### TurboCache v1.0.1 核心改进
-            - **后台服务原生 Windows 关机 / 注销监听**：`turbocache-service` 新增隐藏会话窗口直接响应 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 与控制台退出信号，无需依赖前端 UI 中转即可在系统关机或注销时独立完成刷盘、元数据落盘与原盘符还原
-            - **缓存索引与槽位表原子写穿落盘**：L2 索引与 WinFsp 文件槽位表统一使用 `sync_all` + `MoveFileExW(WRITE_THROUGH | REPLACE_EXISTING)` 原子替换，写入失败绝不破坏旧版本；所有关闭路径（含离线不刷源盘关闭）均先同步槽位表再关闭 L2，彻底防止重启后索引与槽位表失配
-            - **CRC32 查表加速与代码精简**：L2 索引/日志及槽位表校验升级为 256 项查表 CRC32 实现，同时精简前端会话退出逻辑
-            - **完整核心能力**：微软签名 WinFsp 原盘符接管（Mount Manager 注册）、文件夹/NAS（UNC）加速、L1+L2 多级缓存与共享池按需借用/回收、`Volume GUID + Serial` 防串盘、4 套内置实盘跑分与原生桌面控制台
+            ### TurboCache v1.0.2 核心改进
+            - **WinFsp 单文件精准刷盘与并发优化**：新增 `flush_file_from_client` 定向刷盘，单文件调用 `FlushFileBuffers` / `sync_all` 时不再阻塞其他文件的并发读写，也不再误触无关文件的待落盘元数据
+            - **目录 / 文件重命名与删除路径一致性修复**：`cb_can_delete`、`cb_cleanup`、`cb_rename` 改用 WinFsp 回调实时路径，修复重命名后继续操作句柄时路径错位问题；目录重命名精准迁移子树槽位与缓存映射；`cb_read_directory` 严格向上传播底层 I/O 错误
+            - **后台元数据分批同步与细粒度锁**：`sync_pending_metadata` 支持按批连续同步并引入 64 路分片元数据写锁，显著降低海量小文件属性/时间戳更新时的阻塞
+            - **完整核心能力**：后台服务原生 Windows 关机/注销监听、L2 索引与槽位表写穿原子替换、WinFsp 原盘符 Mount Manager 接管、共享 L2 动态借用/回收及 4 套内置实盘对比跑分
           files: |
             release-assets/TurboCache.exe
             release-assets/turbocache-cli.exe
