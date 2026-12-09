@@ -429,8 +429,9 @@ impl AppState {
             }
             if tasks.values().any(|task| {
                 let existing = task.engine.config();
-                Some(existing.id.as_str()) != exclude && existing.target.volume_letters().iter()
-                    .any(|v| crate::kernel_volume::normalize_letter(v) == Some(letter))
+                Some(existing.id.as_str()) != exclude && existing.target.is_windows_volume()
+                    && existing.target.volume_letters().iter().chain(&task.mounted_drives())
+                        .any(|v| crate::kernel_volume::normalize_letter(v) == Some(letter))
             }) {
                 return Err(format!("{letter}: 已配置原盘缓存任务"));
             }
@@ -440,6 +441,16 @@ impl AppState {
                 &self.data_dir,
                 cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
             )?;
+        }
+        #[cfg(windows)]
+        if let Some(task) = exclude.and_then(|id| tasks.get(id)) {
+            for guard in &task.volume_takeovers {
+                crate::volume_takeover::validate_takeover_hard_rules(
+                    &guard.record().drive_letter,
+                    &self.data_dir,
+                    cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
+                )?;
+            }
         }
         Ok(())
     }
@@ -477,7 +488,7 @@ impl AppState {
                             last_read_bytes: 0,
                             last_write_bytes: 0,
                             backend_mode,
-                            mounted_drive: letters.first().cloned(),
+                            mounted_drive: guards.first().map(|guard| guard.record().drive_letter.clone()),
                             device_offline: false,
                             safely_detached: false,
                             disconnect_failed: false,
@@ -802,12 +813,13 @@ impl AppState {
             let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
             match result {
                 Ok((new_engine, mounts, guards, mode)) => {
-                    let drives_label = letters.join("、");
+                    let drives: Vec<_> = guards.iter().map(|guard| guard.record().drive_letter.clone()).collect();
+                    let drives_label = drives.join("、");
                     task.engine = new_engine;
                     task.winfsp_mounts = mounts;
                     task.volume_takeovers = guards;
                     task.backend_mode = mode;
-                    task.mounted_drive = letters.first().cloned();
+                    task.mounted_drive = drives.into_iter().next();
                     task.device_offline = false;
                     task.safely_detached = false;
                     task.disconnect_failed = false;
@@ -2609,10 +2621,11 @@ fn start_winfsp_takeover(
             }
         }
     }
+    let drives: Vec<_> = guards.iter().map(|guard| guard.record().drive_letter.as_str()).collect();
     let mode = if group {
-        format!("{} 共用 L1 / L2（原盘符接管）", volume_letters.join("、"))
+        format!("{} 共用 L1 / L2（原盘符接管）", drives.join("、"))
     } else {
-        format!("原盘接管 {} (WinFsp 实时加速)", volume_letters[0])
+        format!("原盘接管 {} (WinFsp 实时加速)", drives[0])
     };
     Ok((engine, mounts, guards, mode))
 }
