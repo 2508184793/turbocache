@@ -21,6 +21,10 @@ pub trait BlockBackend: Send + Sync {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     fn flush(&self) -> io::Result<()>;
+    /// Persist local metadata needed to interpret cached blocks after reopening.
+    fn sync_cache_metadata(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// 将仅涉及元数据（如延迟 0 字节截断、延迟时间戳/属性）的待落盘项异步同步到底层盘
     fn sync_pending_metadata(&self) -> io::Result<()> {
         Ok(())

@@ -334,7 +334,17 @@ impl AppState {
         for cfg in store.tasks {
             let safely_detached = store.detached_task_ids.contains(&cfg.id);
             match self.create_task_internal(cfg, false, safely_detached) {
-                Ok(task) => self.register_legacy_storage(&task.config),
+                Ok(task) => {
+                    self.register_legacy_storage(&task.config);
+                    if task.metrics.l2_capacity_bytes > 0 {
+                        crate::log_util::log_info(&format!(
+                            "[L2] {} 启动时恢复 {:.2} MiB，待刷 {:.2} MiB",
+                            task.config.id,
+                            task.metrics.l2_used_bytes as f64 / 1_048_576.0,
+                            task.metrics.l2_dirty_bytes as f64 / 1_048_576.0,
+                        ));
+                    }
+                }
                 Err(err) => eprintln!("无法恢复缓存任务: {err}"),
             }
         }

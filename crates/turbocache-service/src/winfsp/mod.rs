@@ -1167,7 +1167,9 @@ impl WinFspMountHandle {
             self.state_ptr = null_mut();
         }
         self.backend.release_all_handles();
-        self.backend.save_slot_table();
+        if let Err(error) = self.backend.save_slot_table() {
+            crate::log_util::log_info(&format!("[L2] 卸载时保存源文件槽位表失败：{error}"));
+        }
     }
 }
 

@@ -15,7 +15,7 @@ const WAL_OP_DIRTY: u8 = 1;
 const WAL_OP_CLEAN: u8 = 2;
 const WAL_OP_DISCARD: u8 = 3;
 
-fn persist_recovery_file(from: &Path, to: &Path) -> io::Result<()> {
+fn publish_durable_file(from: &Path, to: &Path, replace_existing: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -24,28 +24,61 @@ fn persist_recovery_file(from: &Path, to: &Path) -> io::Result<()> {
             fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
         }
         const MOVEFILE_WRITE_THROUGH: u32 = 8;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if replace_existing { MOVEFILE_REPLACE_EXISTING } else { 0 };
         let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
+        let _ = replace_existing;
         std::fs::rename(from, to)?;
         File::open(to.parent().expect("recovery directory"))?.sync_all()
     }
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
+/// Publish a fully written cache metadata file without truncating the previous version on failure.
+pub fn replace_cache_metadata(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+    let mut file = File::create(&tmp_path)?;
+    let result = file.write_all(contents).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| publish_durable_file(&tmp_path, path, true));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp_path);
+    }
+    result
+}
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+}
+
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = crc32_table();
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc = (crc >> 8) ^ TABLE[((crc as u8) ^ b) as usize];
     }
     !crc
 }
@@ -53,6 +86,49 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn failed_index_publish_keeps_the_previous_index() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let root = std::env::temp_dir().join(format!("turbocache-index-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let mut cache = L2SsdCache::open_or_create(
+            "replace-test", &storage, 1, 4096, None, GatherInterval::Instant, true,
+        ).unwrap();
+        let original = std::fs::read(&cache.index_path).unwrap();
+        let tmp = root.join("cache.tcl2.idx.bin.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        cache.write_block_now(0, &[0xab; 4096]).unwrap();
+        assert!(cache.shutdown_cleanly().is_err());
+        assert_eq!(std::fs::read(&cache.index_path).unwrap(), original);
+        std::fs::remove_dir(&tmp).unwrap();
+        cache.shutdown_cleanly().unwrap();
+        assert_eq!(L2SsdCache::load_binary_index(&cache.index_path, "replace-test", 4096, 256).unwrap().len(), 1);
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clean_shutdown_saves_all_waiting_read_blocks() {
+        let root = std::env::temp_dir().join(format!("turbocache-shutdown-gather-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let open = || L2SsdCache::open_or_create(
+            "gather-test", &storage, 8, 4096, Some(100), GatherInterval::Instant, true,
+        ).unwrap();
+        let mut cache = open();
+        for block in 0..1025 {
+            cache.enqueue_gather(block, vec![0x6d; 4096]);
+        }
+        cache.shutdown_cleanly().unwrap();
+        drop(cache);
+        let mut cache = open();
+        assert_eq!(cache.used_bytes(), 1025 * 4096);
+        assert_eq!(cache.read_block(1024).unwrap(), Some(vec![0x6d; 4096]));
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn clean_index_does_not_restore_truncated_slots_after_growth() {
@@ -729,7 +805,7 @@ impl L2SsdCache {
                     let retained_slots = (retained_len / u64::from(block_size)).min(u64::from(slots)) as u32;
                     if retained_slots < slots {
                         bytes[12..16].copy_from_slice(&retained_slots.to_le_bytes());
-                        Self::replace_index_file(&binary, &bytes)?;
+                        replace_cache_metadata(&binary, &bytes)?;
                     }
                 }
             }
@@ -746,7 +822,7 @@ impl L2SsdCache {
                         let before = index.mapping.len();
                         index.mapping.retain(|(_, slot)| (*slot as u64) < retained_slots);
                         if index.mapping.len() != before {
-                            Self::replace_index_file(&legacy, &serde_json::to_vec(&index)?)?;
+                        replace_cache_metadata(&legacy, &serde_json::to_vec(&index)?)?;
                         }
                     }
                 }
@@ -1594,7 +1670,7 @@ impl L2SsdCache {
         }
         backup.sync_all()?;
         drop(backup);
-        persist_recovery_file(&pending, &target)?;
+        publish_durable_file(&pending, &target, false)?;
         self.discard_dirty_ids(&ids)?;
         Ok(Some((ids.len(), target)))
     }
@@ -1636,7 +1712,9 @@ impl L2SsdCache {
 
     /// 安全关闭时落盘索引并标记 clean_shutdown = true
     pub fn shutdown_cleanly(&mut self) -> io::Result<()> {
-        let _ = self.process_gather(true, true, 1024);
+        // The worker has stopped. The queue already has a byte limit, so finish it
+        // in one pass before publishing the index rather than dropping its tail.
+        self.process_gather(true, true, self.gather_queue.len())?;
         self.file.sync_data()?;
         if self.dirty_blocks.is_empty()
             && self.wal_file.metadata().map(|m| m.len()).unwrap_or(1) > 0
@@ -1895,29 +1973,9 @@ impl L2SsdCache {
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&payload);
 
-        if Self::replace_index_file(&self.index_path, &buf).is_err() {
-            let mut f = File::create(&self.index_path)?;
-            f.write_all(&buf)?;
-            f.sync_all()?;
-        }
+        replace_cache_metadata(&self.index_path, &buf)?;
         if clean_shutdown && self.legacy_json_index_path.exists() {
             let _ = std::fs::remove_file(&self.legacy_json_index_path);
-        }
-        Ok(())
-    }
-
-    fn replace_index_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        {
-            let mut tf = File::create(&tmp_path)?;
-            tf.write_all(contents)?;
-            tf.sync_all()?;
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
         }
         Ok(())
     }

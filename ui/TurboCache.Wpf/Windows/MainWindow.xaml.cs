@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -19,12 +18,6 @@ namespace TurboCache.Wpf.Windows
 {
     public partial class MainWindow : Window
     {
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string pwszReason);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
-
         private const int WM_DEVICECHANGE = 0x0219;
         private const int DBT_DEVNODES_CHANGED = 0x0007;
         private const int DBT_DEVICEARRIVAL = 0x8000;
@@ -303,33 +296,6 @@ namespace TurboCache.Wpf.Windows
         {
             if (_trayIcon == null || string.IsNullOrEmpty(text)) return;
             _trayIcon.Text = text.Length <= 63 ? text : text.Substring(0, 63);
-        }
-
-        public void ShutdownServiceBlocking()
-        {
-            IntPtr hwnd = IntPtr.Zero;
-            try
-            {
-                _forceExit = true;
-                _exiting = true;
-                _timer.Stop();
-                _deviceDebounce.Stop();
-                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-                try { hwnd = new WindowInteropHelper(this).Handle; } catch { }
-                if (hwnd != IntPtr.Zero)
-                {
-                    ShutdownBlockReasonCreate(hwnd, "TurboCache 正在保存缓存索引、刷盘并还原原盘符…");
-                }
-                _api.ShutdownServiceForSessionEnding(TimeSpan.FromSeconds(45));
-            }
-            catch { }
-            finally
-            {
-                if (hwnd != IntPtr.Zero)
-                {
-                    try { ShutdownBlockReasonDestroy(hwnd); } catch { }
-                }
-            }
         }
 
         private async Task ExitApplicationSafelyAsync()

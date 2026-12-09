@@ -8,21 +8,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use turbocache_core::l2::{crc32_ieee, replace_cache_metadata};
 use turbocache_core::{BlockBackend, CacheEngine};
 
 const SLOT_BIN_MAGIC: &[u8; 8] = b"TCFSLTS2";
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
 
 pub(crate) fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
     let trimmed = rel.trim_start_matches('\\').trim_start_matches('/');
@@ -818,28 +807,33 @@ impl VirtualFileSpaceBackend {
         if !self.dirty_table.load(Ordering::Relaxed) {
             return;
         }
-        let should_save = {
-            let mut last = self.last_slot_save.lock().unwrap();
+        if let Ok(mut last) = self.last_slot_save.try_lock() {
             if last.elapsed().as_secs() >= 5 {
-                *last = std::time::Instant::now();
-                true
-            } else {
-                false
+                if let Err(error) = self.save_slot_table_locked(&mut last) {
+                    crate::log_util::log_info(&format!("[L2] 保存源文件槽位表失败，稍后重试：{error}"));
+                }
             }
-        };
-        if should_save {
-            self.save_slot_table();
         }
     }
 
     /// 紧凑二进制持久化槽位表（CRC32 + 原子替换，数十万文件毫秒级落盘），并自动清理已迁移的旧 .json
-    pub fn save_slot_table(&self) {
+    pub fn save_slot_table(&self) -> io::Result<()> {
+        self.save_slot_table_locked(&mut self.last_slot_save.lock().unwrap())
+    }
+
+    fn save_slot_table_locked(&self, last: &mut std::time::Instant) -> io::Result<()> {
         if !self.dirty_table.swap(false, Ordering::Relaxed) {
-            return;
+            return Ok(());
         }
-        if let Ok(mut last) = self.last_slot_save.lock() {
-            *last = std::time::Instant::now();
+        *last = std::time::Instant::now();
+        let result = self.write_slot_table();
+        if result.is_err() {
+            self.dirty_table.store(true, Ordering::Relaxed);
         }
+        result
+    }
+
+    fn write_slot_table(&self) -> io::Result<()> {
         let (next_slot_id, slots): (u32, Vec<PersistedSlot>) = {
             let reg = self.registry.read().unwrap();
             let list = reg
@@ -878,20 +872,13 @@ impl VirtualFileSpaceBackend {
         buf.extend_from_slice(&payload);
 
         if let Some(parent) = self.slot_table_bin_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        let mut tmp_os = self.slot_table_bin_path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        if fs::write(&tmp_path, &buf).is_ok() {
-            if fs::rename(&tmp_path, &self.slot_table_bin_path).is_err() {
-                let _ = fs::write(&self.slot_table_bin_path, &buf);
-                let _ = fs::remove_file(&tmp_path);
-            }
-            if self.legacy_slot_table_json_path.exists() {
-                let _ = fs::remove_file(&self.legacy_slot_table_json_path);
-            }
+        replace_cache_metadata(&self.slot_table_bin_path, &buf)?;
+        if self.legacy_slot_table_json_path.exists() {
+            let _ = fs::remove_file(&self.legacy_slot_table_json_path);
         }
+        Ok(())
     }
 
     pub fn virtual_offset(slot_id: u32, file_offset: u64) -> u64 {
@@ -1078,14 +1065,17 @@ impl BlockBackend for VirtualFileSpaceBackend {
             f.sync_data()?;
         }
         self.write_pool.lock().unwrap().clear();
-        self.save_slot_table();
-        Ok(())
+        self.save_slot_table()
+    }
+
+    fn sync_cache_metadata(&self) -> io::Result<()> {
+        self.save_slot_table()
     }
 }
 
 impl Drop for VirtualFileSpaceBackend {
     fn drop(&mut self) {
-        self.save_slot_table();
+        let _ = self.save_slot_table();
     }
 }
 
@@ -1236,7 +1226,7 @@ mod tests {
             assert_eq!(vfs.logical_size_by_rel("games\\a.pak"), Some(123456));
             let new_id = vfs.resolve_slot("games\\b.pak", &src.join("games\\b.pak"), 654321, 8888);
             assert!(new_id >= 10);
-            vfs.save_slot_table();
+            vfs.save_slot_table().unwrap();
         }
         assert!(bin_path.exists(), "应生成二进制槽位表 *.bin");
         assert!(!json_path.exists(), "迁移完成后应清理旧 *.json");

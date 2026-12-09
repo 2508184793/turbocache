@@ -1344,6 +1344,7 @@ impl CacheEngine {
         let _operation = self.operation.write().unwrap();
         let mut inner = self.inner.lock().unwrap();
         if let Some(l2) = &mut inner.l2 {
+            self.backend.sync_cache_metadata()?;
             l2.shutdown_cleanly()?;
         }
         inner.l2 = None;
@@ -1399,6 +1400,7 @@ impl CacheEngine {
             if discard_l2 {
                 l2.clear()?;
             }
+            self.backend.sync_cache_metadata()?;
             l2.shutdown_cleanly()?;
         }
         g.l2 = None;

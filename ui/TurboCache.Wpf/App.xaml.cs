@@ -54,18 +54,6 @@ namespace TurboCache.Wpf
                 return;
             }
 
-            SessionEnding += (s, ev) =>
-            {
-                try
-                {
-                    if (MainWindow is Windows.MainWindow mw)
-                    {
-                        mw.ShutdownServiceBlocking();
-                    }
-                }
-                catch { }
-            };
-
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
             var listenThread = new Thread(() =>
             {

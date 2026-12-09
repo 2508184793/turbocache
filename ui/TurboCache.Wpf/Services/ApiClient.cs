@@ -7,7 +7,6 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using TurboCache.Wpf.Models;
@@ -345,38 +344,6 @@ namespace TurboCache.Wpf.Services
             }
         }
 
-        internal void ShutdownServiceForSessionEnding(TimeSpan timeout)
-        {
-            using (var cancellation = new CancellationTokenSource(timeout))
-            {
-                // The session-ending handler waits synchronously on the WPF thread.
-                Task.Run(() => ShutdownServiceForSessionEndingAsync(cancellation.Token))
-                    .GetAwaiter().GetResult();
-            }
-        }
-
-        private async Task ShutdownServiceForSessionEndingAsync(CancellationToken cancellationToken)
-        {
-            using (var response = await _http.GetAsync($"{BaseUrl}/api/health", cancellationToken))
-            {
-                response.EnsureSuccessStatusCode();
-                var health = _json.Deserialize<Dictionary<string, object>>(await response.Content.ReadAsStringAsync());
-                if (!health.TryGetValue("process_id", out var id) || !(id is int processId) || processId <= 0)
-                    throw new InvalidOperationException("TurboCache 后台未返回进程 ID");
-
-                using (var service = Process.GetProcessById(processId))
-                {
-                    await SendJsonAsync(HttpMethod.Post, "/api/shutdown", new { ending_session = true },
-                        cancellationToken: cancellationToken);
-                    // The HTTP acknowledgement precedes saving the index and restoring the mounts.
-                    while (!service.WaitForExit(100))
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-                }
-            }
-        }
-
         public async Task ShutdownWithoutSourceFlushAsync()
         {
             await SendJsonAsync(HttpMethod.Post, "/api/shutdown-without-flush", null, _longHttp,
@@ -430,14 +397,14 @@ namespace TurboCache.Wpf.Services
         }
 
         private async Task<string> SendJsonAsync(HttpMethod method, string path, object body,
-            HttpClient client = null, string notFoundMessage = null, CancellationToken cancellationToken = default)
+            HttpClient client = null, string notFoundMessage = null)
         {
             client = client ?? _http;
             var json = body != null ? _json.Serialize(body) : null;
-            var resp = await client.SendAsync(CreateRequest(method, path, json), cancellationToken);
+            var resp = await client.SendAsync(CreateRequest(method, path, json));
             if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
-                resp = await client.SendAsync(CreateRequest(method, path, json, forceReloadToken: true), cancellationToken);
+                resp = await client.SendAsync(CreateRequest(method, path, json, forceReloadToken: true));
             }
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)

@@ -72,12 +72,11 @@ jobs:
             - **`turbocache-cli.exe`**：命令行管理工具（支持 `sys` / `ls` / `status` / `flush` / `bench` 等命令）。
             - **前提依赖**：如需使用「原盘符整盘加速」或「指定文件夹 / NAS 共享目录加速」，请先安装微软签名的 [WinFsp](https://winfsp.dev/rel/)（`winget install WinFsp.WinFsp`）。
 
-            ### TurboCache v1.0.0 正式版亮点
-            - **关机 / 注销全链路安全退出加固**：系统会话结束（`SessionEnding`）时精确跟踪后台服务 `process_id`，同步等待刷盘、L2 索引落盘与原盘符还原彻底完成；即使存在离线任务或正常关闭受阻，也会自动安全保存本地 L2 索引与待写日志，确保重启不丢热缓存与脏数据
-            - **原盘符无感接管与多场景加速**：基于微软签名 WinFsp，支持单盘/多盘组原盘符原位接管（优先 Windows Mount Manager 注册以兼容句柄路径反查）、本地文件夹/局域网 NAS（UNC 断网探测与自动重连）加速以及虚拟块镜像模式
-            - **L1 内存 + L2 SSD 多级缓存与共享 L2 动态池**：支持 4 KB ~ 512 KB 块粒度、纯 L2 零内存模式、共享池按需自动借用/公平回收（含离线与已安全断开任务配额安全借用）、紧凑二进制索引与 SSD TRIM 回收
-            - **端到端数据安全与崩溃自愈**：`Volume GUID + Serial` 原卷强身份绑定、热拔出实时告警与一键「刷盘并断开」、CRC32 脏块日志（`.dirty.wal`）与截断索引校验、本地 256-bit 随机令牌鉴权与免 UAC 开机自启
-            - **内置 4 套实盘对比跑分与原生控制台**：覆盖顺序/随机/并发/混合/多文件（固定或随机大小）/目录列举/打开开销与 P95 延迟，支持自动环境诊断、一键保存 Markdown 报告、实时吞吐与命中率曲线及原生托盘菜单
+            ### TurboCache v1.0.1 核心改进
+            - **后台服务原生 Windows 关机 / 注销监听**：`turbocache-service` 新增隐藏会话窗口直接响应 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 与控制台退出信号，无需依赖前端 UI 中转即可在系统关机或注销时独立完成刷盘、元数据落盘与原盘符还原
+            - **缓存索引与槽位表原子写穿落盘**：L2 索引与 WinFsp 文件槽位表统一使用 `sync_all` + `MoveFileExW(WRITE_THROUGH | REPLACE_EXISTING)` 原子替换，写入失败绝不破坏旧版本；所有关闭路径（含离线不刷源盘关闭）均先同步槽位表再关闭 L2，彻底防止重启后索引与槽位表失配
+            - **CRC32 查表加速与代码精简**：L2 索引/日志及槽位表校验升级为 256 项查表 CRC32 实现，同时精简前端会话退出逻辑
+            - **完整核心能力**：微软签名 WinFsp 原盘符接管（Mount Manager 注册）、文件夹/NAS（UNC）加速、L1+L2 多级缓存与共享池按需借用/回收、`Volume GUID + Serial` 防串盘、4 套内置实盘跑分与原生桌面控制台
           files: |
             release-assets/TurboCache.exe
             release-assets/turbocache-cli.exe

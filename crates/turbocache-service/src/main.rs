@@ -8,6 +8,8 @@ mod state;
 mod sysinfo;
 mod volume_takeover;
 #[cfg(windows)]
+mod windows_shutdown;
+#[cfg(windows)]
 mod winfsp;
 mod winfsp_bridge;
 mod winfsp_fs;
@@ -16,45 +18,10 @@ use state::AppState;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use sysinfo::CpuIdleMonitor;
-
-#[cfg(windows)]
-static CTRL_SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-#[cfg(windows)]
-static CTRL_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
-
-#[cfg(windows)]
-fn install_console_ctrl_handler(shutdown_flag: Arc<AtomicBool>) {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetConsoleCtrlHandler(
-            handler: Option<unsafe extern "system" fn(u32) -> i32>,
-            add: i32,
-        ) -> i32;
-    }
-
-    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-        if let Some(flag) = CTRL_SHUTDOWN_FLAG.get() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        // 等待主线程安全刷盘并还原所有被接管的原盘符（最多等待 60 秒，避免大脏缓存未刷完被强杀）
-        for _ in 0..1200 {
-            if CTRL_SHUTDOWN_DONE.load(Ordering::SeqCst) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        1
-    }
-
-    let _ = CTRL_SHUTDOWN_FLAG.set(shutdown_flag);
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-    }
-}
 
 fn main() {
     let mut port: u16 = 17890;
@@ -97,6 +64,9 @@ fn main() {
         data_dir.display(),
         volume_takeover::is_elevated()
     ));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    windows_shutdown::register(Arc::clone(&shutdown_flag));
 
     #[cfg(windows)]
     {
@@ -107,9 +77,6 @@ fn main() {
 
     let state = Arc::new(AppState::init(data_dir.clone()));
     let auth_token = Arc::new(api::init_auth_token(&data_dir));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
-    install_console_ctrl_handler(Arc::clone(&shutdown_flag));
 
     // 启动 1 秒周期监控采样线程（CPU 忙闲检测 + 实时吞吐曲线记录 + 硬盘拔出/重插巡检）
     {
@@ -140,7 +107,7 @@ fn main() {
         data_dir.display()
     );
 
-    while !shutdown_flag.load(Ordering::Relaxed) {
+    while !shutdown_flag.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -162,11 +129,19 @@ fn main() {
         }
     }
 
-    thread::sleep(Duration::from_millis(120));
+    #[cfg(windows)]
+    let session_ending = windows_shutdown::session_ending();
+    #[cfg(not(windows))]
+    let session_ending = false;
+    if session_ending {
+        log_util::log_info("[Shutdown] 收到 Windows 会话结束通知，开始保存 L2 索引");
+    } else {
+        thread::sleep(Duration::from_millis(120));
+    }
     state.shutdown_all();
     log_util::log_info("[Shutdown] 后台关闭流程已完成");
     #[cfg(windows)]
-    CTRL_SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+    windows_shutdown::mark_complete();
     if state.exits_without_source_flush() {
         println!("[TurboCache Service] 已按要求跳过源盘刷盘并退出。");
     } else {
