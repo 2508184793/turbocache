@@ -105,9 +105,15 @@
     <EmbeddedResource Include="Assets\app.ico">
       <LogicalName>app.ico</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\..\target\release\turbocache-service.exe" Condition="Exists('..\..\target\release\turbocache-service.exe')">
+    <EmbeddedResource Include="..\..\target\release\turbocache-service.exe" Condition="'$(Configuration)' == 'Release' And Exists('..\..\target\release\turbocache-service.exe')">
+      <LogicalName>turbocache-service.exe</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\..\target\debug\turbocache-service.exe" Condition="'$(Configuration)' == 'Debug' And Exists('..\..\target\debug\turbocache-service.exe')">
       <LogicalName>turbocache-service.exe</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="EnsureEmbeddedServiceInRelease" BeforeTargets="BeforeBuild" Condition="'$(Configuration)' == 'Release'">
+    <Error Condition="!Exists('..\..\target\release\turbocache-service.exe')" Text="Release build requires ..\..\target\release\turbocache-service.exe. Run 'cargo build --release' first." />
+  </Target>
 </Project>

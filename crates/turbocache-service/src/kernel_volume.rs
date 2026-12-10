@@ -72,9 +72,13 @@ pub(super) fn ioctl(volume: &File, code: u32, input: &[u8], output: &mut [u8]) -
     let mut transferred = 0;
     let input_ptr = if input.is_empty() { std::ptr::null() } else { input.as_ptr().cast() };
     let output_ptr = if output.is_empty() { std::ptr::null_mut() } else { output.as_mut_ptr().cast() };
+    let input_len = u32::try_from(input.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IOCTL 输入缓冲区过大"))?;
+    let output_len = u32::try_from(output.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IOCTL 输出缓冲区过大"))?;
     let ok = unsafe {
-        DeviceIoControl(volume.as_raw_handle(), code, input_ptr, input.len() as u32,
-            output_ptr, output.len() as u32, &mut transferred, std::ptr::null_mut())
+        DeviceIoControl(volume.as_raw_handle(), code, input_ptr, input_len,
+            output_ptr, output_len, &mut transferred, std::ptr::null_mut())
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -211,7 +215,7 @@ mod tests {
         let err = ensure_separate_disks(drive, &directory).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
-}
+
     #[test]
     fn unsupported_volume_query_distinguishes_unloaded_driver_from_unattached_volume() {
         let unloaded = describe_probe_error('F', io::Error::from_raw_os_error(1), || false);
@@ -221,3 +225,4 @@ mod tests {
         let denied = describe_probe_error('F', io::Error::from_raw_os_error(5), || panic!());
         assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
     }
+}

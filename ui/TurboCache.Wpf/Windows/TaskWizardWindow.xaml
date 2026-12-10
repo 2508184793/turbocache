@@ -19,9 +19,9 @@
                     <DockPanel LastChildFill="True">
                         <TextBlock DockPanel.Dock="Left" Text="快捷场景预设：" FontWeight="Bold" FontSize="12.5" Foreground="#0F6CBD" VerticalAlignment="Center" Margin="0,0,10,0"/>
                         <StackPanel Orientation="Horizontal">
-                            <Button Content="NAS / 共享目录" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetNas_Click" ToolTip="L1=0 + L2 70/30 + 64KB + Intelligent 10s，零内存占用加速 SMB/NAS 读写"/>
-                            <Button Content="机械盘游戏原盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetGame_Click" ToolTip="原盘符接管 + L1 自适应 + L2 70/30 + 64KB，加载地图与材质飞快"/>
-                            <Button Content="高频写入工作盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetWrite_Click" ToolTip="L1=256MB + L2 50/50 + 32KB + Buffer 15s，承接大批量素材与剪辑写入"/>
+                            <Button Content="NAS / 共享目录" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetNas_Click" ToolTip="L1=0 + L2 自动动态共享 + 64KB + Intelligent 10s，零内存占用加速 SMB/NAS 读写"/>
+                            <Button Content="机械盘游戏原盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetGame_Click" ToolTip="原盘符接管 + L1 自适应 + L2 自动动态共享 + 64KB，加载地图与材质飞快"/>
+                            <Button Content="高频写入工作盘" Style="{StaticResource ToolbarBtn}" Padding="10,4" Click="BtnPresetWrite_Click" ToolTip="L1=256MiB + L2 50/50 + 32KB + Buffer 15s，承接大批量素材与剪辑写入"/>
                         </StackPanel>
                     </DockPanel>
                 </Border>
@@ -144,7 +144,7 @@
                                 <RowDefinition Height="32"/>
                             </Grid.RowDefinitions>
 
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="L1 内存大小 (MB)：" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="L1 内存大小 (MiB)：" VerticalAlignment="Center"/>
                             <TextBox x:Name="TxtL1Mb" Grid.Row="0" Grid.Column="1" Text="128" ToolTip="输入 0 关闭 L1 内存缓存" TextChanged="CacheOptions_Changed" VerticalContentAlignment="Center" Margin="0,3,12,3"/>
 
                             <TextBlock Grid.Row="0" Grid.Column="2" Text="块大小：" VerticalAlignment="Center"/>
@@ -202,12 +202,12 @@
                                 <DockPanel x:Name="PanelL1CustomRatio" Margin="0,5,0,0" Visibility="Collapsed" LastChildFill="True">
                                     <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
                                         <TextBlock Text="读" VerticalAlignment="Center" Margin="0,0,3,0"/>
-                                        <TextBox x:Name="TxtL1ReadPct" Width="36" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1ReadPct_TextChanged"/>
+                                        <TextBox x:Name="TxtL1ReadPct" Width="36" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1ReadPct_TextChanged" LostFocus="RatioTextBox_LostFocus"/>
                                         <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
                                     </StackPanel>
                                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                                         <TextBlock Text="写" VerticalAlignment="Center" Margin="0,0,3,0"/>
-                                        <TextBox x:Name="TxtL1WritePct" Width="36" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1WritePct_TextChanged"/>
+                                        <TextBox x:Name="TxtL1WritePct" Width="36" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL1WritePct_TextChanged" LostFocus="RatioTextBox_LostFocus"/>
                                         <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
                                     </StackPanel>
                                     <Slider x:Name="SldL1ReadRatio" Minimum="0" Maximum="100" Value="70" TickFrequency="5" VerticalAlignment="Center" ValueChanged="SldL1ReadRatio_ValueChanged"/>
@@ -226,12 +226,12 @@
                                 <DockPanel x:Name="PanelL2CustomRatio" Margin="0,6,0,0" LastChildFill="True">
                                     <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
                                         <TextBlock Text="读" VerticalAlignment="Center" Margin="0,0,3,0"/>
-                                        <TextBox x:Name="TxtL2ReadPct" Width="38" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2ReadPct_TextChanged"/>
+                                        <TextBox x:Name="TxtL2ReadPct" Width="38" Text="70" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2ReadPct_TextChanged" LostFocus="RatioTextBox_LostFocus"/>
                                         <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
                                     </StackPanel>
                                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                                         <TextBlock Text="写" VerticalAlignment="Center" Margin="0,0,3,0"/>
-                                        <TextBox x:Name="TxtL2WritePct" Width="38" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2WritePct_TextChanged"/>
+                                        <TextBox x:Name="TxtL2WritePct" Width="38" Text="30" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" TextChanged="TxtL2WritePct_TextChanged" LostFocus="RatioTextBox_LostFocus"/>
                                         <TextBlock Text="%" VerticalAlignment="Center" Margin="2,0,0,0"/>
                                     </StackPanel>
                                     <Slider x:Name="SldL2ReadRatio" Minimum="0" Maximum="100" Value="70" TickFrequency="5" VerticalAlignment="Center" ValueChanged="SldL2ReadRatio_ValueChanged"/>

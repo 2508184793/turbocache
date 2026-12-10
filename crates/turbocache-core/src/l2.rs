@@ -530,6 +530,7 @@ pub struct L2DirtyWriteChunk {
 pub struct L2DirtyWritePlan {
     pub file: Arc<File>,
     pub clear_generation: u64,
+    pub reserved_dirty_slots: usize,
     pub chunks: Vec<L2DirtyWriteChunk>,
     /// (new_slot_index, block_id, was_already_dirty)
     pub items: Vec<(u32, u64, bool)>,
@@ -564,6 +565,7 @@ pub struct L2SsdCache {
     data_path: PathBuf,
     index_path: PathBuf,
     legacy_json_index_path: PathBuf,
+    wal_path: PathBuf,
     block_size: usize,
     max_slots: usize,
     /// None 表示自动动态共享读写空间；Some(0..=100) 表示固定读占比
@@ -573,7 +575,7 @@ pub struct L2SsdCache {
     trim_enabled: bool,
 
     file: Arc<File>,
-    wal_file: File,
+    wal_file: Option<File>,
     /// block_id -> slot_index (u32 节省 64 位内存占用一半，最高支持 42 亿槽位)
     block_to_slot: HashMap<u64, u32>,
     /// 懒分配水位线：尚未首次分配过的槽位区间为 [next_fresh_slot .. max_slots)
@@ -584,10 +586,16 @@ pub struct L2SsdCache {
     pinned_slots: HashMap<u32, u32>,
     /// 逻辑上已被覆盖/释放但尚有并发读者 pin 住的槽位，待 pin 归零后自动归还 free_slots
     deferred_free_slots: HashSet<u32>,
+    /// CoW 覆写已有脏块释放出的旧槽位：必须等新 WAL 帧 sync_data() 落盘后才能归还复用，防止断电跨块串数据
+    pending_wal_free_slots: Vec<u32>,
     evictor: AdaptiveLruLfu,
     /// L2 脏块映射：block_id -> (首次变脏时间, 写入代号防并发覆写竞态)
     dirty_blocks: HashMap<u64, (Instant, u64)>,
     dirty_gen_seq: u64,
+    /// 正在锁外写入中的脏槽位配额预留计数，防止并发 prepare_dirty_write 超出 max_write_slots
+    in_flight_dirty_slots: usize,
+    /// 自上次 WAL 清空/压缩以来累计追加的 WAL 条目数，用于定期原子检查点压缩防 WAL 无限膨胀
+    wal_entries_since_compact: usize,
 
     /// 待异步写入 L2 的收集队列（Gather Queue）
     gather_queue: VecDeque<(u64, Vec<u8>)>,
@@ -665,6 +673,7 @@ impl L2SsdCache {
         let backed_slots = (existing_len / block_size as u64).min(max_slots as u64) as usize;
 
         let mut block_to_slot: HashMap<u64, u32> = HashMap::new();
+        let mut slot_to_bid: HashMap<u32, u64> = HashMap::new();
         let mut used_slots: HashSet<u32> = HashSet::new();
         let mut evictor = AdaptiveLruLfu::new(max_slots);
         let mut dirty_blocks: HashMap<u64, (Instant, u64)> = HashMap::new();
@@ -677,10 +686,12 @@ impl L2SsdCache {
             });
         if let Some(pairs) = restored_pairs {
             block_to_slot.reserve(pairs.len());
+            slot_to_bid.reserve(pairs.len());
             used_slots.reserve(pairs.len());
             for (bid, slot) in pairs {
                 if (slot as usize) < backed_slots && used_slots.insert(slot) {
                     block_to_slot.insert(bid, slot);
+                    slot_to_bid.insert(slot, bid);
                     evictor.insert(bid, false);
                 }
             }
@@ -692,17 +703,39 @@ impl L2SsdCache {
         if recovered_dirty.values().any(|&slot| slot as usize >= backed_slots) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "L2 待写日志引用了不可用的缓存块，已保留日志"));
         }
+        // 校验两个不同脏块绝不能共享同一个物理槽位
+        let mut dirty_slots: HashSet<u32> = HashSet::with_capacity(recovered_dirty.len());
+        for &slot in recovered_dirty.values() {
+            if !dirty_slots.insert(slot) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "L2 待写日志存在冲突的物理槽位映射，已保留日志",
+                ));
+            }
+        }
         if !recovered_dirty.is_empty() {
             // 标记为已过期，使后台线程启动后立刻把恢复的脏块安全刷回原盘
             let expired_ts = Instant::now()
                 .checked_sub(Duration::from_secs(3600))
                 .unwrap_or_else(Instant::now);
             for (bid, slot) in recovered_dirty {
+                // 若干净索引中已有另一个块指向同一物理槽位，必须先剔除该干净块避免槽位别名污染！
+                if let Some(&existing_bid) = slot_to_bid.get(&slot) {
+                    if existing_bid != bid {
+                        block_to_slot.remove(&existing_bid);
+                        evictor.remove(existing_bid);
+                        slot_to_bid.remove(&slot);
+                    }
+                }
                 if let Some(old_slot) = block_to_slot.insert(bid, slot) {
                     if old_slot != slot {
                         used_slots.remove(&old_slot);
+                        if slot_to_bid.get(&old_slot) == Some(&bid) {
+                            slot_to_bid.remove(&old_slot);
+                        }
                     }
                 }
+                slot_to_bid.insert(slot, bid);
                 used_slots.insert(slot);
                 if !evictor.contains(bid) {
                     evictor.insert(bid, false);
@@ -750,6 +783,7 @@ impl L2SsdCache {
             data_path,
             index_path,
             legacy_json_index_path,
+            wal_path,
             block_size,
             max_slots,
             read_ratio_percent: normalized_ratio,
@@ -757,15 +791,18 @@ impl L2SsdCache {
             gather_interval,
             trim_enabled,
             file: Arc::new(file),
-            wal_file,
+            wal_file: Some(wal_file),
             block_to_slot,
             next_fresh_slot,
             free_slots,
             pinned_slots: HashMap::new(),
             deferred_free_slots: HashSet::new(),
+            pending_wal_free_slots: Vec::new(),
             evictor,
             dirty_blocks,
             dirty_gen_seq,
+            in_flight_dirty_slots: 0,
+            wal_entries_since_compact: 0,
             gather_queue: VecDeque::new(),
             gather_queued_ids: HashSet::new(),
             last_gather_flush: Instant::now(),
@@ -788,14 +825,22 @@ impl L2SsdCache {
 
     /// Limit the stored index to bytes that will still exist after a storage resize.
     pub fn truncate_storage_file(path: &Path, new_len: u64) -> io::Result<()> {
-        let file = OpenOptions::new().write(true).open(path)?;
-        let old_len = file.metadata()?.len();
-        let retained_len = old_len.min(new_len);
         let sidecar = |suffix: &str| {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
             PathBuf::from(name)
         };
+        let wal = sidecar(".dirty.wal");
+        let (pending_dirty, _, _) = Self::replay_dirty_wal(&wal)?;
+        if !pending_dirty.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "L2 仍有未落盘待写日志，禁止截断缓存文件",
+            ));
+        }
+        let file = OpenOptions::new().write(true).open(path)?;
+        let old_len = file.metadata()?.len();
+        let retained_len = old_len.min(new_len);
         let binary = sidecar(".idx.bin");
         match std::fs::read(&binary) {
             Ok(mut bytes) if bytes.len() >= 19 && bytes.starts_with(L2_BIN_INDEX_MAGIC) && bytes[16] != 0 => {
@@ -856,6 +901,14 @@ impl L2SsdCache {
             name.push(suffix);
             PathBuf::from(name)
         };
+        let wal = sidecar(".dirty.wal");
+        let (pending_dirty, _, _) = Self::replay_dirty_wal(&wal)?;
+        if !pending_dirty.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "L2 存在未落盘待写日志，拒绝离线缩容",
+            ));
+        }
         let binary_index = sidecar(".idx.bin");
         let legacy_index = sidecar(".idx.json");
         let max_slots = (size_mb * 1_048_576 / block_size as u64).min(u64::from(u32::MAX)) as usize;
@@ -879,11 +932,14 @@ impl L2SsdCache {
         trim_enabled: bool,
         resize_file: bool,
     ) -> io::Result<()> {
-        if !self.dirty_blocks.is_empty() {
+        if !self.dirty_blocks.is_empty() || self.in_flight_dirty_slots > 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "L2 仍有未刷盘脏块，无法原地调整容量",
             ));
+        }
+        if !self.pending_wal_free_slots.is_empty() {
+            self.sync_wal_durable()?;
         }
         let new_total_bytes = new_size_mb
             .max(1)
@@ -1064,7 +1120,15 @@ impl L2SsdCache {
     }
 
     /// 规划一段连续 L2 槽位批量读取并立即 pin 住槽位（调用方读完后必须调用 `unpin_contiguous`！）
-    pub fn plan_contiguous_read(&mut self, start_block_id: u64, max_blocks: usize) -> Option<L2ReadRun> {
+    pub fn plan_contiguous_read(
+        &mut self,
+        start_block_id: u64,
+        max_blocks: usize,
+        dirty_only: bool,
+    ) -> Option<L2ReadRun> {
+        if dirty_only && !self.dirty_blocks.contains_key(&start_block_id) {
+            return None;
+        }
         let &start_slot = self.block_to_slot.get(&start_block_id)?;
         self.evictor.touch(start_block_id);
         self.pin_slot(start_slot);
@@ -1072,6 +1136,9 @@ impl L2SsdCache {
         let mut count = 1usize;
         while count < cap {
             let next_bid = start_block_id + count as u64;
+            if dirty_only && !self.dirty_blocks.contains_key(&next_bid) {
+                break;
+            }
             match self.block_to_slot.get(&next_bid) {
                 Some(&slot) if slot as usize == start_slot as usize + count => {
                     self.evictor.touch(next_bid);
@@ -1147,7 +1214,7 @@ impl L2SsdCache {
                     self.truncate_wal()?;
                 } else {
                     self.append_wal_removed(&[block_id], WAL_OP_DISCARD)?;
-                    self.wal_file.sync_data()?;
+                    self.sync_wal_durable()?;
                 }
                 self.dirty_blocks.remove(&block_id);
             }
@@ -1312,6 +1379,14 @@ impl L2SsdCache {
             self.next_fresh_slot += 1;
             return Some(slot);
         }
+        if !self.pending_wal_free_slots.is_empty() && self.sync_wal_durable().is_ok() {
+            while let Some(free) = self.free_slots.pop_front() {
+                if !self.pinned_slots.contains_key(&free) {
+                    return Some(free);
+                }
+                self.deferred_free_slots.insert(free);
+            }
+        }
         let dirty = &self.dirty_blocks;
         let b2s = &self.block_to_slot;
         let pinned = &self.pinned_slots;
@@ -1338,7 +1413,9 @@ impl L2SsdCache {
                 new_dirty_needed += 1;
             }
         }
-        if self.dirty_blocks.len() + new_dirty_needed > self.max_write_slots {
+        if self.dirty_blocks.len() + self.in_flight_dirty_slots + new_dirty_needed
+            > self.max_write_slots
+        {
             return Err(());
         }
 
@@ -1393,9 +1470,11 @@ impl L2SsdCache {
             .map(|(slot, bid, was_dirty, _)| (slot, bid, was_dirty))
             .collect();
 
+        self.in_flight_dirty_slots += new_dirty_needed;
         Ok(L2DirtyWritePlan {
             file: Arc::clone(&self.file),
             clear_generation: self.clear_generation,
+            reserved_dirty_slots: new_dirty_needed,
             chunks,
             items,
         })
@@ -1408,6 +1487,7 @@ impl L2SsdCache {
             pwrite_all(&plan.file, chunk.file_offset, &chunk.data)?;
             written += chunk.data.len() as u64;
         }
+        plan.file.sync_data()?;
         Ok(written)
     }
 
@@ -1418,6 +1498,9 @@ impl L2SsdCache {
         ok: bool,
         now: Instant,
     ) -> io::Result<(usize, usize)> {
+        self.in_flight_dirty_slots = self
+            .in_flight_dirty_slots
+            .saturating_sub(plan.reserved_dirty_slots);
         if plan.clear_generation != self.clear_generation {
             return Ok((0, 0));
         }
@@ -1445,9 +1528,15 @@ impl L2SsdCache {
         for (new_slot, bid, was_dirty) in plan.items {
             self.dirty_gen_seq = self.dirty_gen_seq.wrapping_add(1).max(1);
             let gen = self.dirty_gen_seq;
+            let prev_dirty = self.dirty_blocks.contains_key(&bid);
             if let Some(old_slot) = self.block_to_slot.insert(bid, new_slot) {
                 if old_slot != new_slot {
-                    self.release_slot(old_slot);
+                    if prev_dirty {
+                        // 旧脏槽位仍被旧 WAL 帧引用，必须等新 WAL 帧 sync_data() 落盘后才能释放复用！
+                        self.pending_wal_free_slots.push(old_slot);
+                    } else {
+                        self.release_slot(old_slot);
+                    }
                 }
             }
             if self.evictor.contains(bid) {
@@ -1530,7 +1619,7 @@ impl L2SsdCache {
             self.truncate_wal()?;
         } else {
             self.append_wal_removed(&cleaned, WAL_OP_CLEAN)?;
-            self.wal_file.sync_data()?;
+            self.sync_wal_durable()?;
         }
 
         for &block_id in &cleaned {
@@ -1541,6 +1630,7 @@ impl L2SsdCache {
                 }
             }
         }
+        self.maybe_compact_wal();
         Ok(cleaned.len())
     }
 
@@ -1580,7 +1670,8 @@ impl L2SsdCache {
         Ok(())
     }
 
-    /// TRIM / 文件截断删除支持：对脏块先持久化 WAL_OP_DISCARD 再清脏与释放槽位；若启用 TRIM 则同时回收干净槽位
+    /// TRIM / 文件截断删除支持：对脏块先持久化 WAL_OP_DISCARD 再清脏与释放槽位；
+    /// 干净块同样必须无条件失效以防后续扩展/重建命中已截断或已删除的过期缓存数据。
     pub fn discard_block(&mut self, block_id: u64) -> io::Result<bool> {
         if let Some(ref mut set) = self.in_flight_invalidated {
             set.insert(block_id);
@@ -1594,12 +1685,9 @@ impl L2SsdCache {
                 self.truncate_wal()?;
             } else {
                 self.append_wal_removed(&[block_id], WAL_OP_DISCARD)?;
-                self.wal_file.sync_data()?;
+                self.sync_wal_durable()?;
             }
             self.dirty_blocks.remove(&block_id);
-        }
-        if !was_dirty && !self.trim_enabled {
-            return Ok(false);
         }
         if let Some(&slot) = self.block_to_slot.get(&block_id) {
             self.remove_slot(block_id, slot);
@@ -1608,20 +1696,54 @@ impl L2SsdCache {
         Ok(was_dirty)
     }
 
-    pub(crate) fn discard_file_dirty_blocks(&mut self, start: u64, end: u64) -> io::Result<u64> {
-        let ids: Vec<_> = self.dirty_blocks.keys().copied().filter(|id| (start..end).contains(id)).collect();
-        self.discard_dirty_ids(&ids)?;
-        Ok(ids.len() as u64)
+    pub(crate) fn discard_file_blocks(&mut self, start: u64, end: u64) -> io::Result<u64> {
+        let dirty_ids: Vec<_> = self
+            .dirty_blocks
+            .keys()
+            .copied()
+            .filter(|id| (start..end).contains(id))
+            .collect();
+        self.discard_dirty_ids(&dirty_ids)?;
+        let clean_ids: Vec<_> = self
+            .block_to_slot
+            .keys()
+            .copied()
+            .filter(|id| (start..end).contains(id))
+            .collect();
+        if let Some(ref mut set) = self.in_flight_invalidated {
+            for &id in &clean_ids {
+                set.insert(id);
+            }
+        }
+        self.gather_queue.retain(|(qid, _)| {
+            if (start..end).contains(qid) {
+                self.gather_queued_ids.remove(qid);
+                false
+            } else {
+                true
+            }
+        });
+        for &id in &clean_ids {
+            if let Some(&slot) = self.block_to_slot.get(&id) {
+                self.remove_slot(id, slot);
+            }
+        }
+        Ok((dirty_ids.len() + clean_ids.len()) as u64)
     }
 
     fn discard_dirty_ids(&mut self, ids: &[u64]) -> io::Result<()> {
         if !ids.is_empty() {
+            if let Some(ref mut set) = self.in_flight_invalidated {
+                for &id in ids {
+                    set.insert(id);
+                }
+            }
             let unique_ids: HashSet<u64> = ids.iter().copied().collect();
             if unique_ids.len() >= self.dirty_blocks.len() {
                 self.truncate_wal()?;
             } else {
                 self.append_wal_removed(ids, WAL_OP_DISCARD)?;
-                self.wal_file.sync_data()?;
+                self.sync_wal_durable()?;
             }
         }
         for &id in ids {
@@ -1630,6 +1752,7 @@ impl L2SsdCache {
                 self.remove_slot(id, slot);
             }
         }
+        self.maybe_compact_wal();
         Ok(())
     }
 
@@ -1678,12 +1801,20 @@ impl L2SsdCache {
     pub fn clear(&mut self) -> io::Result<()> {
         // 先确认清空并同步 WAL，再回收内存槽位与重置水位线，防止旧日志引用被复用的槽位
         if !self.dirty_blocks.is_empty()
-            || self.wal_file.metadata().map(|m| m.len()).unwrap_or(1) > 0
+            || self
+                .wal_file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .unwrap_or(1)
+                > 0
         {
             self.truncate_wal()?;
         }
         self.clear_generation = self.clear_generation.wrapping_add(1);
         self.in_flight_invalidated = None;
+        self.in_flight_dirty_slots = 0;
+        self.pending_wal_free_slots.clear();
         self.block_to_slot.clear();
         self.dirty_blocks.clear();
         self.free_slots.clear();
@@ -1716,10 +1847,20 @@ impl L2SsdCache {
         // in one pass before publishing the index rather than dropping its tail.
         self.process_gather(true, true, self.gather_queue.len())?;
         self.file.sync_data()?;
-        if self.dirty_blocks.is_empty()
-            && self.wal_file.metadata().map(|m| m.len()).unwrap_or(1) > 0
-        {
-            self.truncate_wal()?;
+        if self.dirty_blocks.is_empty() {
+            if self
+                .wal_file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .unwrap_or(1)
+                > 0
+            {
+                self.truncate_wal()?;
+            }
+        } else {
+            // 仍有未刷源盘脏块时必须把 .dirty.wal 刷至物理介质，避免重启时干净索引吞掉未同步的 WAL 尾帧
+            self.sync_wal_durable()?;
         }
         self.persist_index(true)
     }
@@ -1736,7 +1877,7 @@ impl L2SsdCache {
 
     #[cfg(test)]
     pub(crate) fn replace_wal_file_for_test(&mut self, file: File) {
-        self.wal_file = file;
+        self.wal_file = Some(file);
     }
 
     #[cfg(test)]
@@ -1788,28 +1929,118 @@ impl L2SsdCache {
         frame.extend_from_slice(&count.to_le_bytes());
         frame.extend_from_slice(&crc.to_le_bytes());
         frame.extend_from_slice(payload);
-        let old_len = self.wal_file.seek(SeekFrom::End(0))?;
-        if let Err(err) = self.wal_file.write_all(&frame).and_then(|_| self.wal_file.flush()) {
-            let _ = self.wal_file.set_len(old_len);
-            let _ = self.wal_file.seek(SeekFrom::Start(old_len));
+        let wal = self
+            .wal_file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("L2 WAL 文件未打开"))?;
+        let old_len = wal.seek(SeekFrom::End(0))?;
+        if let Err(err) = wal.write_all(&frame).and_then(|_| wal.flush()) {
+            let _ = wal.set_len(old_len);
+            let _ = wal.seek(SeekFrom::Start(old_len));
             return Err(err);
         }
+        self.wal_entries_since_compact = self.wal_entries_since_compact.saturating_add(count as usize);
+        Ok(())
+    }
+
+    fn drain_pending_wal_free_slots(&mut self) {
+        let slots = std::mem::take(&mut self.pending_wal_free_slots);
+        for slot in slots {
+            self.release_slot(slot);
+        }
+    }
+
+    fn sync_wal_durable(&mut self) -> io::Result<()> {
+        self.file.sync_data()?;
+        let wal = self
+            .wal_file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("L2 WAL 文件未打开"))?;
+        wal.sync_data()?;
+        self.drain_pending_wal_free_slots();
+        Ok(())
+    }
+
+    /// 持续写入期间定期对 .dirty.wal 做原子检查点压缩，防止日志无限膨胀导致 SSD 耗尽或重启 OOM
+    fn maybe_compact_wal(&mut self) {
+        if self.dirty_blocks.is_empty() {
+            return;
+        }
+        let threshold = self.dirty_blocks.len().saturating_mul(4).max(4096);
+        if self.wal_entries_since_compact < threshold {
+            return;
+        }
+        let _ = self.compact_wal_locked();
+    }
+
+    fn compact_wal_locked(&mut self) -> io::Result<()> {
+        let mut pairs: Vec<(u64, u32)> = self
+            .dirty_blocks
+            .keys()
+            .filter_map(|&bid| self.block_to_slot.get(&bid).map(|&slot| (bid, slot)))
+            .collect();
+        pairs.sort_unstable_by_key(|(bid, _)| *bid);
+        let mut payload = Vec::with_capacity(pairs.len() * 12);
+        for &(bid, slot) in &pairs {
+            payload.extend_from_slice(&bid.to_le_bytes());
+            payload.extend_from_slice(&slot.to_le_bytes());
+        }
+        let crc = crc32_ieee(&payload);
+        let mut frame = Vec::with_capacity(13 + payload.len());
+        frame.extend_from_slice(L2_WAL_FRAME_MAGIC);
+        frame.push(WAL_OP_DIRTY);
+        frame.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        let mut tmp_os = self.wal_path.as_os_str().to_os_string();
+        tmp_os.push(".compact.tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut tmp = File::create(&tmp_path)?;
+            tmp.write_all(&frame)?;
+            tmp.sync_all()?;
+        }
+
+        // 先释放原 WAL 文件句柄以便 Windows MoveFileExW 原子替换；失败则重开原 WAL 保证不丢句柄
+        let old_handle = self.wal_file.take();
+        drop(old_handle);
+        let publish_res = publish_durable_file(&tmp_path, &self.wal_path, true);
+        if publish_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        let reopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&self.wal_path)?;
+        self.wal_file = Some(reopened);
+        publish_res?;
+        self.wal_entries_since_compact = pairs.len();
+        self.drain_pending_wal_free_slots();
         Ok(())
     }
 
     /// 将 L2 数据文件与脏块 WAL 刷至 SSD 物理介质（由后台定时或显式刷盘触发，兼顾 600MB/s 写吞吐与断电恢复）
-    pub fn sync_dirty_wal(&self) -> io::Result<()> {
-        if !self.dirty_blocks.is_empty() {
-            self.file.sync_data()?;
-            self.wal_file.sync_data()?;
+    pub fn sync_dirty_wal(&mut self) -> io::Result<()> {
+        if !self.dirty_blocks.is_empty() || !self.pending_wal_free_slots.is_empty() {
+            self.sync_wal_durable()?;
+            self.maybe_compact_wal();
         }
         Ok(())
     }
 
     fn truncate_wal(&mut self) -> io::Result<()> {
-        self.wal_file.set_len(0)?;
-        self.wal_file.seek(SeekFrom::Start(0))?;
-        self.wal_file.sync_data()
+        let wal = self
+            .wal_file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("L2 WAL 文件未打开"))?;
+        wal.set_len(0)?;
+        wal.seek(SeekFrom::Start(0))?;
+        wal.sync_data()?;
+        self.wal_entries_since_compact = 0;
+        self.drain_pending_wal_free_slots();
+        Ok(())
     }
 
     fn replay_dirty_wal(path: &Path) -> io::Result<(HashMap<u64, u32>, u64, bool)> {

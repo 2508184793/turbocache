@@ -47,8 +47,15 @@ impl DeferWriteScheduler {
         dirty_ratio: f64,
         system_idle: bool,
     ) -> Option<FlushPlan> {
-        if !cfg.enabled || dirty_blocks == 0 {
+        if dirty_blocks == 0 {
             return None;
+        }
+        // 若延迟写入已关闭（如崩溃恢复或切回直写后），立即排空残留脏块，防止脏块滞留
+        if !cfg.enabled {
+            return Some(FlushPlan {
+                min_age_secs: None,
+                max_blocks: dirty_blocks,
+            });
         }
 
         let effective_idle = system_idle || cfg.ignore_busy;

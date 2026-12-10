@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// 融合 LRU + LFU 的两段式自适应缓存淘汰策略（SLRU + 频率衰减）
 ///
@@ -175,51 +175,48 @@ impl AdaptiveLruLfu {
             return Some(victim);
         }
 
-        // 2. 如果启用了锁定缓存，禁止驱逐 Protected 热点保护区
-        if lock_protected {
-            return None;
-        }
-
-        // 3. 退而求其次从 Protected 尾部选择最冷块
-        let max_prot_scan = self.protected.len().min(64);
-        let mut prot_best: Option<(u64, u16, u64)> = None;
-        let mut prot_requeue = Vec::new();
-        for _ in 0..max_prot_scan {
-            let Some(bid) = self.protected.pop_front() else {
-                break;
-            };
-            let Some(meta) = self.entries.get(&bid) else {
-                continue;
-            };
-            if meta.segment != Segment::Protected {
-                continue;
-            }
-            if meta.pinned || !can_evict(bid) {
-                prot_requeue.push(bid);
-                continue;
-            }
-            match prot_best {
-                None => prot_best = Some((bid, meta.freq, meta.last_tick)),
-                Some((prev_bid, prev_freq, prev_tick)) => {
-                    if (meta.freq, meta.last_tick) < (prev_freq, prev_tick) {
-                        prot_requeue.push(prev_bid);
-                        prot_best = Some((bid, meta.freq, meta.last_tick));
-                    } else {
-                        prot_requeue.push(bid);
+        // 2 & 3. 未锁定热点区时，退而求其次从 Protected 头部选择最冷块
+        if !lock_protected {
+            let max_prot_scan = self.protected.len().min(64);
+            let mut prot_best: Option<(u64, u16, u64)> = None;
+            let mut prot_requeue = Vec::new();
+            for _ in 0..max_prot_scan {
+                let Some(bid) = self.protected.pop_front() else {
+                    break;
+                };
+                let Some(meta) = self.entries.get(&bid) else {
+                    continue;
+                };
+                if meta.segment != Segment::Protected {
+                    continue;
+                }
+                if meta.pinned || !can_evict(bid) {
+                    prot_requeue.push(bid);
+                    continue;
+                }
+                match prot_best {
+                    None => prot_best = Some((bid, meta.freq, meta.last_tick)),
+                    Some((prev_bid, prev_freq, prev_tick)) => {
+                        if (meta.freq, meta.last_tick) < (prev_freq, prev_tick) {
+                            prot_requeue.push(prev_bid);
+                            prot_best = Some((bid, meta.freq, meta.last_tick));
+                        } else {
+                            prot_requeue.push(bid);
+                        }
                     }
                 }
             }
-        }
-        for bid in prot_requeue {
-            self.protected.push_back(bid);
-        }
-        if let Some((victim, _, _)) = prot_best {
-            if let Some(meta) = self.entries.remove(&victim) {
-                if meta.segment == Segment::Protected {
-                    self.protected_count = self.protected_count.saturating_sub(1);
-                }
+            for bid in prot_requeue {
+                self.protected.push_back(bid);
             }
-            return Some(victim);
+            if let Some((victim, _, _)) = prot_best {
+                if let Some(meta) = self.entries.remove(&victim) {
+                    if meta.segment == Segment::Protected {
+                        self.protected_count = self.protected_count.saturating_sub(1);
+                    }
+                }
+                return Some(victim);
+            }
         }
 
         // 4. 全表兜底扫描（处理队列稀疏情况）
@@ -282,12 +279,24 @@ impl AdaptiveLruLfu {
     fn compact_queues_if_needed(&mut self) {
         let limit = self.capacity.max(64) * 4;
         if self.probation.len() > limit {
-            self.probation
-                .retain(|bid| matches!(self.entries.get(bid), Some(m) if m.segment == Segment::Probation));
+            Self::dedup_queue(&mut self.probation, &self.entries, Segment::Probation);
         }
         if self.protected.len() > limit {
-            self.protected
-                .retain(|bid| matches!(self.entries.get(bid), Some(m) if m.segment == Segment::Protected));
+            Self::dedup_queue(&mut self.protected, &self.entries, Segment::Protected);
         }
+    }
+
+    /// 从后往前去重，仅保留每个块在其所属分段中的最新一条记录，防止热读队列无限膨胀
+    fn dedup_queue(queue: &mut VecDeque<u64>, entries: &HashMap<u64, MetaEntry>, seg: Segment) {
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut kept = Vec::with_capacity(entries.len());
+        for &bid in queue.iter().rev() {
+            if matches!(entries.get(&bid), Some(m) if m.segment == seg) && seen.insert(bid) {
+                kept.push(bid);
+            }
+        }
+        kept.reverse();
+        queue.clear();
+        queue.extend(kept);
     }
 }

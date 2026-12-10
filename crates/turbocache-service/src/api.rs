@@ -22,10 +22,7 @@ pub fn init_auth_token(data_dir: &Path) -> String {
     }
     let _ = std::fs::create_dir_all(data_dir);
     let token_path = data_dir.join("service.token");
-    if let Ok(mut f) = std::fs::File::create(&token_path) {
-        let _ = f.write_all(hex.as_bytes());
-        let _ = f.sync_all();
-    }
+    let _ = turbocache_core::l2::replace_cache_metadata(&token_path, hex.as_bytes());
     hex
 }
 
@@ -94,6 +91,49 @@ struct WorkloadReq {
     ops: Option<usize>,
 }
 
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Option<String>, u16> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_len + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).map_err(|_| 400u16)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_len {
+        return Err(431);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn send_json_response(stream: &mut TcpStream, status_code: u16, response_json: serde_json::Value) {
+    let payload = response_json.to_string();
+    let status_text = match status_code {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    let http_resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status_code,
+        status_text,
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(http_resp.as_bytes());
+    let _ = stream.flush();
+}
+
 pub fn handle_connection(
     mut stream: TcpStream,
     state: Arc<AppState>,
@@ -105,10 +145,14 @@ pub fn handle_connection(
         Err(_) => return,
     });
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(code) => {
+            send_json_response(&mut stream, code, json!({ "error": "请求行过长或格式无效" }));
+            return;
+        }
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         return;
@@ -117,33 +161,60 @@ pub fn handle_connection(
     let raw_path = parts[1];
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-    let mut content_length = 0usize;
+    let mut content_length: usize = 0;
     let mut provided_token: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(code) => {
+                send_json_response(&mut stream, code, json!({ "error": "请求头过长" }));
+                return;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            send_json_response(&mut stream, 431, json!({ "error": "请求头数量超限" }));
+            return;
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("Content-Length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            if k.eq_ignore_ascii_case("Transfer-Encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    send_json_response(&mut stream, 501, json!({ "error": "不支持 chunked 传输编码" }));
+                    return;
+                }
+            } else if k.eq_ignore_ascii_case("Content-Length") {
+                match v.trim().parse::<usize>() {
+                    Ok(len) if len <= MAX_BODY_BYTES => content_length = len,
+                    Ok(_) => {
+                        send_json_response(&mut stream, 413, json!({ "error": "请求体超过 4 MiB 上限" }));
+                        return;
+                    }
+                    Err(_) => {
+                        send_json_response(&mut stream, 400, json!({ "error": "无效的 Content-Length" }));
+                        return;
+                    }
+                }
             } else if k.eq_ignore_ascii_case("X-TurboCache-Token") {
                 provided_token = Some(v.trim().to_string());
             }
         }
     }
 
-    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
-    if !body.is_empty() {
-        let _ = reader.read_exact(&mut body);
+    let mut body = vec![0u8; content_length];
+    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
+        send_json_response(&mut stream, 400, json!({ "error": "请求体读取不完整或超时" }));
+        return;
     }
     let body_str = String::from_utf8_lossy(&body);
 
     // 仅 /api/health 免鉴权供启动器探测端口；其余所有控制与查询接口均强制校验本地随机令牌（禁止未授权调用与浏览器跨域访问）
+    let mut trigger_shutdown = false;
     let (status_code, response_json) = if !(method == "GET" && path == "/api/health")
         && !provided_token
             .as_deref()
@@ -154,27 +225,13 @@ pub fn handle_connection(
             json!({ "error": "未授权访问：缺少或无效的 X-TurboCache-Token 本地控制令牌" }),
         )
     } else {
-        route(method, path, &body_str, &state, &shutdown_flag)
+        route(method, path, &body_str, &state, &mut trigger_shutdown)
     };
-    let payload = response_json.to_string();
-    let status_text = match status_code {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        _ => "Internal Server Error",
-    };
-
-    // 严格移除 Access-Control-Allow-Origin: *，阻断任意网页对本地 127.0.0.1 控制端口的跨站访问
-    let http_resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status_code,
-        status_text,
-        payload.len(),
-        payload
-    );
-    let _ = stream.write_all(http_resp.as_bytes());
+    send_json_response(&mut stream, status_code, response_json);
+    if trigger_shutdown {
+        // 先确保响应发出，再用 Release 语义通知主循环进入退出流程
+        shutdown_flag.store(true, Ordering::Release);
+    }
 }
 
 fn route(
@@ -182,7 +239,7 @@ fn route(
     path: &str,
     body: &str,
     state: &Arc<AppState>,
-    shutdown_flag: &Arc<AtomicBool>,
+    trigger_shutdown: &mut bool,
 ) -> (u16, serde_json::Value) {
     // 1. 健康检查与系统信息
     if method == "GET" && path == "/api/health" {
@@ -293,12 +350,15 @@ fn route(
             Err(e) => (400, json!({ "error": format!("无效参数: {}", e) })),
         };
     }
-    if method == "DELETE" && path.starts_with("/api/l2/") {
-        let id = path.trim_start_matches("/api/l2/");
-        return match state.delete_l2_storage(id) {
-            Ok(()) => (200, json!({ "ok": true })),
-            Err(e) => (400, json!({ "error": e })),
-        };
+    if method == "DELETE" {
+        if let Some(id) = path.strip_prefix("/api/l2/") {
+            if !id.is_empty() && !id.contains('/') {
+                return match state.delete_l2_storage(id) {
+                    Ok(()) => (200, json!({ "ok": true })),
+                    Err(e) => (400, json!({ "error": e })),
+                };
+            }
+        }
     }
     if let Some(rest) = path.strip_prefix("/api/l2/") {
         let segs: Vec<&str> = rest.split('/').collect();
@@ -379,10 +439,10 @@ fn route(
     if method == "POST" && path == "/api/shutdown-without-flush" {
         return match state.prepare_exit_without_source_flush() {
             Ok(()) => {
-                shutdown_flag.store(true, Ordering::Relaxed);
+                *trigger_shutdown = true;
                 (200, json!({ "ok": true, "skip_source_flush": true }))
             }
-            Err(error) => (500, json!({ "error": error })),
+            Err(error) => (409, json!({ "error": error })),
         };
     }
     if method == "POST" && path == "/api/shutdown" {
@@ -392,7 +452,7 @@ fn route(
         if !ending_session && !state.can_shutdown_with_offline_devices() {
             return (409, json!({ "error": "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务" }));
         }
-        shutdown_flag.store(true, Ordering::Relaxed);
+        *trigger_shutdown = true;
         return (200, json!({ "ok": true, "message": "已收到退出指令，正在安全刷盘并卸载加速盘" }));
     }
 
@@ -483,7 +543,10 @@ fn route(
             },
             ("DELETE", None) => match state.delete_task(id) {
                 Ok(()) => return (200, json!({ "ok": true })),
-                Err(e) => return (404, json!({ "error": e })),
+                Err(e) => {
+                    let code = if e.contains("不存在") { 404 } else { 409 };
+                    return (code, json!({ "error": e }));
+                }
             },
             ("PUT", None) => {
                 let Ok(new_cfg) = serde_json::from_str::<CacheTaskConfig>(body) else {

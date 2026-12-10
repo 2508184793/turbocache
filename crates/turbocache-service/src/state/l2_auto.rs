@@ -43,10 +43,9 @@ impl AppState {
                         continue;
                     }
                     let stats = task.engine.metrics_snapshot();
-                    let inactive = task.device_offline || task.safely_detached;
-                    if !inactive && stats.l2_capacity_bytes == 0 {
-                        continue;
-                    }
+                    let inactive = task.device_offline
+                        || task.safely_detached
+                        || stats.l2_capacity_bytes == 0;
                     let (last_written, recently_changed) = previous.get(id).copied().unwrap_or_default();
                     let changed = stats.l2_written_bytes > last_written;
                     samples.insert(id.clone(), (stats.l2_written_bytes, changed));
@@ -120,7 +119,7 @@ impl AppState {
             if amount == 0 {
                 continue;
             }
-            let headroom = (unused >= reclaim).then_some(reserve_mb);
+            let headroom = (unused > reclaim).then_some(reserve_mb);
             match donor.engine.try_resize_shared_l2(donor.size_mb - amount, headroom) {
                 Ok(()) => {
                     // Persist each shrink before growing another file. A crash here

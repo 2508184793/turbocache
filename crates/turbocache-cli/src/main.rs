@@ -30,14 +30,16 @@ fn main() {
                 cmd_task_action(&args[1], cmd)
             }
         }
-        "workload" => {
+        "workload" => (|| -> Result<(), String> {
             if args.len() < 2 {
-                Err("用法: turbocache workload <task_id> [ops]".into())
-            } else {
-                let ops: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(800);
-                cmd_workload(&args[1], ops)
+                return Err("用法: turbocache workload <task_id> [ops]".into());
             }
-        }
+            let ops: usize = match args.get(2) {
+                Some(s) => s.parse().map_err(|_| format!("无效的操作次数参数: {s}"))?,
+                None => 800,
+            };
+            cmd_workload(&args[1], ops)
+        })(),
         "del" => {
             if args.len() < 2 {
                 Err("用法: turbocache del <task_id>".into())
@@ -45,11 +47,17 @@ fn main() {
                 cmd_delete(&args[1])
             }
         }
-        "bench" => {
-            let latency: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(250);
-            let size_mb: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(16);
+        "bench" => (|| -> Result<(), String> {
+            let latency: u64 = match args.get(1) {
+                Some(s) => s.parse().map_err(|_| format!("无效的延迟参数: {s}"))?,
+                None => 250,
+            };
+            let size_mb: u64 = match args.get(2) {
+                Some(s) => s.parse().map_err(|_| format!("无效的测试大小参数: {s}"))?,
+                None => 16,
+            };
             cmd_bench(latency, size_mb)
-        }
+        })(),
         "shutdown" => cmd_shutdown(),
         _ => Err(format!("未知命令: {}（输入 turbocache --help 查看帮助）", cmd)),
     };
@@ -94,9 +102,18 @@ fn load_service_token() -> String {
 }
 
 fn http_json(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
+    http_json_with_timeout(method, path, body, Some(Duration::from_secs(60)))
+}
+
+fn http_json_with_timeout(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    read_timeout: Option<Duration>,
+) -> Result<Value, String> {
     let mut stream = TcpStream::connect(DEFAULT_ADDR)
         .map_err(|_| format!("无法连接 TurboCache 后台服务 ({})，请先启动 turbocache-service.exe", DEFAULT_ADDR))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(read_timeout);
 
     let token = load_service_token();
     let payload = body.unwrap_or("");
@@ -184,8 +201,23 @@ fn cmd_ls() -> Result<(), String> {
         for t in tasks {
             let cfg = &t["config"];
             let m = &t["metrics"];
+            let dirty_bytes = m["l1_dirty_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(m["l2_dirty_bytes"].as_u64().unwrap_or(0));
+            let state_label = if t["disconnect_failed"].as_bool().unwrap_or(false) {
+                "断开失败"
+            } else if t["device_offline"].as_bool().unwrap_or(false) {
+                "原盘离线"
+            } else if t["safely_detached"].as_bool().unwrap_or(false) {
+                "已断开"
+            } else if m["paused"].as_bool().unwrap_or(false) {
+                "已暂停"
+            } else {
+                "运行中"
+            };
             println!(
-                "[{}] {} | 策略: {} | L1: {}MB | L2: {}MB | 命中率: {:.2}% | 脏数据: {} | 状态: {}",
+                "[{}] {} | 策略: {} | L1: {}MiB | L2: {}MiB | 命中率: {:.2}% | 脏数据: {} | 状态: {}",
                 cfg["id"].as_str().unwrap_or(""),
                 cfg["name"].as_str().unwrap_or(""),
                 cfg["strategy"].as_str().unwrap_or(""),
@@ -196,8 +228,8 @@ fn cmd_ls() -> Result<(), String> {
                     0
                 },
                 m["cache_hit_rate_percent"].as_f64().unwrap_or(0.0),
-                fmt_mb(m["l1_dirty_bytes"].as_u64().unwrap_or(0)),
-                if m["paused"].as_bool().unwrap_or(false) { "已暂停" } else { "运行中" }
+                fmt_mb(dirty_bytes),
+                state_label
             );
         }
     }
@@ -248,9 +280,11 @@ fn cmd_status(id: &str) -> Result<(), String> {
         fmt_mb(m["l1_dirty_bytes"].as_u64().unwrap_or(0)),
         m["l1_dirty_blocks"].as_u64().unwrap_or(0)
     );
-    println!("L2 使用 / 总量 : {} / {} (待收集队列: {} 块)",
+    println!("L2 使用 / 总量 : {} / {} (脏数据: {}, {} 块 | 待收集队列: {} 块)",
         fmt_mb(m["l2_used_bytes"].as_u64().unwrap_or(0)),
         fmt_mb(m["l2_capacity_bytes"].as_u64().unwrap_or(0)),
+        fmt_mb(m["l2_dirty_bytes"].as_u64().unwrap_or(0)),
+        m["l2_dirty_blocks"].as_u64().unwrap_or(0),
         m["l2_pending_gather_blocks"].as_u64().unwrap_or(0)
     );
     println!("开机预取块数   : {} | TRIM 回收块数: {}",
@@ -261,33 +295,42 @@ fn cmd_status(id: &str) -> Result<(), String> {
 }
 
 fn cmd_task_action(id: &str, action: &str) -> Result<(), String> {
-    let v = http_json("POST", &format!("/api/tasks/{}/{}", id, action), None)?;
+    let timeout = if matches!(action, "flush" | "pause" | "clear") {
+        None
+    } else {
+        Some(Duration::from_secs(60))
+    };
+    let v = http_json_with_timeout("POST", &format!("/api/tasks/{}/{}", id, action), None, timeout)?;
     println!("执行 {} 成功: {}", action, v);
     Ok(())
 }
 
 fn cmd_workload(id: &str, ops: usize) -> Result<(), String> {
     let body = json!({ "ops": ops }).to_string();
-    let v = http_json("POST", &format!("/api/tasks/{}/workload", id), Some(&body))?;
+    let v = http_json_with_timeout("POST", &format!("/api/tasks/{}/workload", id), Some(&body), None)?;
+    let dirty_bytes = v["l1_dirty_bytes"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(v["l2_dirty_bytes"].as_u64().unwrap_or(0));
     println!(
         "负载完成 ({} ops) -> 命中率: {:.2}% | 脏数据: {} | 写入削减: {:.2}%",
         ops,
         v["cache_hit_rate_percent"].as_f64().unwrap_or(0.0),
-        fmt_mb(v["l1_dirty_bytes"].as_u64().unwrap_or(0)),
+        fmt_mb(dirty_bytes),
         v["write_reduction_percent"].as_f64().unwrap_or(0.0)
     );
     Ok(())
 }
 
 fn cmd_delete(id: &str) -> Result<(), String> {
-    http_json("DELETE", &format!("/api/tasks/{}", id), None)?;
+    http_json_with_timeout("DELETE", &format!("/api/tasks/{}", id), None, None)?;
     println!("已安全刷盘并删除任务: {}", id);
     Ok(())
 }
 
 fn cmd_bench(latency_us: u64, size_mb: u64) -> Result<(), String> {
     println!(
-        "正在执行读写加速对比压测 (模拟 HDD 延迟: {} us, 测试规模: {} MB)...",
+        "正在执行读写加速对比压测 (附加后端延迟: {} us, 测试规模: {} MiB)...",
         latency_us, size_mb
     );
     let body = json!({
@@ -296,7 +339,7 @@ fn cmd_bench(latency_us: u64, size_mb: u64) -> Result<(), String> {
         "block_size_kb": 16
     })
     .to_string();
-    let v = http_json("POST", "/api/benchmark", Some(&body))?;
+    let v = http_json_with_timeout("POST", "/api/benchmark", Some(&body), None)?;
     println!("\n{:<30} {:>14} {:>14} {:>10}", "测试项目", "未加速直通", "TurboCache加速", "加速倍率");
     println!("{}", "-".repeat(74));
     if let Some(arr) = v["results"].as_array() {
@@ -322,7 +365,7 @@ fn cmd_bench(latency_us: u64, size_mb: u64) -> Result<(), String> {
 }
 
 fn cmd_shutdown() -> Result<(), String> {
-    let v = http_json("POST", "/api/shutdown", None)?;
+    let v = http_json_with_timeout("POST", "/api/shutdown", None, None)?;
     println!("{}", v["message"].as_str().unwrap_or("OK"));
     Ok(())
 }

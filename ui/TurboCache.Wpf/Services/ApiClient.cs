@@ -3,20 +3,34 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using TurboCache.Wpf.Models;
 
 namespace TurboCache.Wpf.Services
 {
+    public class ApiException : Exception
+    {
+        public HttpStatusCode StatusCode { get; }
+
+        public ApiException(HttpStatusCode statusCode, string message) : base(message)
+        {
+            StatusCode = statusCode;
+        }
+    }
+
     public class ApiClient
     {
         private readonly HttpClient _http;
         private readonly HttpClient _longHttp;
+        private readonly HttpClient _infiniteHttp;
         private readonly JavaScriptSerializer _json;
         private string _cachedToken;
         public string BaseUrl { get; }
@@ -26,6 +40,7 @@ namespace TurboCache.Wpf.Services
             BaseUrl = baseUrl.TrimEnd('/');
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
             _longHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(180) };
+            _infiniteHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         }
 
@@ -65,15 +80,33 @@ namespace TurboCache.Wpf.Services
 
         public async Task<bool> CheckHealthAsync()
         {
+            var health = await GetHealthVersionAsync().ConfigureAwait(false);
+            return health.ok;
+        }
+
+        private async Task<(bool ok, string version)> GetHealthVersionAsync()
+        {
             try
             {
-                var resp = await _http.GetAsync($"{BaseUrl}/api/health");
-                return resp.IsSuccessStatusCode;
+                using (var resp = await _http.GetAsync($"{BaseUrl}/api/health").ConfigureAwait(false))
+                {
+                    if (!resp.IsSuccessStatusCode) return (false, null);
+                    var raw = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var dict = _json.Deserialize<Dictionary<string, object>>(raw);
+                    string ver = dict != null && dict.TryGetValue("version", out var v) ? v?.ToString() : null;
+                    return (true, ver);
+                }
             }
             catch
             {
-                return false;
+                return (false, null);
             }
+        }
+
+        private static string CurrentAppVersion()
+        {
+            var v = Assembly.GetExecutingAssembly().GetName().Version;
+            return v != null ? $"{v.Major}.{v.Minor}.{v.Build}" : null;
         }
 
         public static bool IsCurrentProcessAdmin()
@@ -96,26 +129,25 @@ namespace TurboCache.Wpf.Services
         /// </summary>
         public async Task<bool> EnsureServiceRunningAsync()
         {
-            if (await CheckHealthAsync())
+            var health = await GetHealthVersionAsync().ConfigureAwait(false);
+            if (health.ok)
             {
-                // 若当前 UI 已提权为管理员，但后台仍是旧的普通权限服务，则平滑重启后台服务以继承管理员权限
-                if (IsCurrentProcessAdmin())
+                bool needRestart = false;
+                var expectedVer = CurrentAppVersion();
+                if (!string.IsNullOrWhiteSpace(expectedVer)
+                    && !string.IsNullOrWhiteSpace(health.version)
+                    && !string.Equals(expectedVer, health.version, StringComparison.OrdinalIgnoreCase))
+                {
+                    needRestart = true;
+                }
+                else if (IsCurrentProcessAdmin())
                 {
                     try
                     {
-                        var info = await GetSystemInfoAsync();
+                        var info = await GetSystemInfoAsync().ConfigureAwait(false);
                         if (info != null && !info.is_admin)
                         {
-                            await ShutdownServiceAsync();
-                            for (int i = 0; i < 20; i++)
-                            {
-                                await Task.Delay(120);
-                                if (!await CheckHealthAsync()) break;
-                            }
-                        }
-                        else
-                        {
-                            return true;
+                            needRestart = true;
                         }
                     }
                     catch
@@ -123,7 +155,27 @@ namespace TurboCache.Wpf.Services
                         return true;
                     }
                 }
-                else
+
+                if (!needRestart)
+                {
+                    return true;
+                }
+
+                // 尝试平滑关闭旧权限/旧版本后台服务；若因离线脏数据被 409 拦截则保持现状以防数据丢失
+                try
+                {
+                    await ShutdownServiceAsync().ConfigureAwait(false);
+                    for (int i = 0; i < 30; i++)
+                    {
+                        await Task.Delay(150).ConfigureAwait(false);
+                        if (!await CheckHealthAsync().ConfigureAwait(false)) break;
+                    }
+                    if (await CheckHealthAsync().ConfigureAwait(false))
+                    {
+                        return true;
+                    }
+                }
+                catch
                 {
                     return true;
                 }
@@ -138,7 +190,7 @@ namespace TurboCache.Wpf.Services
             // 1. 尝试从单文件 EXE 内嵌资源释放最新引擎
             try
             {
-                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                var asm = Assembly.GetExecutingAssembly();
                 using (var stream = asm.GetManifestResourceStream("turbocache-service.exe"))
                 {
                     if (stream != null)
@@ -183,17 +235,25 @@ namespace TurboCache.Wpf.Services
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo
+                        using (var proc = Process.Start(new ProcessStartInfo
                         {
                             FileName = path,
                             UseShellExecute = false,
                             CreateNoWindow = true,
                             WorkingDirectory = Path.GetDirectoryName(path)
-                        });
-                        for (int i = 0; i < 20; i++)
+                        }))
                         {
-                            await Task.Delay(150);
-                            if (await CheckHealthAsync()) return true;
+                            // 若进程仍在运行（如正在恢复大型 L2 索引），等待其完成就绪，避免重复拉起多个服务实例
+                            for (int i = 0; i < 60; i++)
+                            {
+                                await Task.Delay(150).ConfigureAwait(false);
+                                if (await CheckHealthAsync().ConfigureAwait(false)) return true;
+                                if (proc != null && proc.HasExited) break;
+                            }
+                            if (proc != null && !proc.HasExited)
+                            {
+                                return await CheckHealthAsync().ConfigureAwait(false);
+                            }
                         }
                     }
                     catch
@@ -207,62 +267,54 @@ namespace TurboCache.Wpf.Services
 
         public async Task<SystemInfo> GetSystemInfoAsync()
         {
-            var raw = await GetRawAsync("/api/system");
+            var raw = await GetRawAsync("/api/system").ConfigureAwait(false);
             return _json.Deserialize<SystemInfo>(raw);
         }
 
         public async Task<TaskListResponse> GetTasksAsync()
         {
-            var raw = await GetRawAsync("/api/tasks");
+            var raw = await GetRawAsync("/api/tasks").ConfigureAwait(false);
             return _json.Deserialize<TaskListResponse>(raw) ?? new TaskListResponse();
         }
 
         public async Task<TaskSummary> CreateTaskAsync(CacheTaskConfig cfg)
         {
-            var raw = await SendJsonAsync(HttpMethod.Post, "/api/tasks", cfg);
+            var raw = await SendJsonAsync(HttpMethod.Post, "/api/tasks", cfg, _infiniteHttp).ConfigureAwait(false);
             return _json.Deserialize<TaskSummary>(raw);
         }
 
         public async Task UpdateTaskAsync(string taskId, CacheTaskConfig cfg)
         {
-            await SendJsonAsync(HttpMethod.Put, $"/api/tasks/{taskId}", cfg);
+            await SendJsonAsync(HttpMethod.Put, $"/api/tasks/{taskId}", cfg, _infiniteHttp).ConfigureAwait(false);
         }
 
         public async Task DeleteTaskAsync(string taskId)
         {
-            await SendJsonAsync(HttpMethod.Delete, $"/api/tasks/{taskId}", null);
+            await SendJsonAsync(HttpMethod.Delete, $"/api/tasks/{taskId}", null, _infiniteHttp).ConfigureAwait(false);
         }
 
         public async Task TaskActionAsync(string taskId, string action, object body = null)
         {
-            if (action == "pause" || action == "resume")
-            {
-                using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
-                    await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", body, client);
-            }
-            else
-            {
-                await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", body);
-            }
+            var client = (action == "pause" || action == "resume" || action == "flush" || action == "clear")
+                ? _infiniteHttp
+                : _http;
+            await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/{action}", body, client).ConfigureAwait(false);
         }
 
         public async Task<TaskSummary> EjectTaskAsync(string taskId)
         {
-            using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
-            {
-                var raw = await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/eject", null, client);
-                return _json.Deserialize<TaskSummary>(raw);
-            }
+            var raw = await SendJsonAsync(HttpMethod.Post, $"/api/tasks/{taskId}/eject", null, _infiniteHttp).ConfigureAwait(false);
+            return _json.Deserialize<TaskSummary>(raw);
         }
 
         public async Task CheckDevicesAsync()
         {
-            await SendJsonAsync(HttpMethod.Post, "/api/device-check", null);
+            await SendJsonAsync(HttpMethod.Post, "/api/device-check", null).ConfigureAwait(false);
         }
 
         public async Task<List<L2StorageVolume>> GetL2StoragesAsync()
         {
-            var raw = await GetRawAsync("/api/l2");
+            var raw = await GetRawAsync("/api/l2").ConfigureAwait(false);
             var wrap = _json.Deserialize<L2ListResponse>(raw);
             return wrap?.storages ?? new List<L2StorageVolume>();
         }
@@ -275,13 +327,13 @@ namespace TurboCache.Wpf.Services
                 path,
                 size_mb = sizeMb,
                 shared
-            });
+            }, _longHttp).ConfigureAwait(false);
             return _json.Deserialize<L2StorageVolume>(raw);
         }
 
         public async Task DeleteL2StorageAsync(string id)
         {
-            await SendJsonAsync(HttpMethod.Delete, $"/api/l2/{id}", null);
+            await SendJsonAsync(HttpMethod.Delete, $"/api/l2/{id}", null).ConfigureAwait(false);
         }
 
         public async Task<L2StorageVolume> UpdateL2StorageAsync(string id, string name, long sizeMb)
@@ -290,57 +342,60 @@ namespace TurboCache.Wpf.Services
             {
                 name,
                 size_mb = sizeMb
-            });
+            }, _infiniteHttp).ConfigureAwait(false);
             return _json.Deserialize<L2StorageVolume>(raw);
         }
 
         public async Task ClearL2StorageAsync(string id)
         {
-            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/clear", null);
+            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/clear", null, _infiniteHttp).ConfigureAwait(false);
         }
 
         public async Task UnbindL2StorageAsync(string id)
         {
-            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/unbind", null);
+            await SendJsonAsync(HttpMethod.Post, $"/api/l2/{id}/unbind", null, _infiniteHttp).ConfigureAwait(false);
         }
 
-        public async Task<DirtySummary> GetDirtySummaryAsync()
+        public async Task<DirtySummary> GetDirtySummaryAsync(bool throwOnError = false)
         {
             try
             {
-                var raw = await GetRawAsync("/api/dirty-summary");
+                var raw = await GetRawAsync("/api/dirty-summary").ConfigureAwait(false);
                 return _json.Deserialize<DirtySummary>(raw) ?? new DirtySummary();
             }
             catch
             {
+                if (throwOnError) throw;
                 return new DirtySummary();
             }
         }
 
         public async Task FlushAllAsync(bool sleepOnly = false)
         {
-            var json = _json.Serialize(new { sleep_only = sleepOnly });
-            var resp = await _longHttp.SendAsync(CreateRequest(HttpMethod.Post, "/api/flush-all", json));
-            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
-            {
-                resp = await _longHttp.SendAsync(CreateRequest(HttpMethod.Post, "/api/flush-all", json, forceReloadToken: true));
-            }
-            var text = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode)
-            {
-                throw new Exception(ExtractError(text));
-            }
+            var client = sleepOnly ? _http : _infiniteHttp;
+            await SendJsonAsync(HttpMethod.Post, "/api/flush-all", new { sleep_only = sleepOnly }, client).ConfigureAwait(false);
         }
 
         public async Task ShutdownServiceAsync()
         {
             try
             {
-                await SendJsonAsync(HttpMethod.Post, "/api/shutdown", null);
+                await SendJsonAsync(HttpMethod.Post, "/api/shutdown", null, _longHttp).ConfigureAwait(false);
             }
-            catch
+            catch (ApiException)
             {
-                // 忽略已退出情况
+                // 服务端显式返回 HTTP 409 / 5xx 拒绝退出（如离线任务仍有脏数据）必须上抛，不能静默吞掉
+                throw;
+            }
+            catch (HttpRequestException)
+            {
+                // 服务可能已先退出关闭连接，视为已退出
+            }
+            catch (IOException)
+            {
+            }
+            catch (TaskCanceledException)
+            {
             }
         }
 
@@ -349,7 +404,7 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Post, "/api/shutdown-without-flush", null, _longHttp,
                 notFoundMessage: "TurboCache 仍连接到旧后台，该版本不支持不刷盘退出。\n\n"
                     + "请在任务管理器的「详细信息」中结束 turbocache-service.exe，再打开新版 TurboCache。"
-                    + "结束进程可能丢失尚未写回的数据。");
+                    + "结束进程可能丢失尚未写回的数据。").ConfigureAwait(false);
         }
 
         public async Task<BenchmarkReport> RunTaskBenchmarkAsync(
@@ -359,61 +414,90 @@ namespace TurboCache.Wpf.Services
             string suite = "full",
             long? multiFileCount = null,
             int? multiFileKb = null,
-            bool multiFileRandom = false)
+            bool multiFileRandom = false,
+            CancellationToken cancellationToken = default)
         {
             var path = $"/api/tasks/{Uri.EscapeDataString(taskId)}/benchmark";
-            using (var client = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan })
-            {
-                var raw = await SendJsonAsync(
-                    HttpMethod.Post,
-                    path,
-                    new
-                    {
-                        data_size_mb = sizeMb,
-                        volume_letter = volumeLetter,
-                        suite = suite,
-                        multi_file_count = multiFileCount,
-                        multi_file_kb = multiFileKb,
-                        multi_file_random = multiFileRandom,
-                    },
-                    client);
-                return _json.Deserialize<BenchmarkReport>(raw);
-            }
+            var raw = await SendJsonAsync(
+                HttpMethod.Post,
+                path,
+                new
+                {
+                    data_size_mb = sizeMb,
+                    volume_letter = volumeLetter,
+                    suite = suite,
+                    multi_file_count = multiFileCount,
+                    multi_file_kb = multiFileKb,
+                    multi_file_random = multiFileRandom,
+                },
+                _infiniteHttp,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return _json.Deserialize<BenchmarkReport>(raw);
         }
 
         private async Task<string> GetRawAsync(string path)
         {
-            var resp = await _http.SendAsync(CreateRequest(HttpMethod.Get, path));
-            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            HttpResponseMessage resp = null;
+            try
             {
-                resp = await _http.SendAsync(CreateRequest(HttpMethod.Get, path, forceReloadToken: true));
+                using (var req = CreateRequest(HttpMethod.Get, path))
+                {
+                    resp = await _http.SendAsync(req).ConfigureAwait(false);
+                }
+                if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    resp.Dispose();
+                    using (var req = CreateRequest(HttpMethod.Get, path, forceReloadToken: true))
+                    {
+                        resp = await _http.SendAsync(req).ConfigureAwait(false);
+                    }
+                }
+                var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    throw new ApiException(resp.StatusCode, ExtractError(text));
+                }
+                return text;
             }
-            var text = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode)
+            finally
             {
-                throw new Exception(ExtractError(text));
+                resp?.Dispose();
             }
-            return text;
         }
 
         private async Task<string> SendJsonAsync(HttpMethod method, string path, object body,
-            HttpClient client = null, string notFoundMessage = null)
+            HttpClient client = null, string notFoundMessage = null, CancellationToken cancellationToken = default)
         {
             client = client ?? _http;
             var json = body != null ? _json.Serialize(body) : null;
-            var resp = await client.SendAsync(CreateRequest(method, path, json));
-            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            HttpResponseMessage resp = null;
+            try
             {
-                resp = await client.SendAsync(CreateRequest(method, path, json, forceReloadToken: true));
+                using (var req = CreateRequest(method, path, json))
+                {
+                    resp = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+                }
+                if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    resp.Dispose();
+                    using (var req = CreateRequest(method, path, json, forceReloadToken: true))
+                    {
+                        resp = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    if (resp.StatusCode == HttpStatusCode.NotFound && notFoundMessage != null)
+                        throw new InvalidOperationException(notFoundMessage);
+                    throw new ApiException(resp.StatusCode, ExtractError(text));
+                }
+                return text;
             }
-            var text = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode)
+            finally
             {
-                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound && notFoundMessage != null)
-                    throw new InvalidOperationException(notFoundMessage);
-                throw new Exception(ExtractError(text));
+                resp?.Dispose();
             }
-            return text;
         }
 
         private string ExtractError(string raw)

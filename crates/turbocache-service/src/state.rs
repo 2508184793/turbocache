@@ -205,7 +205,10 @@ impl ManagedTask {
             summary.metrics.paused = true;
             summary.native_volume_paused = true;
         }
-        if self.device_offline {
+        if self.device_offline
+            || self.disconnect_failed
+            || (summary.config.l2_enabled && summary.metrics.l2_capacity_bytes == 0)
+        {
             summary.pending_offline_writes = summary.metrics.l1_dirty_bytes != 0
                 || summary.metrics.l2_dirty_bytes != 0
                 || l2_has_pending_log(&summary.config).unwrap_or(true);
@@ -236,8 +239,11 @@ pub struct AppState {
     pub l2_storages: Mutex<Vec<L2StorageVolume>>,
     pub last_cpu_busy: Mutex<f64>,
     config_change: Mutex<()>,
+    #[cfg(windows)]
+    benchmark_lock: Mutex<()>,
     l2_auto_written: Mutex<HashMap<String, (u64, bool)>>,
     skip_source_flush_on_exit: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 struct InactiveVolume;
@@ -273,8 +279,11 @@ impl AppState {
             l2_storages: Mutex::new(Vec::new()),
             last_cpu_busy: Mutex::new(5.0),
             config_change: Mutex::new(()),
+            #[cfg(windows)]
+            benchmark_lock: Mutex::new(()),
             l2_auto_written: Mutex::new(HashMap::new()),
             skip_source_flush_on_exit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         };
         if state.store_path().exists() {
             state.load_from_disk();
@@ -377,8 +386,44 @@ impl AppState {
         });
     }
 
+    fn ensure_not_shutting_down(&self) -> Result<(), String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("服务正在关闭，无法变更配置或执行操作".into());
+        }
+        Ok(())
+    }
+
+    fn task_is_unmounted(task: &ManagedTask) -> bool {
+        let cfg = task.engine.config();
+        let snap = task.engine.metrics_snapshot();
+        let l2_unopened = cfg.l2_enabled && snap.l2_capacity_bytes == 0;
+        if task.device_offline || task.safely_detached || task.disconnect_failed || l2_unopened {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            match &cfg.target {
+                TargetBackendConfig::DirectoryProxy { .. } => task.winfsp_mounts.is_empty(),
+                TargetBackendConfig::WindowsVolume { .. }
+                | TargetBackendConfig::WindowsVolumeGroup { .. } => {
+                    !task.is_winfsp_takeover_active() && !task.is_kernel_native()
+                }
+                TargetBackendConfig::FileImage { .. } => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn default_prefetch_snapshot_path(&self, task_id: &str) -> PathBuf {
+        self.data_dir.join(format!("prefetch_{task_id}.json"))
+    }
+
     pub fn create_task(&self, mut cfg: CacheTaskConfig) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let volumes = match &mut cfg.target {
             TargetBackendConfig::WindowsVolume { volume_letter } => std::slice::from_mut(volume_letter),
             TargetBackendConfig::WindowsVolumeGroup { volume_letters } => volume_letters.as_mut_slice(),
@@ -398,11 +443,11 @@ impl AppState {
                 cfg.id = format!("{base}-{suffix}");
                 suffix += 1;
             }
+        } else if !CacheTaskConfig::is_valid_task_id(&cfg.id) {
+            return Err("任务 ID 仅允许 1~64 位字母、数字、下划线或连字符".into());
         }
-        if cfg.prefetch.snapshot_path.is_none() {
-            cfg.prefetch.snapshot_path =
-                Some(self.data_dir.join(format!("prefetch_{}.json", cfg.id)));
-        }
+        // 强制将预读快照固定在受控 data_dir 下，禁止外部传入任意路径导致路径穿越
+        cfg.prefetch.snapshot_path = Some(self.default_prefetch_snapshot_path(&cfg.id));
         cfg.validate()?;
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
@@ -421,7 +466,21 @@ impl AppState {
 
     fn validate_volume_targets(&self, cfg: &CacheTaskConfig, exclude: Option<&str>) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
+        if cfg.l2_enabled {
+            if let Some(l2_path) = cfg.l2_storage_path.as_deref() {
+                if !l2_path.is_absolute() {
+                    return Err("L2 存储路径必须为绝对路径".into());
+                }
+            }
+        }
         let tasks = self.tasks.lock().unwrap();
+        let all_l2_paths: Vec<PathBuf> = self
+            .l2_storages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
         for volume in cfg.target.volume_letters() {
             let letter = crate::kernel_volume::normalize_letter(volume).ok_or("无效的源盘符")?;
             if !seen.insert(letter) {
@@ -436,11 +495,21 @@ impl AppState {
                 return Err(format!("{letter}: 已配置原盘缓存任务"));
             }
             #[cfg(windows)]
-            crate::volume_takeover::validate_takeover_hard_rules(
-                volume,
-                &self.data_dir,
-                cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
-            )?;
+            {
+                crate::volume_takeover::validate_takeover_hard_rules(
+                    volume,
+                    &self.data_dir,
+                    cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled),
+                )?;
+                // 检查不能接管承载任何已注册 L2 存储（含跨任务共享池）的物理卷，防止 WinFsp 重入死锁
+                for l2_path in &all_l2_paths {
+                    crate::volume_takeover::validate_takeover_hard_rules(
+                        volume,
+                        &self.data_dir,
+                        Some(l2_path.as_path()),
+                    )?;
+                }
+            }
         }
         #[cfg(windows)]
         if let Some(task) = exclude.and_then(|id| tasks.get(id)) {
@@ -461,6 +530,10 @@ impl AppState {
         persist: bool,
         safely_detached: bool,
     ) -> Result<TaskSummary, String> {
+        if !CacheTaskConfig::is_valid_task_id(&cfg.id) {
+            return Err("任务 ID 仅允许 1~64 位字母、数字、下划线或连字符".into());
+        }
+        cfg.prefetch.snapshot_path = Some(self.default_prefetch_snapshot_path(&cfg.id));
         cfg.validate()?;
         if self.tasks.lock().unwrap().contains_key(&cfg.id) {
             return Err(format!("任务 ID {} 已存在", cfg.id));
@@ -481,7 +554,8 @@ impl AppState {
             let letters = cfg.target.volume_letters();
             if let Ok(()) = binding {
                 match start_winfsp_takeover(&self.data_dir, &cfg, letters) {
-                    Ok((engine, mounts, guards, backend_mode)) => {
+                    Ok((engine, mounts, guards, backend_mode, device_alert)) => {
+                        let device_event_seq = u64::from(device_alert.is_some());
                         let task = ManagedTask {
                             engine,
                             history: VecDeque::with_capacity(60),
@@ -492,8 +566,8 @@ impl AppState {
                             device_offline: false,
                             safely_detached: false,
                             disconnect_failed: false,
-                            device_alert: None,
-                            device_event_seq: 0,
+                            device_alert,
+                            device_event_seq,
                             native: None,
                             native_paused: false,
                             winfsp_mounts: mounts,
@@ -722,6 +796,7 @@ impl AppState {
     #[cfg(windows)]
     pub fn reattach_task(&self, id: &str) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let summary = self.reattach_task_locked(id, false)?;
         self.write_store(&self.persisted_store())
             .map_err(|e| format!("加速已恢复，但无法保存连接状态：{e}"))?;
@@ -801,18 +876,22 @@ impl AppState {
             self.validate_volume_targets(&cfg, Some(id))?;
             let letters = cfg.target.volume_letters();
             old_engine.shutdown().map_err(|e| format!("关闭旧缓存失败：{e}"))?;
-            if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
-                for guard in &mut task.volume_takeovers {
-                    guard.mark_detached_keep_journal();
-                }
-                task.volume_takeovers.clear();
-            }
+            let prev_guards = {
+                let mut tasks = self.tasks.lock().unwrap();
+                tasks
+                    .get_mut(id)
+                    .map(|task| std::mem::take(&mut task.volume_takeovers))
+                    .unwrap_or_default()
+            };
 
             let result = start_winfsp_takeover(&self.data_dir, &cfg, letters);
             let mut tasks = self.tasks.lock().unwrap();
             let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
             match result {
-                Ok((new_engine, mounts, guards, mode)) => {
+                Ok((new_engine, mounts, guards, mode, recovery_alert)) => {
+                    for mut guard in prev_guards {
+                        guard.mark_detached_keep_journal();
+                    }
                     let drives: Vec<_> = guards.iter().map(|guard| guard.record().drive_letter.clone()).collect();
                     let drives_label = drives.join("、");
                     task.engine = new_engine;
@@ -826,7 +905,9 @@ impl AppState {
                     task.last_read_bytes = 0;
                     task.last_write_bytes = 0;
                     task.history.clear();
-                    if auto_recovered {
+                    if let Some(alert) = recovery_alert {
+                        task.push_device_alert(alert);
+                    } else if auto_recovered {
                         let msg = if had_dirty_bytes > 0 {
                             format!(
                                 "硬盘 {} 已重新接入，暂存的 {:.1} MB 未落盘数据已全部安全写入并恢复加速！",
@@ -844,6 +925,12 @@ impl AppState {
                     Ok(task.summary())
                 }
                 Err(err) => {
+                    // old_engine 已关闭，切回全新 InactiveVolume 占位引擎并保留旧 guards，避免残留已关闭引擎
+                    task.volume_takeovers = prev_guards;
+                    if let Ok(placeholder) = CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume)) {
+                        task.engine = Arc::new(placeholder);
+                    }
+                    task.device_offline = true;
                     if !auto_recovered {
                         task.backend_mode = format!("{} 原盘待接管：{err}", letters.join("、"));
                     }
@@ -870,20 +957,42 @@ impl AppState {
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("{} (TurboCache)", s))
                 .unwrap_or_else(|| "TurboCache".into());
-            let new_engine = Arc::new(
-                CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>)
-                    .map_err(|e| format!("启动缓存引擎失败: {}", e))?,
-            );
-            let mount_res = crate::winfsp_fs::WinFspMountHandle::mount(
-                safe_source,
-                mp.clone(),
-                label,
-                vfs,
-                Arc::clone(&new_engine),
-                false,
-            );
+            let new_engine = match CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>) {
+                Ok(e) => Arc::new(e),
+                Err(e) => {
+                    if let Ok(placeholder) = CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume)) {
+                        if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
+                            task.engine = Arc::new(placeholder);
+                            task.device_offline = true;
+                        }
+                    }
+                    return Err(format!("启动缓存引擎失败: {}", e));
+                }
+            };
+            let mut recovery_alert = None;
+            let mount_res = new_engine
+                .quarantine_unmapped_l2_writes(&self.data_dir.join("recovery"), |offset| {
+                    vfs.quarantinable_address(offset)
+                })
+                .map_err(|e| format!("无法备份未知源文件的待写数据，原缓存已保留：{e}"))
+                .and_then(|recovered| {
+                    if let Some((count, path)) = recovered {
+                        let message = format!("已另存 {count} 个找不到源文件的 L2 待写块：{}", path.display());
+                        crate::log_util::log_info(&format!("[Recovery] {} {message}", cfg.id));
+                        recovery_alert = Some(message);
+                    }
+                    crate::winfsp_fs::WinFspMountHandle::mount(
+                        safe_source,
+                        mp.clone(),
+                        label,
+                        vfs,
+                        Arc::clone(&new_engine),
+                        false,
+                    )
+                });
             match mount_res {
                 Ok(handle) => {
+                    clear_unc_probe_cache(source_dir);
                     let mut tasks = self.tasks.lock().unwrap();
                     let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
                     task.engine = new_engine;
@@ -897,7 +1006,9 @@ impl AppState {
                     task.last_read_bytes = 0;
                     task.last_write_bytes = 0;
                     task.history.clear();
-                    if auto_recovered {
+                    if let Some(alert) = recovery_alert {
+                        task.push_device_alert(alert);
+                    } else if auto_recovered {
                         let msg = if had_dirty_bytes > 0 {
                             format!(
                                 "目标盘已重新接入，暂存的 {:.1} MB 未落盘数据已全部安全写入并重新挂载 {}！",
@@ -916,6 +1027,12 @@ impl AppState {
                 }
                 Err(err) => {
                     let _ = new_engine.shutdown();
+                    if let Ok(placeholder) = CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume)) {
+                        if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
+                            task.engine = Arc::new(placeholder);
+                            task.device_offline = true;
+                        }
+                    }
                     Err(err)
                 }
             }
@@ -928,6 +1045,7 @@ impl AppState {
     #[cfg(windows)]
     pub fn eject_task(&self, id: &str) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let (cfg, engine, drives_label, is_whole_vol, mut volume_guids) = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
@@ -1121,7 +1239,9 @@ impl AppState {
                                     id: id.clone(),
                                     mount_drive,
                                 });
-                            } else if is_unc_path(&source_dir) {
+                            } else if is_unc_path(&source_dir)
+                                || crate::volume_takeover::is_remote_drive_path(&source_dir)
+                            {
                                 return Some(ActiveProbe::UncDir {
                                     id: id.clone(),
                                     source_dir,
@@ -1336,8 +1456,25 @@ impl AppState {
 
     #[cfg(windows)]
     pub fn restore_orphan_takeovers(&self) -> Vec<String> {
-        let active = self.active_takeover_drives();
-        crate::volume_takeover::restore_orphan_records(&self.data_dir, &active)
+        let _change = self.config_change.lock().unwrap();
+        let protected: Vec<String> = {
+            let tasks = self.tasks.lock().unwrap();
+            tasks
+                .values()
+                .flat_map(|t| {
+                    let mut drives: Vec<String> = t
+                        .volume_takeovers
+                        .iter()
+                        .map(|g| g.record().drive_letter.clone())
+                        .collect();
+                    if t.device_offline {
+                        drives.extend(t.engine.config().target.volume_letters().iter().cloned());
+                    }
+                    drives
+                })
+                .collect()
+        };
+        crate::volume_takeover::restore_orphan_records(&self.data_dir, &protected)
     }
 
     pub fn list_tasks(&self) -> Vec<TaskSummary> {
@@ -1363,20 +1500,35 @@ impl AppState {
         id: &str,
         request: &crate::benchmark::task::TaskBenchmarkRequest,
     ) -> Result<crate::benchmark::task::TaskBenchmarkReport, String> {
-        let _change = self
-            .config_change
+        let _bench = self
+            .benchmark_lock
             .try_lock()
-            .map_err(|_| "任务配置正在变更或已有跑分在运行")?;
+            .map_err(|_| "已有跑分任务正在运行，请等待完成")?;
+        // 仅在短临界区内拍快照，跑分执行期间不阻塞设备巡检、安全断开与退出
         let (source, mount, engine, local_volume) = {
+            let _change = self
+                .config_change
+                .try_lock()
+                .map_err(|_| "任务配置正在变更，请稍后重试")?;
+            self.ensure_not_shutting_down()?;
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or("任务不存在")?;
+            if task.device_offline || task.safely_detached || task.disconnect_failed {
+                return Err("所选任务当前离线或未连接，无法执行跑分".into());
+            }
             let (source, local_volume, drive) = match task.engine.config().target {
                 TargetBackendConfig::DirectoryProxy { source_dir, .. } => {
+                    if task.winfsp_mounts.is_empty() {
+                        return Err("请先挂载所选加速任务".into());
+                    }
                     let (safe_source, local_guid) =
                         crate::volume_takeover::directory_source(&self.data_dir, id, &source_dir)?;
                     (safe_source, local_guid.is_some(), task.mounted_drive.as_deref().ok_or("请先挂载所选加速任务")?)
                 }
                 TargetBackendConfig::WindowsVolume { .. } | TargetBackendConfig::WindowsVolumeGroup { .. } => {
+                    if !task.is_winfsp_takeover_active() {
+                        return Err("原盘接管未完整就绪，无法执行跑分".into());
+                    }
                     let guard = task.volume_takeovers.iter()
                         .find(|guard| request.volume_letter.as_deref().map_or(true, |letter| guard.record().drive_letter.eq_ignore_ascii_case(letter)))
                         .ok_or("当前原盘模式没有可用的直通测试路径")?;
@@ -1403,25 +1555,31 @@ impl AppState {
 
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
-        // 删除前先刷盘校验：若仍有脏数据且目标盘/NAS 刷盘失败，中止删除以保留重试机会，避免数据丢失！
-        let pre_engine = {
+        self.ensure_not_shutting_down()?;
+        // 删除前先刷盘校验：若仍有脏数据或未挂载/离线待写日志，中止删除以保留重试机会，避免数据丢失！
+        let (pre_engine, cfg) = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
             #[cfg(windows)]
             let skip_flush = task.is_kernel_native();
             #[cfg(not(windows))]
             let skip_flush = false;
+            let cfg = task.engine.config();
             let snap = task.engine.metrics_snapshot();
-            if task.device_offline && (snap.l1_dirty_blocks > 0 || snap.l2_dirty_blocks > 0
-                || l2_has_pending_log(&task.engine.config()).map_err(|e| e.to_string())?)
+            let unmounted = Self::task_is_unmounted(task);
+            if unmounted
+                && (snap.l1_dirty_blocks > 0
+                    || snap.l2_dirty_blocks > 0
+                    || l2_has_pending_log(&cfg).map_err(|e| e.to_string())?)
             {
-                return Err("请先插回原盘并完成恢复。离线任务仍有未写入的数据".into());
+                return Err("请先插回原盘并完成恢复。离线或未挂载任务仍有未写入的数据".into());
             }
-            if !skip_flush && (snap.l1_dirty_blocks > 0 || snap.l2_dirty_blocks > 0) {
+            let flush_eng = if !skip_flush && (snap.l1_dirty_blocks > 0 || snap.l2_dirty_blocks > 0) {
                 Some(Arc::clone(&task.engine))
             } else {
                 None
-            }
+            };
+            (flush_eng, cfg)
         };
         if let Some(eng) = pre_engine {
             eng.flush_all().map_err(|e| {
@@ -1429,36 +1587,76 @@ impl AppState {
             })?;
         }
 
-        let mut tasks = self.tasks.lock().unwrap();
-        let Some(mut task) = tasks.remove(id) else {
-            return Err(format!("任务 {} 不存在", id));
+        // 先在任务留在表内的前提下冻结 I/O 并取出挂载/接管句柄（锁外卸载与删缓存，失败时保留任务可重试）
+        #[cfg(windows)]
+        let (engine, mut mounts, mut guards, native) = {
+            let mut tasks = self.tasks.lock().unwrap();
+            let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            let engine = Arc::clone(&task.engine);
+            let mounts = std::mem::take(&mut task.winfsp_mounts);
+            let guards = std::mem::take(&mut task.volume_takeovers);
+            let native = task.native.take();
+            (engine, mounts, guards, native)
         };
-        // 严格按顺序安全卸载：1. 卸载 WinFsp 停写 → 2. 刷盘并释放缓存 → 3. 还原物理盘原盘符
+        #[cfg(not(windows))]
+        let engine = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
+            Arc::clone(&task.engine)
+        };
+
+        engine.freeze_io();
         #[cfg(windows)]
-        for mount in &mut task.winfsp_mounts {
-            mount.unmount_now();
+        {
+            drop(native);
+            for mount in &mut mounts {
+                mount.unmount_now();
+            }
+            drop(mounts);
         }
-        let res = task.engine.remove_cache().map_err(|e| e.to_string());
+
+        if let Err(err) = engine.remove_cache() {
+            let message = format!("删除任务时刷盘/移除缓存失败，已保留任务以便重试：{err}");
+            let mut tasks = self.tasks.lock().unwrap();
+            if let Some(task) = tasks.get_mut(id) {
+                #[cfg(windows)]
+                {
+                    task.volume_takeovers = guards;
+                }
+                task.mounted_drive = None;
+                task.device_offline = true;
+                task.disconnect_failed = true;
+                task.backend_mode = message.clone();
+                task.push_device_alert(message.clone());
+            }
+            return Err(message);
+        }
+
         #[cfg(windows)]
-        for guard in &mut task.volume_takeovers {
+        for guard in &mut guards {
             if let Err(err) = guard.restore_now() {
                 eprintln!("[TurboCache] 删除任务时还原原盘符警告: {err}");
             }
         }
-        let cfg = task.engine.config();
-        drop(task);
-        drop(tasks);
+        #[cfg(windows)]
+        drop(guards);
+
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.remove(id);
+        }
         #[cfg(windows)]
         crate::volume_takeover::cleanup_task_identity(&self.data_dir, id);
+        let release_res = release_l2_allocation(&cfg, None).map_err(|e| e.to_string());
         self.save_to_disk();
-        res?;
-        release_l2_allocation(&cfg, None).map_err(|e| e.to_string())?;
         self.rebalance_pool_if_shared(cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled));
+        release_res?;
         Ok(())
     }
 
     pub fn clear_task_cache(&self, id: &str, force: bool) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let (engine, cfg, unmounted, has_dirty, dirty_bytes) = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
@@ -1467,15 +1665,7 @@ impl AppState {
             }
             let cfg = task.engine.config();
             let snap = task.engine.metrics_snapshot();
-            #[cfg(windows)]
-            let unmounted = task.device_offline
-                || task.safely_detached
-                || match &cfg.target {
-                    TargetBackendConfig::DirectoryProxy { .. } => task.winfsp_mounts.is_empty(),
-                    _ => cfg.target.is_windows_volume() && !task.is_winfsp_takeover_active(),
-                };
-            #[cfg(not(windows))]
-            let unmounted = task.device_offline || task.safely_detached;
+            let unmounted = Self::task_is_unmounted(task);
 
             let dirty_bytes = snap.l1_dirty_bytes.saturating_add(snap.l2_dirty_bytes);
             let has_dirty = snap.l1_dirty_blocks > 0
@@ -1530,6 +1720,7 @@ impl AppState {
 
     pub fn update_task(&self, id: &str, mut cfg: CacheTaskConfig) -> Result<CacheTaskConfig, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let (engine, old) = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {} 不存在", id))?;
@@ -1538,16 +1729,17 @@ impl AppState {
             }
             let old = task.engine.config();
             let snap = task.engine.metrics_snapshot();
-            if task.device_offline
+            if Self::task_is_unmounted(task)
                 && (snap.l1_dirty_blocks > 0
                     || snap.l2_dirty_blocks > 0
                     || l2_has_pending_log(&old).map_err(|e| e.to_string())?)
             {
-                return Err("原盘离线且仍有待写数据，请先插回原盘恢复后再编辑配置".into());
+                return Err("原盘离线或未挂载且仍有待写数据，请先插回原盘恢复后再编辑配置".into());
             }
             (Arc::clone(&task.engine), old)
         };
         cfg.id = old.id.clone();
+        cfg.prefetch.snapshot_path = Some(self.default_prefetch_snapshot_path(&old.id));
         #[cfg(windows)]
         if old.target.is_windows_volume() && cfg.target.is_windows_volume()
             && old.target.volume_letters() != cfg.target.volume_letters()
@@ -1555,13 +1747,23 @@ impl AppState {
             return self.join_volume_targets(id, &old, cfg);
         }
         cfg.target = old.target.clone();
+        cfg.validate()?;
         #[cfg(windows)]
         self.validate_volume_targets(&cfg, Some(id))?;
         let target_pool = cfg.l2_storage_path.clone().filter(|_| cfg.l2_enabled);
         self.prepare_shared_l2_for_task(&mut cfg, Some(&old))?;
         let apply = (|| {
             self.check_l2_binding(&mut cfg, Some(&old), true)?;
-            engine.update_config(cfg).map_err(|e| e.to_string())
+            if cfg.l2_auto_size
+                && old.l2_enabled
+                && cfg.block_size == old.block_size
+                && cfg.l2_storage_path.as_ref().zip(old.l2_storage_path.as_ref())
+                    .is_some_and(|(new, previous)| same_path(new, previous))
+            {
+                engine.update_config_preserving_l2(cfg)
+            } else {
+                engine.update_config(cfg)
+            }.map_err(|e| e.to_string())
         })();
         if let Err(err) = apply {
             self.rebalance_pool_if_shared(target_pool.as_deref());
@@ -1628,18 +1830,42 @@ impl AppState {
             self.rebalance_pool_if_shared(target_pool.as_deref());
             return Err(err);
         }
-        {
+        let (mut mounts, mut guards) = {
             let mut tasks = self.tasks.lock().unwrap();
             let task = tasks.get_mut(id).ok_or("任务不存在")?;
-            task.winfsp_mounts.clear();
-            task.volume_takeovers.clear();
             task.mounted_drive = None;
+            (
+                std::mem::take(&mut task.winfsp_mounts),
+                std::mem::take(&mut task.volume_takeovers),
+            )
+        };
+        for mount in &mut mounts {
+            mount.unmount_now();
         }
-        let updated = current_engine.shutdown().map_err(|e| format!("关闭旧缓存引擎失败：{e}"))
+        drop(mounts);
+        let shutdown_res = current_engine.shutdown().map_err(|e| format!("关闭旧缓存引擎失败：{e}"));
+        for guard in &mut guards {
+            if let Err(err) = guard.restore_now() {
+                crate::log_util::log_info(&format!("[Device] 合并原盘前还原旧盘符警告：{err}"));
+            }
+        }
+        drop(guards);
+
+        let added_letters: Vec<String> = cfg
+            .target
+            .volume_letters()
+            .iter()
+            .filter(|l| !old.target.volume_letters().contains(l))
+            .cloned()
+            .collect();
+        let updated = shutdown_res
             .and_then(|_| start_winfsp_takeover(&self.data_dir, &cfg, cfg.target.volume_letters()));
         let (desired, started) = match updated {
             Ok(started) => (Ok(cfg), Ok(started)),
             Err(error) => {
+                for letter in &added_letters {
+                    crate::volume_takeover::remove_device_binding_file(&self.data_dir, id, letter);
+                }
                 let restored = start_winfsp_takeover(&self.data_dir, old, old.target.volume_letters());
                 (Err(error), restored)
             }
@@ -1648,17 +1874,28 @@ impl AppState {
             let mut tasks = self.tasks.lock().unwrap();
             let task = tasks.get_mut(id).ok_or("任务不存在")?;
             match started {
-                Ok((engine, mounts, guards, mode)) => {
+                Ok((engine, mounts, guards, mode, recovery_alert)) => {
                     task.engine = engine;
                     task.mounted_drive = guards.first().map(|g| g.record().drive_letter.clone());
                     task.winfsp_mounts = mounts;
                     task.volume_takeovers = guards;
                     task.backend_mode = mode;
+                    task.device_offline = false;
+                    task.disconnect_failed = false;
                     task.history.clear();
                     task.last_read_bytes = 0;
                     task.last_write_bytes = 0;
+                    if let Some(alert) = recovery_alert {
+                        task.push_device_alert(alert);
+                    }
                 }
-                Err(error) => task.backend_mode = format!("原任务待重新接管：{error}"),
+                Err(error) => {
+                    if let Ok(placeholder) = CacheEngine::new(old.clone(), Arc::new(InactiveVolume)) {
+                        task.engine = Arc::new(placeholder);
+                    }
+                    task.device_offline = true;
+                    task.backend_mode = format!("原任务待重新接管：{error}");
+                }
             }
         }
         self.save_to_disk();
@@ -1816,7 +2053,7 @@ impl AppState {
         if task.is_kernel_native() {
             return false;
         }
-        if task.device_offline {
+        if Self::task_is_unmounted(task) {
             let snap = task.engine.metrics_snapshot();
             if snap.l1_dirty_blocks > 0
                 || snap.l2_dirty_blocks > 0
@@ -1894,6 +2131,7 @@ impl AppState {
             pool_size_mb,
             Some((&cfg.id, cfg.l2_auto_size, cfg.l2_size_mb)),
             exclude,
+            true,
         )?;
         if cfg.l2_auto_size {
             if let Some(mb) = assigned {
@@ -1911,7 +2149,7 @@ impl AppState {
             return;
         };
         if self
-            .rebalance_shared_pool_for_change(&pool_path, pool_size_mb, None, None)
+            .rebalance_shared_pool_for_change(&pool_path, pool_size_mb, None, None, true)
             .is_ok()
         {
             self.save_to_disk();
@@ -1924,6 +2162,7 @@ impl AppState {
         pool_size_mb: u64,
         incoming: Option<(&str, bool, u64)>,
         exclude_id: Option<&str>,
+        preserve_read_cache: bool,
     ) -> Result<Option<u64>, String> {
         let (existing_auto_ids, mut fixed_mb) = self.shared_pool_breakdown(pool_path, exclude_id)?;
         let mut all_auto_ids = existing_auto_ids.clone();
@@ -1953,13 +2192,53 @@ impl AppState {
             ));
         }
 
-        let base = elastic_mb / n;
-        let rem = elastic_mb % n;
-        let mut targets: Vec<(String, u64)> = all_auto_ids
-            .into_iter()
-            .enumerate()
-            .map(|(idx, tid)| (tid, base + if (idx as u64) < rem { 1 } else { 0 }))
-            .collect();
+        let engines: HashMap<_, _> = if preserve_read_cache {
+            let tasks = self.tasks.lock().unwrap();
+            all_auto_ids.iter().filter_map(|id| {
+                let task = tasks.get(id)?;
+                let cfg = task.engine.config();
+                cfg.l2_storage_path.as_deref()
+                    .filter(|path| cfg.l2_enabled && same_path(path, pool_path))?;
+                Some((id.clone(), Arc::clone(&task.engine)))
+            }).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut floors = Vec::with_capacity(all_auto_ids.len());
+        for id in all_auto_ids {
+            let occupied = engines.get(&id).map_or(Ok(0), |engine| engine.retained_l2_mb())
+                .map_err(|error| format!("无法确认任务「{id}」的 L2 已用空间：{error}"))?;
+            floors.push((id, occupied.max(1)));
+        }
+        let protected_mb = floors.iter().fold(0u64, |sum, (_, floor)| sum.saturating_add(*floor));
+        if protected_mb > elastic_mb {
+            return Err(format!(
+                "共享 L2 剩余 {elastic_mb} MiB，保留已有缓存并分配任务至少需要 {protected_mb} MiB"
+            ));
+        }
+        // Reserve the cache tails that exceed an even share, then split only
+        // the remaining space. Slot offsets can be far beyond the used bytes.
+        floors.sort_by(|(id_a, a), (id_b, b)| b.cmp(a).then_with(|| id_a.cmp(id_b)));
+        let mut remaining = elastic_mb;
+        let mut targets = Vec::with_capacity(floors.len());
+        let mut held = 0;
+        for (_, floor) in &floors {
+            let split = (floors.len() - held) as u64;
+            if *floor <= remaining / split {
+                break;
+            }
+            remaining -= *floor;
+            held += 1;
+        }
+        let mut shareable = floors.split_off(held);
+        targets.extend(floors);
+        if !shareable.is_empty() {
+            shareable.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            let split = shareable.len() as u64;
+            targets.extend(shareable.into_iter().enumerate().map(|(i, (id, _))| {
+                (id, remaining / split + u64::from((i as u64) < remaining % split))
+            }));
+        }
 
         let incoming_id = incoming.map(|(id, _, _)| id);
         let incoming_share = incoming_id
@@ -1988,9 +2267,12 @@ impl AppState {
             let mut new_cfg = old_cfg.clone();
             new_cfg.l2_size_mb = new_mb;
             let step = (|| -> Result<(), String> {
-                engine
-                    .update_config(new_cfg.clone())
-                    .map_err(|e| format!("自动调整任务「{}」L2 容量失败：{e}", old_cfg.name))?;
+                let update = if preserve_read_cache {
+                    engine.update_config_preserving_l2(new_cfg.clone())
+                } else {
+                    engine.update_config(new_cfg.clone())
+                };
+                update.map_err(|e| format!("自动调整任务「{}」L2 容量失败：{e}", old_cfg.name))?;
                 release_l2_allocation(&old_cfg, Some(&new_cfg)).map_err(|e| e.to_string())
             })();
             if let Err(err) = step {
@@ -2061,6 +2343,7 @@ impl AppState {
         shared: bool,
     ) -> Result<L2StorageVolume, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let name = name.trim().to_owned();
         if name.is_empty() {
             return Err("请输入 L2 存储名称".into());
@@ -2068,9 +2351,56 @@ impl AppState {
         if size_mb < 16 {
             return Err("L2 二级缓存卷至少需要 16 MB".into());
         }
+        if !path.is_absolute() {
+            return Err("L2 存储路径必须为绝对路径".into());
+        }
         let bytes = size_mb.checked_mul(1_048_576).ok_or("L2 容量超出支持范围")?;
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tcl2")) {
             return Err("L2 存储文件名须以 .tcl2 结尾".into());
+        }
+        #[cfg(windows)]
+        {
+            // 禁止在任何已接管/已配置为原盘加速的分区上创建 L2 存储（防止跨任务 WinFsp 重入死锁）
+            let l2_guid = crate::volume_takeover::path_volume_guid(&path);
+            let tasks = self.tasks.lock().unwrap();
+            for task in tasks.values() {
+                for guard in &task.volume_takeovers {
+                    let rec = guard.record();
+                    if l2_guid
+                        .as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(&rec.volume_guid))
+                    {
+                        return Err(format!(
+                            "L2 存储不能放在正被原盘接管的分区 {} 上，请改用其他本地 SSD 分区",
+                            rec.drive_letter
+                        ));
+                    }
+                    crate::volume_takeover::validate_takeover_hard_rules(
+                        &rec.drive_letter,
+                        &self.data_dir,
+                        Some(&path),
+                    )?;
+                }
+                let cfg = task.engine.config();
+                for letter in cfg.target.volume_letters() {
+                    if let (Some(lg), Some(vg)) = (
+                        l2_guid.as_deref(),
+                        crate::volume_takeover::drive_volume_guid(letter),
+                    ) {
+                        if lg.eq_ignore_ascii_case(&vg) {
+                            return Err(format!(
+                                "L2 存储不能放在已配置为原盘缓存的分区 {} 上，请改用其他本地 SSD 分区",
+                                letter
+                            ));
+                        }
+                    }
+                    crate::volume_takeover::validate_takeover_hard_rules(
+                        letter,
+                        &self.data_dir,
+                        Some(&path),
+                    )?;
+                }
+            }
         }
         let storages = self.l2_storages.lock().unwrap();
         if storages.iter().any(|volume| same_path(&volume.path, &path)) || self.l2_owner(&path, None).is_some() {
@@ -2141,6 +2471,7 @@ impl AppState {
 
     pub fn delete_l2_storage(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let mut g = self.l2_storages.lock().unwrap();
         let Some(pos) = g.iter().position(|x| x.id == id) else {
             return Err(format!("L2 存储卷 {} 不存在", id));
@@ -2156,10 +2487,15 @@ impl AppState {
             self.save_to_disk();
             return Ok(());
         }
-        let mut idx = removed.path.as_os_str().to_os_string();
-        idx.push(".idx.json");
-        for path in [Path::new(&idx), removed.path.as_path()] {
-            if let Err(err) = std::fs::remove_file(path) {
+        let wal = pool_sidecar(&removed.path, ".dirty.wal");
+        ensure_no_pending_pool_writes(&wal).map_err(|e| e.to_string())?;
+        for path in [
+            wal,
+            pool_sidecar(&removed.path, ".idx.bin"),
+            pool_sidecar(&removed.path, ".idx.json"),
+            removed.path.clone(),
+        ] {
+            if let Err(err) = std::fs::remove_file(&path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!("删除 L2 存储文件失败：{err}"));
                 }
@@ -2179,6 +2515,7 @@ impl AppState {
         size_mb: u64,
     ) -> Result<L2StorageVolume, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let name = name.trim().to_owned();
         if name.is_empty() {
             return Err("请输入 L2 存储名称".into());
@@ -2209,8 +2546,8 @@ impl AppState {
                 ));
             }
             if size_mb != old_size_mb && !auto_ids.is_empty() {
-                if let Err(err) = self.rebalance_shared_pool_for_change(&path, size_mb, None, None) {
-                    let _ = self.rebalance_shared_pool_for_change(&path, old_size_mb, None, None);
+                if let Err(err) = self.rebalance_shared_pool_for_change(&path, size_mb, None, None, size_mb >= old_size_mb) {
+                    let _ = self.rebalance_shared_pool_for_change(&path, old_size_mb, None, None, true);
                     return Err(err);
                 }
             }
@@ -2222,16 +2559,21 @@ impl AppState {
                 return Err("请先暂停原盘 L2 任务，再调整存储容量".into());
             }
             let offline_or_unassigned = owner_id.as_ref().is_none_or(|id| {
-                self.tasks.lock().unwrap().get(id)
-                    .is_none_or(|task| task.device_offline || task.safely_detached)
+                self.tasks
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_none_or(Self::task_is_unmounted)
             });
             if offline_or_unassigned {
                 ensure_no_pending_pool_writes(&pool_sidecar(&path, ".dirty.wal"))
                     .map_err(|e| e.to_string())?;
             }
             if size_mb > old_size_mb {
-                turbocache_core::l2::L2SsdCache::truncate_storage_file(&path, new_bytes)
-                    .map_err(|e| format!("校验扩容前的 L2 索引失败: {e}"))?;
+                if offline_or_unassigned {
+                    turbocache_core::l2::L2SsdCache::truncate_storage_file(&path, new_bytes)
+                        .map_err(|e| format!("校验扩容前的 L2 索引失败: {e}"))?;
+                }
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -2258,9 +2600,9 @@ impl AppState {
                 }
             } else {
                 // 未绑定任务时清理旧索引，确保新容量生效
-                let mut idx = path.as_os_str().to_os_string();
-                idx.push(".idx.json");
-                let _ = std::fs::remove_file(Path::new(&idx));
+                for suffix in [".idx.bin", ".idx.json"] {
+                    let _ = std::fs::remove_file(pool_sidecar(&path, suffix));
+                }
             }
 
             if size_mb < old_size_mb {
@@ -2297,6 +2639,7 @@ impl AppState {
     /// 清空 L2 存储缓存内容（保留存储卷与绑定关系）
     pub fn clear_l2_storage(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let path = {
             let g = self.l2_storages.lock().unwrap();
             g.iter()
@@ -2317,29 +2660,48 @@ impl AppState {
                     }
                 }
             }
-            let engine = self
-                .tasks
-                .lock()
-                .unwrap()
-                .get(tid)
-                .map(|t| Arc::clone(&t.engine));
-            if let Some(eng) = engine {
-                eng.clear_cache().map_err(|e| e.to_string())?;
+            let (engine, cfg, unmounted) = {
+                let tasks = self.tasks.lock().unwrap();
+                let Some(task) = tasks.get(tid) else {
+                    continue;
+                };
+                if task.disconnect_failed {
+                    return Err("断开未完成，请先处理断开重试后再清空 L2 缓存".into());
+                }
+                (Arc::clone(&task.engine), task.engine.config(), Self::task_is_unmounted(task))
+            };
+            if unmounted {
+                let snap = engine.metrics_snapshot();
+                if snap.l1_dirty_blocks > 0
+                    || snap.l2_dirty_blocks > 0
+                    || l2_has_pending_log(&cfg).map_err(|e| e.to_string())?
+                {
+                    return Err(format!("任务「{}」未连接且仍有待写数据，不能直接清空 L2 存储", cfg.name));
+                }
+                let child = turbocache_core::l2::L2SsdCache::task_storage_path(&path, &cfg.id);
+                for suffix in [".idx.bin", ".idx.json"] {
+                    let _ = std::fs::remove_file(pool_sidecar(&child, suffix));
+                }
             }
+            engine.clear_cache().map_err(|e| e.to_string())?;
         }
         if path.is_dir() {
             return Ok(());
         }
-
-        let mut idx = path.as_os_str().to_os_string();
-        idx.push(".idx.json");
-        let _ = std::fs::remove_file(Path::new(&idx));
+        if owners.is_empty() {
+            ensure_no_pending_pool_writes(&pool_sidecar(&path, ".dirty.wal"))
+                .map_err(|e| e.to_string())?;
+            for suffix in [".idx.bin", ".idx.json"] {
+                let _ = std::fs::remove_file(pool_sidecar(&path, suffix));
+            }
+        }
         Ok(())
     }
 
     /// 一键解除 L2 存储与当前任务的绑定（要求任务已启用 L1，否则提示用户）
     pub fn unbind_l2_storage(&self, id: &str) -> Result<String, String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let path = {
             let g = self.l2_storages.lock().unwrap();
             g.iter()
@@ -2356,15 +2718,28 @@ impl AppState {
             return Err("该 L2 存储当前未绑定任何任务".into());
         };
 
-        let engine = self
-            .tasks
-            .lock()
-            .unwrap()
-            .get(&tid)
-            .map(|t| Arc::clone(&t.engine))
-            .ok_or_else(|| format!("关联任务 {tid} 不存在"))?;
+        let (engine, old) = {
+            let tasks = self.tasks.lock().unwrap();
+            let task = tasks
+                .get(&tid)
+                .ok_or_else(|| format!("关联任务 {tid} 不存在"))?;
+            if task.disconnect_failed {
+                return Err("断开未完成，请先处理断开重试后再解绑 L2".into());
+            }
+            let old = task.engine.config();
+            if Self::task_is_unmounted(task) {
+                let snap = task.engine.metrics_snapshot();
+                if snap.l1_dirty_blocks > 0
+                    || snap.l2_dirty_blocks > 0
+                    || l2_has_pending_log(&old).map_err(|e| e.to_string())?
+                {
+                    return Err("原盘离线或未挂载且仍有待写数据，不能解绑 L2 存储".into());
+                }
+            }
+            (Arc::clone(&task.engine), old)
+        };
 
-        let mut cfg = engine.config();
+        let mut cfg = old.clone();
         if cfg.l1_size_mb == 0 {
             return Err(format!(
                 "任务「{}」未开启 L1 内存缓存（纯 L2 模式），无法直接解绑。请先编辑该任务开启 L1，或删除该任务。",
@@ -2372,13 +2747,16 @@ impl AppState {
             ));
         }
 
-        let old = cfg.clone();
         cfg.l2_enabled = false;
         cfg.l2_storage_path = None;
         cfg.l2_size_mb = 0;
+        cfg.l2_auto_size = false;
         engine.update_config(cfg).map_err(|e| e.to_string())?;
+        if let Err(err) = release_l2_allocation(&old, None) {
+            let _ = engine.update_config(old);
+            return Err(err.to_string());
+        }
         self.save_to_disk();
-        release_l2_allocation(&old, None).map_err(|e| e.to_string())?;
         Ok(tid)
     }
 
@@ -2425,8 +2803,25 @@ impl AppState {
         for task in g.values() {
             let m = task.current_metrics();
             l1_total = l1_total.saturating_add(m.l1_dirty_bytes);
-            l2_total = l2_total.saturating_add(m.l2_dirty_bytes);
-            if m.l1_dirty_bytes > 0 || m.l2_dirty_bytes > 0 {
+            let mut task_l2_dirty = m.l2_dirty_bytes;
+            if task_l2_dirty == 0 && Self::task_is_unmounted(task) {
+                let cfg = task.engine.config();
+                if l2_has_pending_log(&cfg).unwrap_or(true) {
+                    let wal_len = cfg
+                        .l2_storage_path
+                        .as_deref()
+                        .map(|p| {
+                            let child = turbocache_core::l2::L2SsdCache::task_storage_path(p, &cfg.id);
+                            std::fs::metadata(pool_sidecar(&child, ".dirty.wal"))
+                                .map(|meta| meta.len())
+                                .unwrap_or(4096)
+                        })
+                        .unwrap_or(4096);
+                    task_l2_dirty = wal_len.max(4096);
+                }
+            }
+            l2_total = l2_total.saturating_add(task_l2_dirty);
+            if m.l1_dirty_bytes > 0 || task_l2_dirty > 0 {
                 dirty_tasks += 1;
             }
         }
@@ -2435,7 +2830,7 @@ impl AppState {
 
     /// 一次性将所有缓存任务（或仅启用了睡眠刷盘的任务）脏数据安全刷回物理盘
     pub fn flush_all_tasks(&self, sleep_only: bool) -> Result<usize, String> {
-        let targets: Vec<(String, Arc<CacheEngine>, bool)> = {
+        let targets: Vec<(String, Arc<CacheEngine>, bool, CacheTaskConfig)> = {
             let g = self.tasks.lock().unwrap();
             g.iter()
                 .filter_map(|(id, t)| {
@@ -2447,17 +2842,20 @@ impl AppState {
                     if sleep_only && !cfg.defer_write.flush_on_sleep {
                         return None;
                     }
-                    Some((id.clone(), Arc::clone(&t.engine), t.device_offline))
+                    Some((id.clone(), Arc::clone(&t.engine), Self::task_is_unmounted(t), cfg))
                 })
                 .collect()
         };
         let mut total_flushed = 0usize;
         let mut errors = Vec::new();
-        for (id, engine, offline) in targets {
-            if offline {
+        for (id, engine, unmounted, cfg) in targets {
+            if unmounted {
                 let pending = engine.metrics_snapshot();
-                if pending.l1_dirty_blocks > 0 || pending.l2_dirty_blocks > 0 {
-                    errors.push(format!("{id}: 原盘离线，请插回原盘并恢复任务"));
+                if pending.l1_dirty_blocks > 0
+                    || pending.l2_dirty_blocks > 0
+                    || l2_has_pending_log(&cfg).unwrap_or(true)
+                {
+                    errors.push(format!("{id}: 原盘离线或未挂载，请插回原盘并恢复任务"));
                 }
                 continue;
             }
@@ -2475,14 +2873,19 @@ impl AppState {
 
     pub fn can_shutdown_with_offline_devices(&self) -> bool {
         !self.tasks.lock().unwrap().values().any(|task| {
-            if !task.device_offline { return false; }
+            if !Self::task_is_unmounted(task) {
+                return false;
+            }
             let pending = task.engine.metrics_snapshot();
-            pending.l1_dirty_blocks > 0 || pending.l2_dirty_blocks > 0
+            pending.l1_dirty_blocks > 0
+                || pending.l2_dirty_blocks > 0
+                || l2_has_pending_log(&task.engine.config()).unwrap_or(true)
         })
     }
 
     pub fn shutdown_all(&self) {
         let _change = self.config_change.lock().unwrap();
+        self.shutting_down.store(true, Ordering::Release);
         let skip_source_flush = self.skip_source_flush_on_exit.load(Ordering::Acquire);
         let mut g = self.tasks.lock().unwrap();
         for (id, task) in g.iter_mut() {
@@ -2518,20 +2921,33 @@ impl AppState {
 
     pub fn prepare_exit_without_source_flush(&self) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let engines: Vec<_> = self.tasks.lock().unwrap().iter()
             .map(|(id, task)| (id.clone(), Arc::clone(&task.engine))).collect();
         let frozen: Vec<_> = engines.iter().map(|(_, engine)| engine.freeze_io()).collect();
-        for (id, engine) in &engines {
-            if let Err(error) = engine.sync_l2_wal() {
-                for ((_, engine), was_frozen) in engines.iter().zip(frozen) {
-                    if !was_frozen {
-                        engine.thaw_io();
-                    }
+        let thaw_all = || {
+            for ((_, engine), &was_frozen) in engines.iter().zip(frozen.iter()) {
+                if !was_frozen {
+                    engine.thaw_io();
                 }
+            }
+        };
+        for (id, engine) in &engines {
+            let snap = engine.metrics_snapshot();
+            if snap.l1_dirty_blocks > 0 || snap.l1_dirty_bytes > 0 {
+                thaw_all();
+                return Err(format!(
+                    "任务 {id} 仍有 {:.1} MiB 仅存于 L1 内存的未落盘数据，不能跳过刷盘直接退出，请先完成刷盘",
+                    snap.l1_dirty_bytes as f64 / 1_048_576.0
+                ));
+            }
+            if let Err(error) = engine.sync_l2_wal() {
+                thaw_all();
                 return Err(format!("无法保存 {id} 的本地 L2 待写日志，服务仍在运行：{error}"));
             }
         }
         self.skip_source_flush_on_exit.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2551,6 +2967,7 @@ fn start_winfsp_takeover(
         Vec<crate::winfsp_fs::WinFspMountHandle>,
         Vec<crate::volume_takeover::VolumeTakeoverGuard>,
         String,
+        Option<String>,
     ),
     String,
 > {
@@ -2565,6 +2982,17 @@ fn start_winfsp_takeover(
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("无法检查 L2 写入日志：{e}")),
+        }
+    }
+    // 接管任何盘符前先做物理 Volume GUID 去重，避免多盘符指向同卷导致先删盘符后日志冲突
+    if group {
+        let mut pre_guids = std::collections::HashSet::new();
+        for letter in volume_letters {
+            if let Some(guid) = crate::volume_takeover::drive_volume_guid(letter) {
+                if !pre_guids.insert(guid.to_ascii_lowercase()) {
+                    return Err("多个盘符指向同一个物理卷".into());
+                }
+            }
         }
     }
     let mut guards = Vec::with_capacity(volume_letters.len());
@@ -2605,6 +3033,21 @@ fn start_winfsp_takeover(
     });
     let engine = Arc::new(CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>)
         .map_err(|e| format!("启动缓存引擎失败：{e}"))?);
+    let mut recovery_alert = None;
+    match engine.quarantine_unmapped_l2_writes(&data_dir.join("recovery"), |offset| {
+        vfs.quarantinable_address(offset)
+    }) {
+        Ok(Some((count, path))) => {
+            let message = format!("已另存 {count} 个找不到源文件的 L2 待写块：{}", path.display());
+            crate::log_util::log_info(&format!("[Recovery] {} {message}", cfg.id));
+            recovery_alert = Some(message);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = engine.shutdown_without_source_flush();
+            return Err(format!("无法备份未知源文件的待写数据，原缓存已保留：{e}"));
+        }
+    }
     let mut mounts = Vec::with_capacity(guards.len());
     for (guard, namespace) in guards.iter().zip(namespaces) {
         let rec = guard.record();
@@ -2627,7 +3070,7 @@ fn start_winfsp_takeover(
     } else {
         format!("原盘接管 {} (WinFsp 实时加速)", drives[0])
     };
-    Ok((engine, mounts, guards, mode))
+    Ok((engine, mounts, guards, mode, recovery_alert))
 }
 
 #[cfg(windows)]
@@ -2705,6 +3148,7 @@ fn release_l2_allocation(old: &CacheTaskConfig, current: Option<&CacheTaskConfig
     let file = turbocache_core::l2::L2SsdCache::task_storage_path(pool, &old.id);
     if let Some(cfg) = current.filter(|cfg| cfg.l2_enabled && cfg.l2_storage_path.as_ref().is_some_and(|p| same_path(pool, p))) {
         if cfg.l2_size_mb < old.l2_size_mb && file.is_file() {
+            ensure_no_pending_pool_writes(&pool_sidecar(&file, ".dirty.wal"))?;
             turbocache_core::l2::L2SsdCache::truncate_storage_file(&file, cfg.l2_size_mb * 1_048_576)?;
         }
         return Ok(());
@@ -2759,6 +3203,20 @@ fn is_unc_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn unc_in_flight_map() -> &'static Mutex<HashMap<PathBuf, (std::sync::mpsc::Receiver<bool>, std::time::Instant)>> {
+    use std::sync::OnceLock;
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, (std::sync::mpsc::Receiver<bool>, std::time::Instant)>>> =
+        OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(windows)]
+fn clear_unc_probe_cache(path: &Path) {
+    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+    unc_in_flight_map().lock().unwrap().remove(&key);
+}
+
+#[cfg(windows)]
 fn probe_with_timeout<F>(
     key: PathBuf,
     timeout: std::time::Duration,
@@ -2768,19 +3226,24 @@ fn probe_with_timeout<F>(
 where
     F: FnOnce() -> bool + Send + 'static,
 {
-    use std::sync::{mpsc, OnceLock};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, mpsc::Receiver<bool>>>> = OnceLock::new();
-    let map = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    const MAX_STALE_RESULT: Duration = Duration::from_secs(5);
+    let map = unc_in_flight_map();
 
-    // 先检查上一次超时的探测是否已完成，避免离线 SMB 每次巡检堆积后台线程
+    // 先检查上一次超时的探测是否已完成，避免离线 SMB 每次巡检堆积后台线程；丢弃过期旧结果
     let existing_rx = {
         let mut guard = map.lock().unwrap();
-        if let Some(rx) = guard.get(&key) {
+        if let Some((rx, started_at)) = guard.get(&key) {
+            let stale = started_at.elapsed() > MAX_STALE_RESULT;
             match rx.try_recv() {
                 Ok(ready) => {
                     guard.remove(&key);
-                    return ready;
+                    if !stale {
+                        return ready;
+                    }
+                    None
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     if wait_in_flight {
@@ -2799,11 +3262,11 @@ where
         }
     };
 
-    if let Some(rx) = existing_rx {
+    if let Some((rx, started_at)) = existing_rx {
         return match rx.recv_timeout(timeout) {
             Ok(ready) => ready,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                map.lock().unwrap().insert(key, rx);
+                map.lock().unwrap().insert(key, (rx, started_at));
                 false
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => false,
@@ -2811,6 +3274,7 @@ where
     }
 
     let (tx, rx) = mpsc::channel();
+    let started_at = Instant::now();
     if std::thread::Builder::new()
         .name("turbocache-unc-probe".into())
         .spawn(move || {
@@ -2825,7 +3289,7 @@ where
     match rx.recv_timeout(timeout) {
         Ok(ready) => ready,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            map.lock().unwrap().insert(key, rx);
+            map.lock().unwrap().insert(key, (rx, started_at));
             false
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => false,
@@ -2882,16 +3346,33 @@ fn is_directory_proxy_ready(data_dir: &Path, task_id: &str, source_dir: &Path) -
     if crate::volume_takeover::directory_volume_guid(data_dir, task_id).is_some() {
         return false;
     }
-    if is_unc_path(source_dir) {
+    if is_unc_path(source_dir) || crate::volume_takeover::is_remote_drive_path(source_dir) {
         return probe_dir_with_timeout(source_dir, std::time::Duration::from_millis(800));
     }
     crate::volume_takeover::local_drive_of_path(source_dir).is_some() && source_dir.is_dir()
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    left == right || match (left.canonicalize(), right.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
+    if left == right {
+        return true;
+    }
+    if let (Ok(l), Ok(r)) = (left.canonicalize(), right.canonicalize()) {
+        return l == r;
+    }
+    #[cfg(windows)]
+    {
+        let normalize = |p: &Path| -> String {
+            let mut s = p.to_string_lossy().replace('/', "\\");
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s.to_ascii_lowercase()
+        };
+        normalize(left) == normalize(right)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -3139,6 +3620,85 @@ mod tests {
         assert_eq!(state.update_task("offline-task", cfg).unwrap().name, "强制清空后可编辑");
 
         state.delete_task("offline-task").unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adding_shared_l2_task_keeps_offline_cache_at_high_slots() {
+        const MIB: u64 = 1_048_576;
+        let dir = std::env::temp_dir().join(format!("turbocache-l2-protected-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("shared.tcl2");
+        let state = AppState::init(dir.join("state"));
+        let storage = state.create_l2_storage_with_mode("Shared".into(), pool.clone(), 24, true).unwrap();
+        let config = |id: &str| CacheTaskConfig {
+            id: id.into(),
+            name: id.into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join(format!("{id}.img")),
+                size_mb: 18,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(pool.clone()),
+            l2_size_mb: 0,
+            l2_auto_size: true,
+            l2_read_ratio_percent: Some(100),
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+        state.create_task(config("existing")).unwrap();
+        let engine = Arc::clone(&state.tasks.lock().unwrap()["existing"].engine);
+        engine.write(17 * MIB, &[0x5a; 16 * 1024]).unwrap();
+        let mut buffer = vec![0; MIB as usize];
+        for i in 0..18 {
+            engine.read(i * MIB, &mut buffer).unwrap();
+            for _ in 0..200 {
+                if engine.metrics_snapshot().l2_used_bytes >= (i + 1) * MIB {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(engine.metrics_snapshot().l2_used_bytes >= (i + 1) * MIB);
+        }
+        engine.trim(0, 17 * MIB).unwrap();
+        assert_eq!(engine.metrics_snapshot().l2_used_bytes, MIB);
+        assert_eq!(engine.retained_l2_mb().unwrap(), 18);
+        engine.shutdown().unwrap();
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            let task = tasks.get_mut("existing").unwrap();
+            task.engine = Arc::new(CacheEngine::new(engine.config(), Arc::new(InactiveVolume)).unwrap());
+            task.device_offline = true;
+        }
+        drop(engine);
+
+        let mut fixed = config("fixed");
+        fixed.l2_auto_size = false;
+        fixed.l2_size_mb = 8;
+        assert!(state.create_task(fixed).is_err());
+        assert_eq!(state.get_task_summary("existing").unwrap().config.l2_size_mb, 24);
+        let added = state.create_task(config("new")).unwrap();
+        assert_eq!(added.config.l2_size_mb, 6);
+        let existing = state.get_task_summary("existing").unwrap().config;
+        assert_eq!(existing.l2_size_mb, 18);
+        let source = Arc::new(FileBlockBackend::open_or_create(dir.join("existing.img"), 18, 0).unwrap());
+        let reopened = CacheEngine::new(existing, source).unwrap();
+        let read = reopened.read_with_breakdown(17 * MIB, &mut buffer).unwrap();
+        assert_eq!(read.l2_bytes, MIB);
+        assert_eq!(&buffer[..16 * 1024], &[0x5a; 16 * 1024]);
+        reopened.shutdown().unwrap();
+        drop(reopened);
+        state.delete_task("existing").unwrap();
+        state.delete_task("new").unwrap();
+        state.delete_l2_storage(&storage.id).unwrap();
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3753,5 +4313,74 @@ mod tests {
         );
         assert!(!offline, "两次探测均失败时应确认 NAS 已断线");
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn hardening_rejects_traversal_relative_l2_and_l1_dirty_skip_flush() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("turbocache-harden-{unique}"));
+        let state = AppState::init(dir.join("state"));
+
+        // 1. 相对路径 L2 必须被拒绝
+        assert!(state
+            .create_l2_storage("RelL2".into(), PathBuf::from("relative.tcl2"), 16)
+            .is_err());
+
+        // 2. 非法任务 ID（含路径穿越）必须被拒绝
+        let mut bad_id_cfg = CacheTaskConfig {
+            id: "../escape".into(),
+            name: "Bad".into(),
+            target: TargetBackendConfig::FileImage {
+                path: dir.join("bad.img"),
+                size_mb: 1,
+                simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb4,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 8,
+            l1_read_ratio_percent: None,
+            l2_enabled: false,
+            l2_storage_path: None,
+            l2_size_mb: 0,
+            l2_auto_size: false,
+            l2_read_ratio_percent: None,
+            l2_gather_interval: GatherInterval::Fast,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig {
+                prefetch_last_cache: true,
+                lock_cache_content: false,
+                snapshot_path: Some(dir.join("arbitrary_outside.json")),
+            },
+        };
+        assert!(state.create_task(bad_id_cfg.clone()).is_err());
+
+        // 3. 合法任务 ID 创建时强制重写 prefetch.snapshot_path 到受控 data_dir
+        bad_id_cfg.id = "safe_task-1".into();
+        bad_id_cfg.defer_write.enabled = true;
+        bad_id_cfg.defer_write.latency_secs = 3600;
+        bad_id_cfg.defer_write.mode = DeferWriteMode::Native;
+        let created = state.create_task(bad_id_cfg).unwrap();
+        assert_eq!(
+            created.config.prefetch.snapshot_path,
+            Some(dir.join("state").join("prefetch_safe_task-1.json"))
+        );
+
+        // 4. L1 存在未落盘脏块时，prepare_exit_without_source_flush 必须拒绝且解冻 I/O
+        let engine = Arc::clone(&state.tasks.lock().unwrap()["safe_task-1"].engine);
+        engine.write(0, &[0xCC; 4096]).unwrap();
+        assert!(engine.metrics_snapshot().l1_dirty_blocks > 0);
+        let err = state.prepare_exit_without_source_flush().unwrap_err();
+        assert!(err.contains("L1"), "unexpected error: {err}");
+        // 解冻后仍可正常读写和刷盘
+        engine.write(4096, &[0xDD; 4096]).unwrap();
+        engine.flush_all().unwrap();
+        assert_eq!(engine.metrics_snapshot().l1_dirty_blocks, 0);
+        state.prepare_exit_without_source_flush().unwrap();
+
+        drop(engine);
+        state.shutdown_all();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

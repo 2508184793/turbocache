@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 /// 每个文件槽位在 64 位虚拟地址空间占 1 TB（1 << 40 字节），天然对齐 4KB~512KB 所有块大小
 pub(crate) const SLOT_SHIFT: u32 = 40;
 pub(crate) const SLOT_OFFSET_MASK: u64 = (1u64 << SLOT_SHIFT) - 1;
+pub(crate) const MAX_SLOT_FILE_SIZE: u64 = 1u64 << SLOT_SHIFT;
+/// 兼容 `total_bytes = u64::MAX / 2` 与 40 位槽内偏移，有效槽位 ID 上限为 23 位
+pub(crate) const MAX_SLOT_ID: u32 = (1u32 << 23) - 1;
 
 pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -18,12 +21,15 @@ pub(crate) const FSP_CLEANUP_DELETE: u32 = 0x01;
 
 pub(crate) const STATUS_SUCCESS: i32 = 0;
 pub(crate) const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+pub(crate) const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 pub(crate) const STATUS_END_OF_FILE: i32 = 0xC000_0011u32 as i32;
 pub(crate) const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
 pub(crate) const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 pub(crate) const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
 pub(crate) const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101u32 as i32;
 pub(crate) const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2u32 as i32;
+pub(crate) const STATUS_INTERNAL_ERROR: i32 = 0xC000_00E5u32 as i32;
+pub(crate) const STATUS_FILE_TOO_LARGE: i32 = 0xC000_0904u32 as i32;
 
 pub(crate) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -167,12 +173,12 @@ pub(crate) struct WinFspApi {
     pub acquire_dir_buf: unsafe extern "system" fn(*mut *mut c_void, u8, *mut i32) -> u8,
     pub fill_dir_buf: unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *mut i32) -> u8,
     pub release_dir_buf: unsafe extern "system" fn(*mut *mut c_void),
-    pub read_dir_buf: unsafe extern "system" fn(*mut *mut c_void, *mut u16, *mut c_void, u32, *mut u32),
+    pub read_dir_buf: unsafe extern "system" fn(*mut *mut c_void, *mut u16, *mut c_void, u32, *mut u32) -> u8,
     pub delete_dir_buf: unsafe extern "system" fn(*mut *mut c_void),
     pub ntstatus_from_win32: unsafe extern "system" fn(u32) -> i32,
 }
 
-static WINFSP_API: OnceLock<Option<WinFspApi>> = OnceLock::new();
+static WINFSP_API: OnceLock<WinFspApi> = OnceLock::new();
 
 #[repr(C)]
 pub(crate) struct FileTime {
@@ -235,7 +241,9 @@ const _: () = assert!(size_of::<ObjectAttributes>() == 48);
 #[link(name = "kernel32")]
 extern "system" {
     pub(crate) fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
+    pub(crate) fn FreeLibrary(hLibModule: isize) -> i32;
     pub(crate) fn GetProcAddress(hModule: isize, lpProcName: *const i8) -> isize;
+    pub(crate) fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
     pub(crate) fn CloseHandle(hObject: isize) -> i32;
     pub(crate) fn LocalFree(hMem: *mut c_void) -> *mut c_void;
     pub(crate) fn GetCurrentProcess() -> isize;
@@ -350,51 +358,60 @@ extern "system" {
 }
 
 pub(crate) fn load_winfsp_api() -> Option<&'static WinFspApi> {
-    WINFSP_API
-        .get_or_init(|| {
-            let candidates = [
-                r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
-                r"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
-                "winfsp-x64.dll",
-            ];
-            let mut hmod = 0isize;
-            for c in candidates {
-                let wide: Vec<u16> = OsStr::new(c).encode_wide().chain(Some(0)).collect();
-                hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
-                if hmod != 0 {
-                    break;
+    if let Some(api) = WINFSP_API.get() {
+        return Some(api);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(base) = std::env::var(env_key) {
+            if !base.is_empty() {
+                candidates.push(format!(r"{base}\WinFsp\bin\winfsp-x64.dll"));
+            }
+        }
+    }
+    candidates.push(r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll".to_string());
+    candidates.push(r"C:\Program Files\WinFsp\bin\winfsp-x64.dll".to_string());
+    candidates.push("winfsp-x64.dll".to_string());
+
+    let mut hmod = 0isize;
+    for c in &candidates {
+        let wide: Vec<u16> = OsStr::new(c).encode_wide().chain(Some(0)).collect();
+        hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if hmod != 0 {
+            break;
+        }
+    }
+    if hmod == 0 {
+        return None;
+    }
+    let loaded = unsafe {
+        macro_rules! sym {
+            ($name:expr) => {{
+                let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr() as *const i8);
+                if p == 0 {
+                    FreeLibrary(hmod);
+                    return None;
                 }
-            }
-            if hmod == 0 {
-                return None;
-            }
-            unsafe {
-                macro_rules! sym {
-                    ($name:expr) => {{
-                        let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr() as *const i8);
-                        if p == 0 {
-                            return None;
-                        }
-                        transmute(p)
-                    }};
-                }
-                Some(WinFspApi {
-                    create_fs: sym!("FspFileSystemCreate"),
-                    delete_fs: sym!("FspFileSystemDelete"),
-                    set_mount_point: sym!("FspFileSystemSetMountPoint"),
-                    remove_mount_point: sym!("FspFileSystemRemoveMountPoint"),
-                    start_dispatcher: sym!("FspFileSystemStartDispatcher"),
-                    stop_dispatcher: sym!("FspFileSystemStopDispatcher"),
-                    acquire_dir_buf: sym!("FspFileSystemAcquireDirectoryBuffer"),
-                    fill_dir_buf: sym!("FspFileSystemFillDirectoryBuffer"),
-                    release_dir_buf: sym!("FspFileSystemReleaseDirectoryBuffer"),
-                    read_dir_buf: sym!("FspFileSystemReadDirectoryBuffer"),
-                    delete_dir_buf: sym!("FspFileSystemDeleteDirectoryBuffer"),
-                    ntstatus_from_win32: sym!("FspNtStatusFromWin32"),
-                })
-            }
-        })
-        .as_ref()
+                transmute(p)
+            }};
+        }
+        WinFspApi {
+            create_fs: sym!("FspFileSystemCreate"),
+            delete_fs: sym!("FspFileSystemDelete"),
+            set_mount_point: sym!("FspFileSystemSetMountPoint"),
+            remove_mount_point: sym!("FspFileSystemRemoveMountPoint"),
+            start_dispatcher: sym!("FspFileSystemStartDispatcher"),
+            stop_dispatcher: sym!("FspFileSystemStopDispatcher"),
+            acquire_dir_buf: sym!("FspFileSystemAcquireDirectoryBuffer"),
+            fill_dir_buf: sym!("FspFileSystemFillDirectoryBuffer"),
+            release_dir_buf: sym!("FspFileSystemReleaseDirectoryBuffer"),
+            read_dir_buf: sym!("FspFileSystemReadDirectoryBuffer"),
+            delete_dir_buf: sym!("FspFileSystemDeleteDirectoryBuffer"),
+            ntstatus_from_win32: sym!("FspNtStatusFromWin32"),
+        }
+    };
+    let _ = WINFSP_API.set(loaded);
+    WINFSP_API.get()
 }
 
 pub fn try_init_winfsp() -> bool {

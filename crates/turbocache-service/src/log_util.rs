@@ -48,6 +48,7 @@ pub fn read_recent_logs(max_lines: usize) -> String {
     let Some(p) = LOG_PATH.get() else {
         return String::new();
     };
+    let _g = LOG_LOCK.lock().unwrap();
     let Ok(raw) = std::fs::read_to_string(p) else {
         return String::new();
     };

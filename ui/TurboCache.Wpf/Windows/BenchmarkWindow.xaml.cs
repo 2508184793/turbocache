@@ -1,8 +1,10 @@
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,6 +23,9 @@ namespace TurboCache.Wpf.Windows
         private readonly string _taskTitle;
         private BenchmarkReport _lastReport;
         private bool _copyingReport;
+        private bool _running;
+        private bool _isClosed;
+        private CancellationTokenSource _runCts;
 
         public BenchmarkWindow(ApiClient api, TaskSummary task)
         {
@@ -28,6 +33,14 @@ namespace TurboCache.Wpf.Windows
             _api = api;
             _taskId = task.config.id;
             _taskTitle = task.TitleText;
+            Closing += BenchmarkWindow_Closing;
+            Closed += (_, __) =>
+            {
+                _isClosed = true;
+                _runCts?.Cancel();
+                _runCts?.Dispose();
+                _runCts = null;
+            };
             TxtTask.Text = task.TitleText;
             SetPaths(task.backend_mode);
 
@@ -73,8 +86,29 @@ namespace TurboCache.Wpf.Windows
             ChkMultiRandom.IsEnabled = hasMulti;
         }
 
+        private void BenchmarkWindow_Closing(object sender, CancelEventArgs e)
+        {
+            if (_running)
+            {
+                var res = MessageBox.Show(
+                    this,
+                    "跑分测试正在运行中，关闭窗口将中止等待（后台服务完成当前步骤后自动清理临时文件）。\n\n确定关闭跑分窗口吗？",
+                    "跑分正在运行",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question,
+                    MessageBoxResult.No);
+                if (res != MessageBoxResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                _runCts?.Cancel();
+            }
+        }
+
         private async void BtnRun_Click(object sender, RoutedEventArgs e)
         {
+            if (_running) return;
             var suite = SelectedSuite;
             long mb = 32;
             if (suite != "multi_file" && (!long.TryParse(TxtSizeMb.Text, out mb) || mb <= 0))
@@ -95,6 +129,9 @@ namespace TurboCache.Wpf.Windows
                 multiKb = SelectedMultiKb;
             }
 
+            _running = true;
+            _runCts?.Dispose();
+            _runCts = new CancellationTokenSource();
             SetRunningState(true);
             GridBench.ItemsSource = null;
             CmbResultCategory.SelectedIndex = 0;
@@ -111,7 +148,9 @@ namespace TurboCache.Wpf.Windows
                     suite,
                     multiCount,
                     multiKb,
-                    multiCount.HasValue && ChkMultiRandom.IsChecked == true);
+                    multiCount.HasValue && ChkMultiRandom.IsChecked == true,
+                    _runCts.Token);
+                if (_isClosed) return;
                 _lastReport = rep;
                 GridBench.ItemsSource = rep.results;
                 ApplyResultFilter();
@@ -127,13 +166,18 @@ namespace TurboCache.Wpf.Windows
                 var scopeDesc = FormatSuiteScope(rep);
                 TxtSummary.Text = $"测试完成：{scopeDesc}，共 {rep.results.Count} 项指标，总耗时 {rep.elapsed_total_ms / 1000.0:F1} 秒。";
             }
+            catch (OperationCanceledException)
+            {
+                if (!_isClosed) TxtSummary.Text = "已取消等待跑分结果。";
+            }
             catch (Exception ex)
             {
-                TxtSummary.Text = $"测试失败：{ex.Message}";
+                if (!_isClosed) TxtSummary.Text = $"测试失败：{ex.Message}";
             }
             finally
             {
-                SetRunningState(false);
+                _running = false;
+                if (!_isClosed) SetRunningState(false);
             }
         }
 

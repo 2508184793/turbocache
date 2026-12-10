@@ -149,11 +149,14 @@ mod win32 {
             wide_z.push(0);
 
             let dtype = unsafe { GetDriveTypeW(wide_z.as_ptr()) };
+            if dtype != 2 && dtype != 3 && dtype != 4 && dtype != 6 {
+                start = end + 1;
+                continue;
+            }
             let drive_type = match dtype {
                 2 => "Removable",
                 3 => "Fixed",
                 4 => "Network",
-                5 => "CDROM",
                 6 => "RAMDisk",
                 _ => "Unknown",
             }
@@ -162,23 +165,24 @@ mod win32 {
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
-            unsafe {
-                GetDiskFreeSpaceExW(
-                    wide_z.as_ptr(),
-                    &mut free_avail,
-                    &mut total,
-                    &mut total_free,
-                );
+            // 映射网络盘（DRIVE_REMOTE=4）在断网时调用 GetDiskFreeSpaceExW 会阻塞 20~60s，跳过同步空间探测
+            if dtype != 4 {
+                unsafe {
+                    GetDiskFreeSpaceExW(
+                        wide_z.as_ptr(),
+                        &mut free_avail,
+                        &mut total,
+                        &mut total_free,
+                    );
+                }
             }
 
-            if dtype == 2 || dtype == 3 || dtype == 4 || dtype == 6 {
-                result.push(VolumeInfo {
-                    letter,
-                    drive_type,
-                    total_bytes: total,
-                    free_bytes: total_free,
-                });
-            }
+            result.push(VolumeInfo {
+                letter,
+                drive_type,
+                total_bytes: total,
+                free_bytes: total_free,
+            });
             start = end + 1;
         }
         result
@@ -221,13 +225,19 @@ mod win32 {
 }
 
 pub fn detect_winfsp() -> (bool, Option<String>) {
-    let candidates = [
-        r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
-        r"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
-    ];
+    let mut candidates: Vec<String> = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(base) = std::env::var(env_key) {
+            if !base.is_empty() {
+                candidates.push(format!(r"{base}\WinFsp\bin\winfsp-x64.dll"));
+            }
+        }
+    }
+    candidates.push(r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll".to_string());
+    candidates.push(r"C:\Program Files\WinFsp\bin\winfsp-x64.dll".to_string());
     for c in candidates {
-        if Path::new(c).exists() {
-            return (true, Some(c.to_string()));
+        if Path::new(&c).exists() {
+            return (true, Some(c));
         }
     }
     (false, None)

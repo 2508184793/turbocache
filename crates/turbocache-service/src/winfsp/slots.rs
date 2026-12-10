@@ -1,9 +1,13 @@
-use super::ffi::{FileTime, SetFileAttributesW, SetFileTime, SLOT_OFFSET_MASK, SLOT_SHIFT};
+use super::ffi::{
+    FileTime, MoveFileExW, SetFileAttributesW, SetFileTime, MAX_SLOT_FILE_SIZE, MAX_SLOT_ID,
+    SLOT_OFFSET_MASK, SLOT_SHIFT,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +15,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use turbocache_core::l2::{crc32_ieee, replace_cache_metadata};
 use turbocache_core::{BlockBackend, CacheEngine};
 
-const SLOT_BIN_MAGIC: &[u8; 8] = b"TCFSLTS2";
+const SLOT_BIN_MAGIC_V2: &[u8; 8] = b"TCFSLTS2";
+const SLOT_BIN_MAGIC_V3: &[u8; 8] = b"TCFSLTS3";
 
 pub(crate) fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
     let trimmed = rel.trim_start_matches('\\').trim_start_matches('/');
@@ -30,6 +35,12 @@ struct PersistedSlot {
     rel_key: String,
     file_size: u64,
     last_write_time: u64,
+    #[serde(default)]
+    persisted_size: Option<u64>,
+    #[serde(default)]
+    pending_truncate: Option<u64>,
+    #[serde(default)]
+    pending_basic: Option<PendingBasicInfo>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -39,7 +50,7 @@ struct PersistedSlotTable {
 }
 
 /// 延迟落盘的文件基础元数据（时间戳与只读/隐藏/归档属性），避免前台复制/游戏更新时同步打 SMB
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingBasicInfo {
     pub attrs: Option<u32>,
     pub ctime: Option<u64>,
@@ -75,6 +86,7 @@ struct SlotEntry {
     file_size: u64,
     persisted_size: u64,
     written_locally: bool,
+    open_handles: usize,
     pending_truncate: Option<u64>,
     pending_basic: Option<PendingBasicInfo>,
     last_write_time: u64,
@@ -82,6 +94,7 @@ struct SlotEntry {
 
 struct SlotRegistry {
     next_slot_id: u32,
+    free_slot_ids: VecDeque<u32>,
     by_fingerprint: HashMap<(String, u64, u64), u32>,
     by_rel_key: HashMap<String, u32>,
     by_id: HashMap<u32, SlotEntry>,
@@ -146,8 +159,17 @@ impl HandlePool {
         self.entries.retain(|(id, _, _)| *id != slot_id);
     }
 
-    fn evict_idle(&mut self, max_idle: std::time::Duration) {
-        self.entries.retain(|(_, _, ts)| ts.elapsed() < max_idle);
+    fn evict_idle(&mut self, max_idle: std::time::Duration) -> Vec<u32> {
+        let mut evicted = Vec::new();
+        self.entries.retain(|(id, _, ts)| {
+            if ts.elapsed() < max_idle {
+                true
+            } else {
+                evicted.push(*id);
+                false
+            }
+        });
+        evicted
     }
 
     fn clear(&mut self) {
@@ -234,6 +256,7 @@ pub struct VirtualFileSpaceBackend {
     read_pool: Mutex<HandlePool>,
     write_pool: Mutex<HandlePool>,
     io_gate: RwLock<()>,
+    slot_writes: [Mutex<()>; 64],
     metadata_writes: [Mutex<()>; 64],
     dirty_table: AtomicBool,
     last_slot_save: Mutex<std::time::Instant>,
@@ -272,6 +295,7 @@ impl VirtualFileSpaceBackend {
 
         let mut reg = SlotRegistry {
             next_slot_id: 1,
+            free_slot_ids: VecDeque::new(),
             by_fingerprint: HashMap::new(),
             by_rel_key: HashMap::new(),
             by_id: HashMap::new(),
@@ -286,11 +310,18 @@ impl VirtualFileSpaceBackend {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "共享缓存的文件索引无法读取"));
         }
         if let Some(table) = loaded {
-            reg.next_slot_id = table.next_slot_id.max(1);
+            reg.next_slot_id = table.next_slot_id.clamp(1, MAX_SLOT_ID);
             for s in table.slots {
+                if s.slot_id == 0 || s.slot_id > MAX_SLOT_ID {
+                    continue;
+                }
                 let full_path = resolve(&s.rel_key).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "共享缓存的原卷已变化")
                 })?;
+                let persisted_size = s.persisted_size.unwrap_or(s.file_size);
+                let has_pending = s.pending_truncate.is_some()
+                    || s.pending_basic.as_ref().is_some_and(|b| !b.is_empty())
+                    || persisted_size != s.file_size;
                 reg.by_fingerprint
                     .insert((s.rel_key.clone(), s.file_size, s.last_write_time), s.slot_id);
                 reg.by_rel_key.insert(s.rel_key.clone(), s.slot_id);
@@ -300,15 +331,16 @@ impl VirtualFileSpaceBackend {
                         full_path,
                         rel_key: s.rel_key,
                         file_size: s.file_size,
-                        persisted_size: s.file_size,
-                        written_locally: false,
-                        pending_truncate: None,
-                        pending_basic: None,
+                        persisted_size,
+                        written_locally: has_pending,
+                        open_handles: 0,
+                        pending_truncate: s.pending_truncate,
+                        pending_basic: s.pending_basic.filter(|b| !b.is_empty()),
                         last_write_time: s.last_write_time,
                     },
                 );
                 if s.slot_id >= reg.next_slot_id {
-                    reg.next_slot_id = s.slot_id + 1;
+                    reg.next_slot_id = s.slot_id.saturating_add(1).min(MAX_SLOT_ID);
                 }
             }
         }
@@ -321,6 +353,7 @@ impl VirtualFileSpaceBackend {
             read_pool: Mutex::new(HandlePool::new(128)),
             write_pool: Mutex::new(HandlePool::new(64)),
             io_gate: RwLock::new(()),
+            slot_writes: std::array::from_fn(|_| Mutex::new(())),
             metadata_writes: std::array::from_fn(|_| Mutex::new(())),
             dirty_table: AtomicBool::new(false),
             last_slot_save: Mutex::new(std::time::Instant::now()),
@@ -334,15 +367,102 @@ impl VirtualFileSpaceBackend {
 
     fn load_binary_slots(path: &Path) -> Option<PersistedSlotTable> {
         let bytes = fs::read(path).ok()?;
-        // 头部: magic(8) + next_slot_id(4) + count(4) + crc32(4) = 20
-        if bytes.len() < 20 || &bytes[0..8] != SLOT_BIN_MAGIC {
+        // V3 头部: magic(8) + crc32(4) + [next_slot_id(4) + count(4) + payload] (CRC 覆盖头部与负载)
+        // V2 兼容: magic(8) + next_slot_id(4) + count(4) + crc32(4) + payload
+        if bytes.len() < 20 {
+            return None;
+        }
+        if &bytes[0..8] == SLOT_BIN_MAGIC_V3 {
+            let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+            if crc32_ieee(&bytes[12..]) != expected_crc {
+                return None;
+            }
+            let next_slot_id = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+            let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+            let payload = &bytes[20..];
+            if count > payload.len() / 31 {
+                return None;
+            }
+            let mut slots = Vec::with_capacity(count);
+            let mut off = 0usize;
+            for _ in 0..count {
+                if off + 31 > payload.len() {
+                    return None;
+                }
+                let slot_id = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?);
+                let file_size = u64::from_le_bytes(payload[off + 4..off + 12].try_into().ok()?);
+                let persisted_size = u64::from_le_bytes(payload[off + 12..off + 20].try_into().ok()?);
+                let last_write_time = u64::from_le_bytes(payload[off + 20..off + 28].try_into().ok()?);
+                let flags = payload[off + 28];
+                let key_len = u16::from_le_bytes(payload[off + 29..off + 31].try_into().ok()?) as usize;
+                off += 31;
+                if off + key_len > payload.len() {
+                    return None;
+                }
+                let rel_key = std::str::from_utf8(&payload[off..off + key_len]).ok()?.to_string();
+                off += key_len;
+                let pending_truncate = if (flags & 0x01) != 0 {
+                    if off + 8 > payload.len() {
+                        return None;
+                    }
+                    let v = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+                    off += 8;
+                    Some(v)
+                } else {
+                    None
+                };
+                let mut basic = PendingBasicInfo::default();
+                if (flags & 0x02) != 0 {
+                    if off + 4 > payload.len() {
+                        return None;
+                    }
+                    basic.attrs = Some(u32::from_le_bytes(payload[off..off + 4].try_into().ok()?));
+                    off += 4;
+                }
+                if (flags & 0x04) != 0 {
+                    if off + 8 > payload.len() {
+                        return None;
+                    }
+                    basic.ctime = Some(u64::from_le_bytes(payload[off..off + 8].try_into().ok()?));
+                    off += 8;
+                }
+                if (flags & 0x08) != 0 {
+                    if off + 8 > payload.len() {
+                        return None;
+                    }
+                    basic.atime = Some(u64::from_le_bytes(payload[off..off + 8].try_into().ok()?));
+                    off += 8;
+                }
+                if (flags & 0x10) != 0 {
+                    if off + 8 > payload.len() {
+                        return None;
+                    }
+                    basic.wtime = Some(u64::from_le_bytes(payload[off..off + 8].try_into().ok()?));
+                    off += 8;
+                }
+                slots.push(PersistedSlot {
+                    slot_id,
+                    rel_key,
+                    file_size,
+                    last_write_time,
+                    persisted_size: Some(persisted_size),
+                    pending_truncate,
+                    pending_basic: (!basic.is_empty()).then_some(basic),
+                });
+            }
+            if off != payload.len() {
+                return None;
+            }
+            return Some(PersistedSlotTable { next_slot_id, slots });
+        }
+        if &bytes[0..8] != SLOT_BIN_MAGIC_V2 {
             return None;
         }
         let next_slot_id = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
         let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
         let expected_crc = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
         let payload = &bytes[20..];
-        if crc32_ieee(payload) != expected_crc {
+        if crc32_ieee(payload) != expected_crc || count > payload.len() / 22 {
             return None;
         }
         let mut slots = Vec::with_capacity(count);
@@ -366,7 +486,13 @@ impl VirtualFileSpaceBackend {
                 rel_key,
                 file_size,
                 last_write_time,
+                persisted_size: Some(file_size),
+                pending_truncate: None,
+                pending_basic: None,
             });
+        }
+        if off != payload.len() {
+            return None;
         }
         Some(PersistedSlotTable { next_slot_id, slots })
     }
@@ -388,35 +514,50 @@ impl VirtualFileSpaceBackend {
         last_write_time: u64,
         engine: &CacheEngine,
     ) -> (u32, u64) {
-        {
+        let probe_existing = {
             let reg = self.registry.read().unwrap();
             let Some(&id) = reg.by_rel_key.get(rel_key_lower) else {
                 drop(reg);
                 let id = self.resolve_slot(rel_key_lower, full_path, disk_file_size, last_write_time);
                 return (id, disk_file_size);
             };
-            if reg.by_id.get(&id).is_some_and(|entry| {
-                !entry.written_locally
+            if let Some(entry) = reg.by_id.get(&id) {
+                let has_pending_basic = entry.pending_basic.as_ref().is_some_and(|b| !b.is_empty());
+                if !entry.written_locally
                     && entry.pending_truncate.is_none()
+                    && !has_pending_basic
                     && entry.file_size == disk_file_size
                     && entry.last_write_time == last_write_time
-            }) {
-                // The normal open reuses an unchanged slot without locking the cache engine.
-                return (id, disk_file_size);
+                {
+                    // The normal open reuses an unchanged slot without locking the cache engine.
+                    return (id, disk_file_size);
+                }
+                Some(id)
+            } else {
+                None
             }
-        }
+        };
+
+        // 绝不持有 registry 写锁调用 engine.has_dirty_in_range()，杜绝与 CacheEngine 锁序反转死锁！
+        let engine_has_dirty = probe_existing.is_some_and(|id| {
+            let vstart = Self::virtual_offset(id, 0);
+            let vend = vstart.saturating_add(SLOT_OFFSET_MASK);
+            engine.has_dirty_in_range(vstart, vend)
+        });
+
         let mut stale_to_trim: Option<(u32, u64)> = None;
         {
             let mut reg = self.registry.write().unwrap();
             if let Some(&existing_id) = reg.by_rel_key.get(rel_key_lower) {
                 if let Some(entry) = reg.by_id.get_mut(&existing_id) {
-                    let vstart = Self::virtual_offset(existing_id, 0);
-                    let vend = vstart.saturating_add(SLOT_OFFSET_MASK);
-                    let has_local_dirty =
-                        entry.pending_truncate.is_some() || engine.has_dirty_in_range(vstart, vend);
+                    let has_pending_basic = entry.pending_basic.as_ref().is_some_and(|b| !b.is_empty());
+                    let has_local_dirty = entry.open_handles > 0
+                        || entry.pending_truncate.is_some()
+                        || has_pending_basic
+                        || (probe_existing == Some(existing_id) && engine_has_dirty);
 
                     if has_local_dirty {
-                        let sz = if entry.pending_truncate.is_some() {
+                        let sz = if entry.pending_truncate.is_some() || entry.open_handles > 0 {
                             entry.file_size
                         } else {
                             entry.file_size.max(disk_file_size)
@@ -424,12 +565,22 @@ impl VirtualFileSpaceBackend {
                         return (existing_id, sz);
                     }
 
-                    // 本地无未刷脏块：清理历史 written_locally 标记，严格校验 (size, mtime)
+                    // 本地无未刷脏块且无打开句柄：清理历史 written_locally 标记，严格校验 (size, mtime)
                     entry.written_locally = false;
                     if entry.file_size == disk_file_size
                         && entry.last_write_time == last_write_time
                     {
                         return (existing_id, disk_file_size);
+                    }
+
+                    // 防止 cb_open 的 250ms 元数据缓存返回陈旧 mtime 误触发整文件清缓存：
+                    // 仅在直读物理磁盘元数据二次复核仍不一致时，才判定外部修改并淘汰旧槽位！
+                    if let Ok(fresh_meta) = fs::metadata(full_path) {
+                        let fresh_size = fresh_meta.file_size();
+                        let fresh_mtime = fresh_meta.last_write_time();
+                        if entry.file_size == fresh_size && entry.last_write_time == fresh_mtime {
+                            return (existing_id, fresh_size);
+                        }
                     }
 
                     // 外部设备或本机旁路改动了底层文件 -> 立即撤除旧槽位并准备 TRIM 旧干净缓存！
@@ -446,6 +597,8 @@ impl VirtualFileSpaceBackend {
                     self.write_pool.lock().unwrap().evict_slot(existing_id);
                     self.dirty_table.store(true, Ordering::Relaxed);
                     stale_to_trim = Some((existing_id, old_size));
+                } else {
+                    reg.by_rel_key.remove(rel_key_lower);
                 }
             }
         }
@@ -453,9 +606,46 @@ impl VirtualFileSpaceBackend {
             if old_size > 0 {
                 let _ = engine.trim(Self::virtual_offset(old_slot, 0), old_size);
             }
+            self.recycle_retired_slot(old_slot);
         }
         let id = self.resolve_slot(rel_key_lower, full_path, disk_file_size, last_write_time);
         (id, disk_file_size)
+    }
+
+    fn allocate_slot_id(reg: &mut SlotRegistry) -> u32 {
+        // 优先单调递增分配新槽位（确保外部修改/删除后新旧 slot_id 立即区分）；
+        // 达到 23 位上限后再安全复用已退役的空闲槽位，彻底杜绝跨文件虚拟地址回绕别名。
+        if reg.next_slot_id <= MAX_SLOT_ID {
+            let mut candidate = reg.next_slot_id.max(1);
+            while candidate <= MAX_SLOT_ID {
+                if !reg.by_id.contains_key(&candidate) {
+                    reg.next_slot_id = candidate.saturating_add(1);
+                    return candidate;
+                }
+                candidate += 1;
+            }
+            reg.next_slot_id = MAX_SLOT_ID + 1;
+        }
+        while let Some(reused) = reg.free_slot_ids.pop_front() {
+            if reused >= 1 && reused <= MAX_SLOT_ID && !reg.by_id.contains_key(&reused) {
+                return reused;
+            }
+        }
+        for candidate in 1..=MAX_SLOT_ID {
+            if !reg.by_id.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        MAX_SLOT_ID
+    }
+
+    fn recycle_retired_slot(&self, slot_id: u32) {
+        if slot_id >= 1 && slot_id <= MAX_SLOT_ID {
+            let mut reg = self.registry.write().unwrap();
+            if !reg.by_id.contains_key(&slot_id) && reg.free_slot_ids.len() < 131_072 {
+                reg.free_slot_ids.push_back(slot_id);
+            }
+        }
     }
 
     pub fn resolve_slot(
@@ -469,22 +659,33 @@ impl VirtualFileSpaceBackend {
         {
             let reg = self.registry.read().unwrap();
             if let Some(&id) = reg.by_fingerprint.get(&fp) {
-                return id;
+                if reg.by_id.contains_key(&id) {
+                    return id;
+                }
             }
         }
 
         let mut reg = self.registry.write().unwrap();
         if let Some(&id) = reg.by_fingerprint.get(&fp) {
-            return id;
+            if reg.by_id.contains_key(&id) {
+                return id;
+            }
+            reg.by_fingerprint.remove(&fp);
         }
 
-        if let Some(old_id) = reg.by_rel_key.get(rel_key_lower).copied() {
+        if let Some(old_id) = reg.by_rel_key.remove(rel_key_lower) {
             self.read_pool.lock().unwrap().evict_slot(old_id);
             self.write_pool.lock().unwrap().evict_slot(old_id);
+            if let Some(old_entry) = reg.by_id.remove(&old_id) {
+                reg.by_fingerprint.remove(&(
+                    old_entry.rel_key,
+                    old_entry.file_size,
+                    old_entry.last_write_time,
+                ));
+            }
         }
 
-        let slot_id = reg.next_slot_id.max(1);
-        reg.next_slot_id = slot_id.wrapping_add(1).max(1);
+        let slot_id = Self::allocate_slot_id(&mut reg);
 
         reg.by_fingerprint.insert(fp, slot_id);
         reg.by_rel_key.insert(rel_key_lower.to_string(), slot_id);
@@ -496,6 +697,7 @@ impl VirtualFileSpaceBackend {
                 file_size,
                 persisted_size: file_size,
                 written_locally: false,
+                open_handles: 0,
                 pending_truncate: None,
                 pending_basic: None,
                 last_write_time,
@@ -505,6 +707,54 @@ impl VirtualFileSpaceBackend {
         slot_id
     }
 
+    pub fn acquire_open_handle(&self, slot_id: u32) {
+        if slot_id == 0 {
+            return;
+        }
+        if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+            entry.open_handles = entry.open_handles.saturating_add(1);
+        }
+    }
+
+    pub fn release_open_handle(&self, slot_id: u32) {
+        if slot_id == 0 {
+            return;
+        }
+        if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+            entry.open_handles = entry.open_handles.saturating_sub(1);
+        }
+    }
+
+    pub fn slot_path_and_rel(&self, slot_id: u32) -> Option<(String, PathBuf)> {
+        let reg = self.registry.read().unwrap();
+        let entry = reg.by_id.get(&slot_id)?;
+        Some((entry.rel_key.clone(), entry.full_path.clone()))
+    }
+
+    pub fn slot_write_lock(&self, slot_id: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.slot_writes[slot_id as usize % self.slot_writes.len()]
+            .lock()
+            .unwrap()
+    }
+
+    /// 供目录枚举覆盖：仅当槽位存在本地未落盘改动时返回逻辑大小，并透出待落盘基础属性/时间戳
+    pub(crate) fn slot_dir_overlay(&self, rel_key_lower: &str) -> Option<(Option<u64>, Option<PendingBasicInfo>)> {
+        let reg = self.registry.read().unwrap();
+        let id = reg.by_rel_key.get(rel_key_lower)?;
+        let e = reg.by_id.get(id)?;
+        let size_override = (e.written_locally
+            || e.pending_truncate.is_some()
+            || e.persisted_size != e.file_size)
+            .then_some(e.file_size);
+        let basic_override = e.pending_basic.clone().filter(|b| !b.is_empty());
+        if size_override.is_none() && basic_override.is_none() {
+            None
+        } else {
+            Some((size_override, basic_override))
+        }
+    }
+
+    #[cfg(test)]
     pub fn logical_size_by_rel(&self, rel_key_lower: &str) -> Option<u64> {
         let reg = self.registry.read().unwrap();
         let id = reg.by_rel_key.get(rel_key_lower)?;
@@ -621,16 +871,28 @@ impl VirtualFileSpaceBackend {
             return;
         }
         let mut reg = self.registry.write().unwrap();
-        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             entry
                 .pending_basic
                 .get_or_insert_with(PendingBasicInfo::default)
                 .merge(attrs, ctime, atime, wtime);
+            entry.written_locally = true;
             if let Some(wt) = wtime {
+                let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                 entry.last_write_time = wt;
+                let new_fp = (entry.rel_key.clone(), entry.file_size, wt);
+                Some((old_fp, new_fp))
+            } else {
+                None
             }
-            self.dirty_table.store(true, Ordering::Relaxed);
+        } else {
+            None
+        };
+        if let Some((old_fp, new_fp)) = updated_fps {
+            reg.by_fingerprint.remove(&old_fp);
+            reg.by_fingerprint.insert(new_fp, slot_id);
         }
+        self.dirty_table.store(true, Ordering::Relaxed);
     }
 
     pub fn resize_physical(&self, slot_id: u32, path: &Path, new_size: u64) -> io::Result<()> {
@@ -638,13 +900,14 @@ impl VirtualFileSpaceBackend {
         let (source_path, pending_truncate) = self.registry.read().unwrap().by_id.get(&slot_id)
             .map(|entry| (entry.full_path.clone(), entry.pending_truncate))
             .unwrap_or_else(|| (path.to_path_buf(), None));
-        self.apply_source_size_with_retry(slot_id, &source_path, pending_truncate, new_size)?;
+        let file = self.apply_source_size_with_retry(slot_id, &source_path, pending_truncate, new_size)?;
+        let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
         let mut reg = self.registry.write().unwrap();
         if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             entry.pending_truncate = None;
         }
         drop(reg);
-        self.update_slot_size(slot_id, new_size, None, true);
+        self.update_slot_size(slot_id, new_size, fresh_mtime, true);
         Ok(())
     }
 
@@ -728,7 +991,11 @@ impl VirtualFileSpaceBackend {
             unreachable!()
         });
         match deleted {
-            Ok(()) => { self.invalidate_rel_path(rel_key_lower); }
+            Ok(()) => {
+                if let Some((old_id, _)) = self.invalidate_rel_path(rel_key_lower) {
+                    self.recycle_retired_slot(old_id);
+                }
+            }
             Err(e) => {
                 crate::log_util::log_info(&format!("[Delete] 无法移除 {} 的缓存槽位：{e}", full_path.display()));
             }
@@ -742,6 +1009,7 @@ impl VirtualFileSpaceBackend {
         old_full: &Path,
         new_full: &Path,
         is_dir: bool,
+        replace_if_exists: bool,
         engine: &CacheEngine,
     ) -> io::Result<()> {
         // WinFsp serializes namespace changes and guards I/O on the file being
@@ -767,7 +1035,9 @@ impl VirtualFileSpaceBackend {
             engine.flush_from_client()?;
         }
 
-        let invalidated = {
+        let case_only = old_rel_lower == new_rel_lower;
+        let mut invalidated_slots = Vec::new();
+        engine.retire_deleted_file(|| {
             let _gate = self.io_gate.write().unwrap();
             let source_prefix = format!("{old_rel_lower}\\");
             let destination_prefix = format!("{new_rel_lower}\\");
@@ -782,7 +1052,7 @@ impl VirtualFileSpaceBackend {
                     for (key, &id) in &registry.by_rel_key {
                         if matches_path(key, old_rel_lower, &source_prefix) {
                             moving.push((key.clone(), id));
-                        } else if matches_path(key, new_rel_lower, &destination_prefix) {
+                        } else if !case_only && matches_path(key, new_rel_lower, &destination_prefix) {
                             replaced.push((key.clone(), id));
                         }
                     }
@@ -790,7 +1060,7 @@ impl VirtualFileSpaceBackend {
                 } else {
                     let lookup = |key: &str| registry.by_rel_key.get(key).map(|&id| (key.to_owned(), id));
                     let moving = lookup(old_rel_lower).into_iter().collect();
-                    let replaced = if old_rel_lower == new_rel_lower {
+                    let replaced = if case_only {
                         Vec::new()
                     } else {
                         lookup(new_rel_lower).into_iter().collect()
@@ -805,15 +1075,24 @@ impl VirtualFileSpaceBackend {
                 reads.entries.retain(|(id, _, _)| !ids.contains(id));
                 writes.entries.retain(|(id, _, _)| !ids.contains(id));
             }
-            fs::rename(old_full, new_full)?;
-            let invalidated: Vec<_> = replaced.iter()
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            let flags = if replace_if_exists || case_only {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                0
+            };
+            let old_w: Vec<u16> = old_full.as_os_str().encode_wide().chain(Some(0)).collect();
+            let new_w: Vec<u16> = new_full.as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe { MoveFileExW(old_w.as_ptr(), new_w.as_ptr(), flags) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let invalidated: Vec<_> = replaced
+                .iter()
                 .filter_map(|(key, _)| self.invalidate_rel_path(key))
                 .collect();
             let mut registry = self.registry.write().unwrap();
             for (key, id) in moving {
                 if let Some(entry) = registry.by_id.get_mut(&id) {
-                    // Keep source slot IDs stable across a rename so cache data,
-                    // later flushes and pending metadata follow the new path.
                     let old_fingerprint = (key.clone(), entry.file_size, entry.last_write_time);
                     let new_key = format!("{new_rel_lower}{}", &key[old_rel_lower.len()..]);
                     let suffix: PathBuf = entry.full_path.components().skip(old_full.components().count()).collect();
@@ -831,32 +1110,35 @@ impl VirtualFileSpaceBackend {
                     self.dirty_table.store(true, Ordering::Relaxed);
                 }
             }
-            invalidated
-        };
-        for (slot, size) in invalidated {
-            if size > 0 {
-                let _ = engine.trim(Self::virtual_offset(slot, 0), size);
-            }
+            invalidated_slots = invalidated;
+            Ok(invalidated_slots
+                .first()
+                .map(|&(slot, size)| (Self::virtual_offset(slot, 0), size, SLOT_OFFSET_MASK)))
+        })?;
+        for &(slot, size) in invalidated_slots.iter().skip(1) {
+            let _ = engine.trim(Self::virtual_offset(slot, 0), size.max(1));
+        }
+        for (slot, _) in invalidated_slots {
+            self.recycle_retired_slot(slot);
         }
         Ok(())
     }
 
-    /// 取出并关闭该槽位的写句柄，同时直接复用句柄读取 (file_size, last_write_time)，省去额外路径查盘
-    pub fn release_write_handle_with_meta(&self, slot_id: u32) -> Option<(u64, u64)> {
+    /// 取出并关闭该槽位的写句柄，并在关闭句柄【之后】从磁盘读取最新的 (file_size, last_write_time)，
+    /// 避免 Windows NTFS 在 CloseHandle 时推进 LastWriteTime 导致下次打开误判外部修改而整文件清空 L2！
+    pub fn release_write_handle_with_meta(&self, slot_id: u32, path: &Path) -> Option<(u64, u64)> {
         use std::os::windows::fs::MetadataExt;
         let handle = {
             let mut pool = self.write_pool.lock().unwrap();
-            let pos = pool.entries.iter().position(|(id, _, _)| *id == slot_id)?;
-            pool.entries.remove(pos).1
+            pool.entries
+                .iter()
+                .position(|(id, _, _)| *id == slot_id)
+                .map(|pos| pool.entries.remove(pos).1)
         };
-        let meta = handle.metadata().ok()?;
-        let res = (meta.file_size(), meta.last_write_time());
+        // 先 drop 句柄确保 NTFS 完成 CloseHandle 时的时间戳更新，再读取磁盘最终元数据
         drop(handle);
-        Some(res)
-    }
-
-    pub fn release_write_handle(&self, slot_id: u32) {
-        self.write_pool.lock().unwrap().evict_slot(slot_id);
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.file_size(), meta.last_write_time()))
     }
 
     pub fn release_all_handles(&self) {
@@ -905,32 +1187,75 @@ impl VirtualFileSpaceBackend {
                     rel_key: e.rel_key.clone(),
                     file_size: e.file_size,
                     last_write_time: e.last_write_time,
+                    persisted_size: Some(e.persisted_size),
+                    pending_truncate: e.pending_truncate,
+                    pending_basic: e.pending_basic.clone().filter(|b| !b.is_empty()),
                 })
                 .collect();
             (reg.next_slot_id, list)
         };
 
-        let mut payload = Vec::with_capacity(slots.len() * 48);
+        let mut payload = Vec::with_capacity(slots.len() * 64);
         let mut written_count: u32 = 0;
         for s in &slots {
             let key_bytes = s.rel_key.as_bytes();
             if key_bytes.len() > u16::MAX as usize {
                 continue;
             }
+            let mut flags = 0u8;
+            if s.pending_truncate.is_some() {
+                flags |= 0x01;
+            }
+            if let Some(ref b) = s.pending_basic {
+                if b.attrs.is_some() {
+                    flags |= 0x02;
+                }
+                if b.ctime.is_some() {
+                    flags |= 0x04;
+                }
+                if b.atime.is_some() {
+                    flags |= 0x08;
+                }
+                if b.wtime.is_some() {
+                    flags |= 0x10;
+                }
+            }
             payload.extend_from_slice(&s.slot_id.to_le_bytes());
             payload.extend_from_slice(&s.file_size.to_le_bytes());
+            payload.extend_from_slice(&s.persisted_size.unwrap_or(s.file_size).to_le_bytes());
             payload.extend_from_slice(&s.last_write_time.to_le_bytes());
+            payload.push(flags);
             payload.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
             payload.extend_from_slice(key_bytes);
+            if let Some(t) = s.pending_truncate {
+                payload.extend_from_slice(&t.to_le_bytes());
+            }
+            if let Some(ref b) = s.pending_basic {
+                if let Some(v) = b.attrs {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                if let Some(v) = b.ctime {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                if let Some(v) = b.atime {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                if let Some(v) = b.wtime {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+            }
             written_count = written_count.saturating_add(1);
         }
-        let crc = crc32_ieee(&payload);
-        let mut buf = Vec::with_capacity(20 + payload.len());
-        buf.extend_from_slice(SLOT_BIN_MAGIC);
-        buf.extend_from_slice(&next_slot_id.to_le_bytes());
-        buf.extend_from_slice(&written_count.to_le_bytes());
+        // V3 头部: magic(8) + crc32(4) + [next_slot_id(4) + count(4) + payload]，CRC 覆盖头部全部字段与负载
+        let mut body = Vec::with_capacity(8 + payload.len());
+        body.extend_from_slice(&next_slot_id.to_le_bytes());
+        body.extend_from_slice(&written_count.to_le_bytes());
+        body.extend_from_slice(&payload);
+        let crc = crc32_ieee(&body);
+        let mut buf = Vec::with_capacity(12 + body.len());
+        buf.extend_from_slice(SLOT_BIN_MAGIC_V3);
         buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&payload);
+        buf.extend_from_slice(&body);
 
         if let Some(parent) = self.slot_table_bin_path.parent() {
             fs::create_dir_all(parent)?;
@@ -951,29 +1276,77 @@ impl VirtualFileSpaceBackend {
         let (path, size, truncate, basic) = {
             let reg = self.registry.read().unwrap();
             let Some(entry) = reg.by_id.get(&slot_id) else { return Ok(()); };
+            let data_caught_up = flush_all_truncates || entry.persisted_size >= entry.file_size;
+            let basic_ready = flush_all_truncates
+                || (entry.persisted_size >= entry.file_size
+                    && entry.pending_truncate.is_none()
+                    && entry.open_handles == 0);
             (
                 entry.full_path.clone(),
                 entry.file_size,
-                entry.pending_truncate.filter(|_| flush_all_truncates || entry.persisted_size >= entry.file_size),
-                entry.pending_basic.clone().filter(|info| !info.is_empty()),
+                entry.pending_truncate.filter(|_| data_caught_up),
+                entry
+                    .pending_basic
+                    .clone()
+                    .filter(|info| !info.is_empty() && basic_ready),
             )
         };
         if let Some(cutoff) = truncate {
-            self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), size)?;
-            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+            let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), size)?;
+            let fresh_mtime = f.metadata().ok().map(|m| m.last_write_time());
+            let mut reg = self.registry.write().unwrap();
+            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if entry.file_size == size && entry.pending_truncate == Some(cutoff) {
                     entry.pending_truncate = None;
                     entry.persisted_size = size;
+                    if let Some(mt) = fresh_mtime.filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()) {
+                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                        entry.last_write_time = mt;
+                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some((old_fp, new_fp)) = updated_fp {
+                reg.by_fingerprint.remove(&old_fp);
+                reg.by_fingerprint.insert(new_fp, slot_id);
+                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         if let Some(info) = basic {
             let rw = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path).ok();
             apply_basic_info_to_disk(&path, &info, rw.as_deref())?;
-            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+            let disk_mtime = rw
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .or_else(|| fs::metadata(&path).ok())
+                .map(|m| m.last_write_time());
+            let mut reg = self.registry.write().unwrap();
+            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if entry.pending_basic.as_ref() == Some(&info) {
                     entry.pending_basic = None;
+                    if let Some(mt) = disk_mtime {
+                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                        entry.last_write_time = mt;
+                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some((old_fp, new_fp)) = updated_fp {
+                reg.by_fingerprint.remove(&old_fp);
+                reg.by_fingerprint.insert(new_fp, slot_id);
+                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -982,8 +1355,14 @@ impl VirtualFileSpaceBackend {
     fn sync_pending_items(&self, flush_all_truncates: bool, max_files: usize) -> io::Result<bool> {
         let files: Vec<_> = self.registry.read().unwrap().by_id.iter()
             .filter(|(_, entry)| {
-                entry.pending_basic.as_ref().is_some_and(|info| !info.is_empty())
-                    || (entry.pending_truncate.is_some() && (flush_all_truncates || entry.persisted_size >= entry.file_size))
+                let basic_ready = entry.pending_basic.as_ref().is_some_and(|info| !info.is_empty())
+                    && (flush_all_truncates
+                        || (entry.persisted_size >= entry.file_size
+                            && entry.pending_truncate.is_none()
+                            && entry.open_handles == 0));
+                let trunc_ready = entry.pending_truncate.is_some()
+                    && (flush_all_truncates || entry.persisted_size >= entry.file_size);
+                basic_ready || trunc_ready
             })
             .take(max_files)
             .map(|(&slot_id, _)| slot_id)
@@ -1035,7 +1414,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
         let slot_id = (offset >> SLOT_SHIFT) as u32;
         let reg = self.registry.read().unwrap();
         match reg.by_id.get(&slot_id) {
-            Some(e) => Self::virtual_offset(slot_id, e.file_size),
+            Some(e) => ((slot_id as u64) << SLOT_SHIFT) + e.file_size.min(MAX_SLOT_FILE_SIZE),
             None => offset,
         }
     }
@@ -1049,8 +1428,10 @@ impl BlockBackend for VirtualFileSpaceBackend {
             match reg.by_id.get(&slot_id) {
                 Some(e) => (e.full_path.clone(), e.persisted_size),
                 None => {
-                    buf.fill(0);
-                    return Ok(());
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "无法定位待读取的源文件槽位",
+                    ));
                 }
             }
         };
@@ -1111,12 +1492,33 @@ impl BlockBackend for VirtualFileSpaceBackend {
         }
 
         let end_off = file_off + write_len as u64;
+        let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
         {
             let mut reg = self.registry.write().unwrap();
-            if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if end_off > entry.persisted_size {
                     entry.persisted_size = end_off;
                 }
+                if let Some(mt) = fresh_mtime
+                    .filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none())
+                {
+                    if entry.last_write_time != mt {
+                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                        entry.last_write_time = mt;
+                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((old_fp, new_fp)) = updated_fp {
+                reg.by_fingerprint.remove(&old_fp);
+                reg.by_fingerprint.insert(new_fp, slot_id);
+                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -1128,11 +1530,62 @@ impl BlockBackend for VirtualFileSpaceBackend {
         // behind metadata updates for the entire file registry.
         let more_ready = self.sync_pending_items(false, 32)?;
         // 回收空闲超过 2 秒的写句柄与超过 5 秒的读句柄，防止其他设备/程序访问 NAS 或本地文件时发生句柄占用冲突！
-        self.write_pool
+        // 关闭写句柄后刷新对应槽位的 post-close NTFS last_write_time，杜绝下次打开误判外部修改！
+        let evicted_writers = self
+            .write_pool
             .lock()
             .unwrap()
             .evict_idle(std::time::Duration::from_secs(2));
-        self.read_pool
+        if !evicted_writers.is_empty() {
+            let candidates: Vec<(u32, PathBuf)> = {
+                let reg = self.registry.read().unwrap();
+                evicted_writers
+                    .into_iter()
+                    .filter_map(|slot_id| {
+                        let e = reg.by_id.get(&slot_id)?;
+                        if e.pending_truncate.is_none()
+                            && e.pending_basic.as_ref().and_then(|b| b.wtime).is_none()
+                            && e.persisted_size >= e.file_size
+                        {
+                            Some((slot_id, e.full_path.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let refreshed: Vec<(u32, u64)> = candidates
+                .into_iter()
+                .filter_map(|(slot_id, path)| {
+                    fs::metadata(&path).ok().map(|m| (slot_id, m.last_write_time()))
+                })
+                .collect();
+            if !refreshed.is_empty() {
+                let mut reg = self.registry.write().unwrap();
+                for (slot_id, mt) in refreshed {
+                    let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                        if entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()
+                            && entry.last_write_time != mt
+                        {
+                            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                            entry.last_write_time = mt;
+                            Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((old_fp, new_fp)) = updated_fp {
+                        reg.by_fingerprint.remove(&old_fp);
+                        reg.by_fingerprint.insert(new_fp, slot_id);
+                        self.dirty_table.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let _ = self
+            .read_pool
             .lock()
             .unwrap()
             .evict_idle(std::time::Duration::from_secs(5));
@@ -1142,18 +1595,62 @@ impl BlockBackend for VirtualFileSpaceBackend {
 
     fn flush(&self) -> io::Result<()> {
         self.sync_pending_items(true, usize::MAX)?;
-        let handles: Vec<Arc<File>> = self
-            .write_pool
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .map(|(_, f, _)| Arc::clone(f))
-            .collect();
-        for f in handles {
+        let handles: Vec<(u32, Arc<File>)> = {
+            let mut pool = self.write_pool.lock().unwrap();
+            pool.entries.drain(..).map(|(id, f, _)| (id, f)).collect()
+        };
+        let mut flushed_slots = Vec::with_capacity(handles.len());
+        for (slot_id, f) in handles {
             f.sync_data()?;
+            flushed_slots.push(slot_id);
+            // 先 drop 句柄确保 NTFS 完成 CloseHandle 时间戳更新，再读取磁盘最终元数据
+            drop(f);
         }
-        self.write_pool.lock().unwrap().clear();
+        if !flushed_slots.is_empty() {
+            let candidates: Vec<(u32, PathBuf)> = {
+                let reg = self.registry.read().unwrap();
+                flushed_slots
+                    .into_iter()
+                    .filter_map(|slot_id| {
+                        let e = reg.by_id.get(&slot_id)?;
+                        if e.pending_basic.as_ref().and_then(|b| b.wtime).is_none() {
+                            Some((slot_id, e.full_path.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let refreshed: Vec<(u32, u64)> = candidates
+                .into_iter()
+                .filter_map(|(slot_id, path)| {
+                    fs::metadata(&path).ok().map(|m| (slot_id, m.last_write_time()))
+                })
+                .collect();
+            if !refreshed.is_empty() {
+                let mut reg = self.registry.write().unwrap();
+                for (slot_id, mt) in refreshed {
+                    let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                        if entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()
+                            && entry.last_write_time != mt
+                        {
+                            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                            entry.last_write_time = mt;
+                            Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((old_fp, new_fp)) = updated_fp {
+                        reg.by_fingerprint.remove(&old_fp);
+                        reg.by_fingerprint.insert(new_fp, slot_id);
+                        self.dirty_table.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         self.save_slot_table()
     }
 
@@ -1201,7 +1698,7 @@ mod tests {
             prefetch: PrefetchConfig::default(),
         };
         let engine = Arc::new(CacheEngine::new(config, Arc::clone(&backend) as Arc<dyn BlockBackend>).unwrap());
-        backend.rename_path_safely("old", "new", &source, &destination, true, &engine).unwrap();
+        backend.rename_path_safely("old", "new", &source, &destination, true, true, &engine).unwrap();
         assert_eq!(backend.logical_size_by_rel("old\\payload.bin"), None);
         assert_eq!(backend.logical_size_by_rel("new\\payload.bin"), Some(7));
         engine.flush_file_from_client(|| backend.flush_file(slot_id, true)).unwrap();
@@ -1688,6 +2185,110 @@ mod tests {
 
         engine.shutdown().unwrap();
         drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_through_partial_update_preserves_other_cached_blocks_on_reopen() {
+        use turbocache_core::{
+            BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig, GatherInterval,
+            PrefetchConfig, TargetBackendConfig,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "turbocache-wt-preserve-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("big.bin");
+        fs::write(&file_path, vec![0x33u8; 64 * 1024]).unwrap();
+
+        let vfs = Arc::new(VirtualFileSpaceBackend::new(
+            dir.clone(),
+            dir.join("slots.bin"),
+        ));
+        let cfg = CacheTaskConfig {
+            id: "wt-preserve".into(),
+            name: "wt-preserve".into(),
+            target: TargetBackendConfig::DirectoryProxy {
+                source_dir: dir.clone(),
+                mount_point: None,
+            },
+            block_size: BlockSize::Kb16,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(dir.join("l2.tcl2")),
+            l2_size_mb: 4,
+            l2_auto_size: false,
+            l2_read_ratio_percent: Some(100),
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig {
+                enabled: false,
+                ..DeferWriteConfig::default()
+            },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+
+        let m0 = fs::metadata(&file_path).unwrap();
+        let (slot_id, sz) = vfs.resolve_slot_for_open(
+            "big.bin",
+            &file_path,
+            m0.file_size(),
+            m0.last_write_time(),
+            &engine,
+        );
+        assert_eq!(sz, 64 * 1024);
+
+        // 1. 冷读整个 64 KiB 文件（4 个 16 KiB 块）进入 L2
+        let mut buf = vec![0u8; 64 * 1024];
+        engine
+            .read(VirtualFileSpaceBackend::virtual_offset(slot_id, 0), &mut buf)
+            .unwrap();
+        for _ in 0..100 {
+            if engine.metrics_snapshot().l2_used_bytes == 64 * 1024 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(engine.metrics_snapshot().l2_used_bytes, 64 * 1024);
+
+        // 2. 直写更新第 0 块（仅 16 KiB），关闭写句柄后用 post-close 元数据更新槽位
+        vfs.acquire_open_handle(slot_id);
+        engine
+            .write(
+                VirtualFileSpaceBackend::virtual_offset(slot_id, 0),
+                &[0x77u8; 16 * 1024],
+            )
+            .unwrap();
+        let (sz_after, mt_after) = vfs
+            .release_write_handle_with_meta(slot_id, &file_path)
+            .unwrap();
+        vfs.update_slot_size(slot_id, sz_after, Some(mt_after), true);
+        vfs.release_open_handle(slot_id);
+
+        // 3. 重新打开文件（甚至传入旧的陈旧时间戳模拟 250ms meta_cache 命中）：
+        //    不得误判外部修改而把其余 3 个未改动的 16 KiB L2 块清空！
+        let (reopened_slot, _) = vfs.resolve_slot_for_open(
+            "big.bin",
+            &file_path,
+            m0.file_size(),
+            m0.last_write_time(),
+            &engine,
+        );
+        assert_eq!(reopened_slot, slot_id);
+        assert_eq!(
+            engine.metrics_snapshot().l2_used_bytes,
+            48 * 1024,
+            "仅被写入的第 0 块失效，其余 48 KiB 干净 L2 块必须完整保留"
+        );
+
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(vfs);
         let _ = fs::remove_dir_all(&dir);
     }
 }

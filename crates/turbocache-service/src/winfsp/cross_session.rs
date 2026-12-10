@@ -11,6 +11,7 @@ pub(crate) struct CrossSessionDriveLink {
     drive_colon: String,
     target_device: String,
     explorer_defined: bool,
+    explorer_token: isize,
     global_link_handle: isize,
 }
 
@@ -102,22 +103,18 @@ impl CrossSessionDriveLink {
         }
     }
 
-    fn define_in_explorer_session(drive_colon: &str, target_device: &str, remove: bool) -> bool {
+    fn capture_explorer_impersonation_token() -> Option<(u32, isize, Option<u64>, Option<u64>)> {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const TOKEN_DUPLICATE: u32 = 0x0002;
         const TOKEN_QUERY: u32 = 0x0008;
         const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
         const SECURITY_IMPERSONATION: u32 = 2;
         const TOKEN_IMPERSONATION: u32 = 2;
-        const DDD_RAW_TARGET_PATH: u32 = 0x0000_0001;
-        const DDD_REMOVE_DEFINITION: u32 = 0x0000_0002;
-        const DDD_EXACT_MATCH_ON_REMOVE: u32 = 0x0000_0004;
-        const DDD_NO_BROADCAST_SYSTEM: u32 = 0x0000_0008;
 
         unsafe {
             let Some(pid) = Self::find_explorer_pid() else {
                 crate::log_util::log_info("[CrossSession] 未找到 explorer.exe 进程");
-                return false;
+                return None;
             };
             let h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h_proc == 0 {
@@ -125,7 +122,7 @@ impl CrossSessionDriveLink {
                 crate::log_util::log_info(&format!(
                     "[CrossSession] OpenProcess(explorer pid={pid}) 失败 err={err}"
                 ));
-                return false;
+                return None;
             }
             let mut h_tok: isize = 0;
             let ok_tok = OpenProcessToken(h_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut h_tok);
@@ -135,7 +132,7 @@ impl CrossSessionDriveLink {
                 crate::log_util::log_info(&format!(
                     "[CrossSession] OpenProcessToken(explorer pid={pid}) 失败 err={err}"
                 ));
-                return false;
+                return None;
             }
 
             let cur_luid = Self::current_auth_luid();
@@ -146,7 +143,7 @@ impl CrossSessionDriveLink {
                     "[CrossSession] 与 explorer(pid={pid}) 同一登录会话 LUID={:?}，跳过跨会话映射",
                     cur_luid
                 ));
-                return false;
+                return None;
             }
 
             let mut imp_tok: isize = 0;
@@ -164,38 +161,76 @@ impl CrossSessionDriveLink {
                 crate::log_util::log_info(&format!(
                     "[CrossSession] DuplicateTokenEx(explorer pid={pid}) 失败 err={err}"
                 ));
-                return false;
+                return None;
             }
+            Some((pid, imp_tok, cur_luid, exp_luid))
+        }
+    }
 
+    /// 在独立短生命周期线程中执行令牌冒充与 DefineDosDeviceW，确保即使 RevertToSelf 失败也绝不污染主/工作线程
+    fn run_define_with_token(imp_tok: isize, drive_colon: &str, target_device: &str, remove: bool) -> (bool, u32) {
+        const DDD_RAW_TARGET_PATH: u32 = 0x0000_0001;
+        const DDD_REMOVE_DEFINITION: u32 = 0x0000_0002;
+        const DDD_EXACT_MATCH_ON_REMOVE: u32 = 0x0000_0004;
+        const DDD_NO_BROADCAST_SYSTEM: u32 = 0x0000_0008;
+
+        let drv = drive_colon.to_string();
+        let tgt = target_device.to_string();
+        std::thread::spawn(move || unsafe {
             let ok_imp = ImpersonateLoggedOnUser(imp_tok);
-            let mut defined = false;
-            let mut ddd_err = 0u32;
-            if ok_imp != 0 {
-                let drv_w: Vec<u16> = OsStr::new(drive_colon).encode_wide().chain(Some(0)).collect();
-                let tgt_w: Vec<u16> = OsStr::new(target_device).encode_wide().chain(Some(0)).collect();
-                let flags = if remove {
-                    DDD_RAW_TARGET_PATH
-                        | DDD_REMOVE_DEFINITION
-                        | DDD_EXACT_MATCH_ON_REMOVE
-                        | DDD_NO_BROADCAST_SYSTEM
-                } else {
-                    DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM
-                };
-                defined = DefineDosDeviceW(flags, drv_w.as_ptr(), tgt_w.as_ptr()) != 0;
-                if !defined {
-                    ddd_err = GetLastError();
-                }
-                RevertToSelf();
-            } else {
-                ddd_err = GetLastError();
+            if ok_imp == 0 {
+                return (false, GetLastError());
             }
-            CloseHandle(imp_tok);
+            let drv_w: Vec<u16> = OsStr::new(&drv).encode_wide().chain(Some(0)).collect();
+            let tgt_w: Vec<u16> = OsStr::new(&tgt).encode_wide().chain(Some(0)).collect();
+            let flags = if remove {
+                DDD_RAW_TARGET_PATH
+                    | DDD_REMOVE_DEFINITION
+                    | DDD_EXACT_MATCH_ON_REMOVE
+                    | DDD_NO_BROADCAST_SYSTEM
+            } else {
+                DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM
+            };
+            let defined = DefineDosDeviceW(flags, drv_w.as_ptr(), tgt_w.as_ptr()) != 0;
+            let ddd_err = if defined { 0 } else { GetLastError() };
+            if RevertToSelf() == 0 {
+                crate::log_util::log_info(&format!(
+                    "[CrossSession] RevertToSelf 失败 err={}（隔离线程退出自动回收）",
+                    GetLastError()
+                ));
+            }
+            (defined, ddd_err)
+        })
+        .join()
+        .unwrap_or((false, 0))
+    }
 
+    fn define_in_explorer_session(
+        drive_colon: &str,
+        target_device: &str,
+        remove: bool,
+        saved_token: Option<isize>,
+    ) -> (bool, isize) {
+        if let Some(tok) = saved_token.filter(|&t| t != 0) {
+            let (defined, ddd_err) = Self::run_define_with_token(tok, drive_colon, target_device, remove);
             crate::log_util::log_info(&format!(
-                "[CrossSession] explorer(pid={pid}) remove={remove} {drive_colon} -> {target_device}: ok={defined} err={ddd_err} (cur_luid={:?} exp_luid={:?})",
-                cur_luid, exp_luid
+                "[CrossSession] saved_token remove={remove} {drive_colon} -> {target_device}: ok={defined} err={ddd_err}"
             ));
-            defined
+            return (defined, tok);
+        }
+        let Some((pid, imp_tok, cur_luid, exp_luid)) = Self::capture_explorer_impersonation_token() else {
+            return (false, 0);
+        };
+        let (defined, ddd_err) = Self::run_define_with_token(imp_tok, drive_colon, target_device, remove);
+        crate::log_util::log_info(&format!(
+            "[CrossSession] explorer(pid={pid}) remove={remove} {drive_colon} -> {target_device}: ok={defined} err={ddd_err} (cur_luid={:?} exp_luid={:?})",
+            cur_luid, exp_luid
+        ));
+        if defined && !remove {
+            (true, imp_tok)
+        } else {
+            unsafe { CloseHandle(imp_tok) };
+            (defined, 0)
         }
     }
 
@@ -300,8 +335,8 @@ impl CrossSessionDriveLink {
             crate::volume_takeover::is_elevated()
         ));
 
-        let explorer_defined =
-            Self::define_in_explorer_session(&drive_colon, &target_device, false);
+        let (explorer_defined, explorer_token) =
+            Self::define_in_explorer_session(&drive_colon, &target_device, false, None);
 
         let global_link_handle = if !explorer_defined && crate::volume_takeover::is_elevated() {
             Self::create_global_symlink(&drive_colon, &target_device)
@@ -315,9 +350,13 @@ impl CrossSessionDriveLink {
                 drive_colon,
                 target_device,
                 explorer_defined,
+                explorer_token,
                 global_link_handle,
             })
         } else {
+            if explorer_token != 0 {
+                unsafe { CloseHandle(explorer_token) };
+            }
             None
         }
     }
@@ -382,9 +421,19 @@ impl CrossSessionDriveLink {
     pub fn unpublish(&mut self) {
         let mut changed = false;
         if self.explorer_defined {
-            let _ = Self::define_in_explorer_session(&self.drive_colon, &self.target_device, true);
+            let saved = (self.explorer_token != 0).then_some(self.explorer_token);
+            let (ok, _) = Self::define_in_explorer_session(&self.drive_colon, &self.target_device, true, saved);
+            if !ok && saved.is_some() {
+                let _ = Self::define_in_explorer_session(&self.drive_colon, &self.target_device, true, None);
+            }
             self.explorer_defined = false;
             changed = true;
+        }
+        if self.explorer_token != 0 {
+            unsafe {
+                CloseHandle(self.explorer_token);
+            }
+            self.explorer_token = 0;
         }
         if self.global_link_handle != 0 {
             unsafe {
@@ -396,5 +445,11 @@ impl CrossSessionDriveLink {
         if changed {
             Self::broadcast_drive_change(&self.drive_colon, false);
         }
+    }
+}
+
+impl Drop for CrossSessionDriveLink {
+    fn drop(&mut self) {
+        self.unpublish();
     }
 }

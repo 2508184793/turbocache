@@ -1,11 +1,13 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using TurboCache.Wpf.Models;
 using TurboCache.Wpf.Services;
 
@@ -13,14 +15,24 @@ namespace TurboCache.Wpf.Windows
 {
     public partial class L2ManagerWindow : Window
     {
+        private const int ClipboardBusy = unchecked((int)0x800401D0);
         private readonly ApiClient _api;
         private L2StorageVolume _editingVolume;
+        private bool _isClosed;
+        private bool _busy;
 
         public L2ManagerWindow(ApiClient api)
         {
             InitializeComponent();
             _api = api;
+            Closed += (_, __) => _isClosed = true;
             Loaded += async (_, __) => await LoadAsync();
+        }
+
+        private void ShowDialogMessage(string text, string caption, MessageBoxButton buttons, MessageBoxImage icon)
+        {
+            if (_isClosed) return;
+            MessageBox.Show(this, text, caption, buttons, icon);
         }
 
         private void BtnBrowseL2_Click(object sender, RoutedEventArgs e)
@@ -38,11 +50,13 @@ namespace TurboCache.Wpf.Windows
         {
             try
             {
-                GridL2.ItemsSource = await _api.GetL2StoragesAsync();
+                var list = await _api.GetL2StoragesAsync();
+                if (_isClosed) return;
+                GridL2.ItemsSource = list;
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "加载失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowDialogMessage(ex.Message, "加载失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -59,7 +73,7 @@ namespace TurboCache.Wpf.Windows
             ChkSharedL2.IsEnabled = false;
             BtnCreate.Content = "保存修改";
             BtnCancelEdit.Visibility = Visibility.Visible;
-            TxtFormHint.Text = $"正在编辑「{vol.name}」：可直接修改名称或调整容量（MB），保存后立即生效。";
+            TxtFormHint.Text = $"正在编辑「{vol.name}」：可直接修改名称或调整容量（MiB），保存后立即生效。";
             TxtFormHint.Foreground = new SolidColorBrush(Color.FromRgb(15, 108, 189));
             CardForm.BorderBrush = new SolidColorBrush(Color.FromRgb(15, 108, 189));
             TxtL2Name.Focus();
@@ -87,23 +101,26 @@ namespace TurboCache.Wpf.Windows
 
         private async void BtnCreate_Click(object sender, RoutedEventArgs e)
         {
+            if (_busy) return;
             if (!long.TryParse(TxtL2Size.Text, out long mb) || mb < 16)
             {
-                MessageBox.Show(this, "容量至少为 16 MB。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowDialogMessage("容量至少为 16 MiB。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
             if (string.IsNullOrWhiteSpace(TxtL2Name.Text))
             {
-                MessageBox.Show(this, "请输入名称。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowDialogMessage("请输入名称。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
+            _busy = true;
             BtnCreate.IsEnabled = false;
             try
             {
                 if (_editingVolume != null)
                 {
                     await _api.UpdateL2StorageAsync(_editingVolume.id, TxtL2Name.Text.Trim(), mb);
+                    if (_isClosed) return;
                     ExitEditMode();
                     await LoadAsync();
                 }
@@ -111,30 +128,40 @@ namespace TurboCache.Wpf.Windows
                 {
                     if (string.IsNullOrWhiteSpace(TxtL2Path.Text))
                     {
-                        MessageBox.Show(this, "请选择缓存文件所在的文件夹。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        ShowDialogMessage("请选择缓存文件所在的文件夹。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
                     await _api.CreateL2StorageAsync(TxtL2Name.Text.Trim(), TxtL2Path.Text.Trim(), mb, ChkSharedL2.IsChecked == true);
+                    if (_isClosed) return;
                     TxtL2Path.Clear();
                     await LoadAsync();
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, _editingVolume != null ? "保存失败" : "创建失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowDialogMessage(ex.Message, _editingVolume != null ? "保存失败" : "创建失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
             {
-                BtnCreate.IsEnabled = true;
+                _busy = false;
+                if (!_isClosed) BtnCreate.IsEnabled = true;
             }
+        }
+
+        private static DependencyObject GetParentObject(DependencyObject child)
+        {
+            if (child == null) return null;
+            if (child is Visual || child is Visual3D) return VisualTreeHelper.GetParent(child);
+            if (child is ContentElement ce) return ContentOperations.GetParent(ce) ?? LogicalTreeHelper.GetParent(ce);
+            return LogicalTreeHelper.GetParent(child);
         }
 
         private void GridL2_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
         {
-            var dep = (DependencyObject)e.OriginalSource;
+            var dep = e.OriginalSource as DependencyObject;
             while (dep != null && !(dep is DataGridRow))
             {
-                dep = VisualTreeHelper.GetParent(dep);
+                dep = GetParentObject(dep);
             }
             if (dep is DataGridRow row)
             {
@@ -152,10 +179,11 @@ namespace TurboCache.Wpf.Windows
             }
             bool isBound = !string.IsNullOrEmpty(vol.used_by_task_id);
             bool multiple = vol.used_by_task_ids.Count > 1;
-            MenuUnbindL2.IsEnabled = isBound && !multiple;
+            MenuUnbindL2.IsEnabled = isBound && !multiple && !_busy;
             MenuUnbindL2.Header = multiple ? "请在对应任务中解绑此存储"
                 : isBound ? $"解除任务绑定 ({vol.used_by_task_id})" : "解除任务绑定（当前未绑定）";
-            MenuDeleteL2.IsEnabled = !isBound;
+            MenuDeleteL2.IsEnabled = !isBound && !_busy;
+            MenuClearL2.IsEnabled = !_busy;
         }
 
         private void GridL2_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -176,34 +204,46 @@ namespace TurboCache.Wpf.Windows
 
         private async void MenuClearL2_Click(object sender, RoutedEventArgs e)
         {
-            if (!(GridL2.SelectedItem is L2StorageVolume vol)) return;
+            if (_busy || !(GridL2.SelectedItem is L2StorageVolume vol)) return;
             if (MessageBox.Show(this, $"确定清空「{vol.name}」内的所有缓存数据？（不会删除该存储卷及任务绑定）",
                 "清空 L2 缓存", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            _busy = true;
             try
             {
                 await _api.ClearL2StorageAsync(vol.id);
-                MessageBox.Show(this, $"已清空「{vol.name}」的缓存数据。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (_isClosed) return;
+                ShowDialogMessage($"已清空「{vol.name}」的缓存数据。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
                 await LoadAsync();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "清空失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowDialogMessage(ex.Message, "清空失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _busy = false;
             }
         }
 
         private async void MenuUnbindL2_Click(object sender, RoutedEventArgs e)
         {
-            if (!(GridL2.SelectedItem is L2StorageVolume vol) || string.IsNullOrEmpty(vol.used_by_task_id)) return;
+            if (_busy || !(GridL2.SelectedItem is L2StorageVolume vol) || string.IsNullOrEmpty(vol.used_by_task_id)) return;
             if (MessageBox.Show(this, $"确定从任务「{vol.used_by_task_id}」解除此 L2 存储的绑定？",
                 "解除绑定", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            _busy = true;
             try
             {
                 await _api.UnbindL2StorageAsync(vol.id);
+                if (_isClosed) return;
                 await LoadAsync();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "解绑失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowDialogMessage(ex.Message, "解绑失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                _busy = false;
             }
         }
 
@@ -221,37 +261,57 @@ namespace TurboCache.Wpf.Windows
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowDialogMessage(ex.Message, "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
-        private void MenuCopyPath_Click(object sender, RoutedEventArgs e)
+        private async void MenuCopyPath_Click(object sender, RoutedEventArgs e)
         {
-            if (GridL2.SelectedItem is L2StorageVolume vol && !string.IsNullOrWhiteSpace(vol.path))
+            if (!(GridL2.SelectedItem is L2StorageVolume vol) || string.IsNullOrWhiteSpace(vol.path)) return;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                Clipboard.SetText(vol.path);
+                try
+                {
+                    Clipboard.SetText(vol.path);
+                    return;
+                }
+                catch (ExternalException ex) when (ex.ErrorCode == ClipboardBusy && attempt < 4)
+                {
+                    await Task.Delay(60 * (attempt + 1));
+                }
+                catch (ExternalException)
+                {
+                    ShowDialogMessage("剪贴板正被其他程序占用，请稍后重试。", "复制失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
             }
         }
 
         private async void BtnDelete_Click(object sender, RoutedEventArgs e)
         {
-            if (!(GridL2.SelectedItem is L2StorageVolume vol)) return;
+            if (_busy || !(GridL2.SelectedItem is L2StorageVolume vol)) return;
             if (!string.IsNullOrEmpty(vol.used_by_task_id))
             {
-                MessageBox.Show(this, "该存储正在被任务使用，请先右键「解除任务绑定」或在任务中关闭 L2。", "L2 存储正在使用", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowDialogMessage("该存储正在被任务使用，请先右键「解除任务绑定」或在任务中关闭 L2。", "L2 存储正在使用", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             if (MessageBox.Show(this, $"删除「{vol.name}」及其缓存文件？", "删除 L2 存储", MessageBoxButton.YesNo,
                 MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            _busy = true;
             try
             {
                 if (_editingVolume != null && _editingVolume.id == vol.id) ExitEditMode();
                 await _api.DeleteL2StorageAsync(vol.id);
+                if (_isClosed) return;
                 await LoadAsync();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "删除失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowDialogMessage(ex.Message, "删除失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _busy = false;
             }
         }
 

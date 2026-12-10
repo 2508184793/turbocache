@@ -107,16 +107,32 @@ fn main() {
         data_dir.display()
     );
 
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    const MAX_CONCURRENT_CONNS: usize = 64;
     while !shutdown_flag.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                    drop(stream);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
                 let st = Arc::clone(&state);
                 let sf = Arc::clone(&shutdown_flag);
                 let tok = Arc::clone(&auth_token);
+                let conns = Arc::clone(&active_conns);
+                conns.fetch_add(1, Ordering::AcqRel);
                 thread::spawn(move || {
+                    struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ConnGuard(conns);
                     api::handle_connection(stream, st, sf, tok);
                 });
             }
@@ -152,6 +168,8 @@ fn main() {
 fn default_data_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local).join("TurboCache")
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join("data")
     } else {
         PathBuf::from("data")
     }

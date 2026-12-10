@@ -3,10 +3,13 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using TurboCache.Wpf.Models;
@@ -18,6 +21,9 @@ namespace TurboCache.Wpf.Windows
 {
     public partial class MainWindow : Window
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
         private const int WM_DEVICECHANGE = 0x0219;
         private const int DBT_DEVNODES_CHANGED = 0x0007;
         private const int DBT_DEVICEARRIVAL = 0x8000;
@@ -35,6 +41,8 @@ namespace TurboCache.Wpf.Windows
         private string _deviceActionMessage;
         private bool _refreshing;
         private bool _exiting;
+        private bool _actionBusy;
+        private bool _trayFlushing;
 
         private Forms.NotifyIcon _trayIcon;
         private Forms.MenuItem _itemAutoStart;
@@ -74,7 +82,7 @@ namespace TurboCache.Wpf.Windows
         {
             if (msg == WM_DEVICECHANGE && !_exiting)
             {
-                int evt = wParam.ToInt32();
+                int evt = unchecked((int)wParam.ToInt64());
                 if (evt == DBT_DEVICEARRIVAL
                     || evt == DBT_DEVICEREMOVECOMPLETE
                     || evt == DBT_DEVNODES_CHANGED)
@@ -92,8 +100,8 @@ namespace TurboCache.Wpf.Windows
             {
                 try
                 {
-                    // 系统即将进入睡眠/休眠：同步触发启用了睡眠刷盘的任务将脏数据安全落盘
-                    _api.FlushAllAsync(sleepOnly: true).Wait(30000);
+                    // 系统即将进入睡眠/休眠：在线程池上触发睡眠刷盘并限时等待，避免 UI SynchronizationContext 死锁
+                    Task.Run(() => _api.FlushAllAsync(sleepOnly: true)).Wait(TimeSpan.FromSeconds(15));
                 }
                 catch { }
             }
@@ -132,6 +140,8 @@ namespace TurboCache.Wpf.Windows
             var itemFlush = new Forms.MenuItem("立即全部刷盘 (Flush)");
             itemFlush.Click += async (_, __) =>
             {
+                if (_trayFlushing || _exiting) return;
+                _trayFlushing = true;
                 try
                 {
                     await _api.FlushAllAsync(sleepOnly: false);
@@ -141,11 +151,15 @@ namespace TurboCache.Wpf.Windows
                 {
                     _trayIcon?.ShowBalloonTip(2500, "TurboCache 刷盘告警", ex.Message, Forms.ToolTipIcon.Warning);
                 }
+                finally
+                {
+                    _trayFlushing = false;
+                }
             };
 
             _itemAutoStart = new Forms.MenuItem("开机自动启动（免 UAC 弹窗）")
             {
-                Checked = AutoStartManager.IsEnabled()
+                Checked = false
             };
             _itemAutoStart.Click += async (_, __) => await ToggleAutoStartAsync();
 
@@ -159,7 +173,7 @@ namespace TurboCache.Wpf.Windows
                         "TurboCache", "service.log");
                     if (System.IO.File.Exists(logPath))
                     {
-                        System.Diagnostics.Process.Start("notepad.exe", logPath);
+                        System.Diagnostics.Process.Start("notepad.exe", $"\"{logPath}\"");
                     }
                     else
                     {
@@ -217,7 +231,18 @@ namespace TurboCache.Wpf.Windows
                 {
                     g.FillEllipse(bg, 2, 2, 28, 28);
                 }
-                return Drawing.Icon.FromHandle(bmp.GetHicon());
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (var temp = Drawing.Icon.FromHandle(hIcon))
+                    {
+                        return (Drawing.Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
             }
         }
 
@@ -254,41 +279,52 @@ namespace TurboCache.Wpf.Windows
 
         private async Task ToggleAutoStartAsync()
         {
-            bool currentlyEnabled = AutoStartManager.IsEnabled();
-            if (!ApiClient.IsCurrentProcessAdmin())
-            {
-                var action = currentlyEnabled ? "取消" : "开启";
-                if (MessageBox.Show(
-                    $"{action}「开机免 UAC 弹窗自动启动」需要管理员权限写入 Windows 任务计划程序。\n\n是否立即以管理员身份重启 TurboCache？",
-                    "需要管理员权限",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question) == MessageBoxResult.Yes)
-                {
-                    await RestartAsAdministratorAsync();
-                }
-                return;
-            }
+            if (_actionBusy || _exiting) return;
+            _actionBusy = true;
             try
             {
-                if (currentlyEnabled)
+                bool currentlyEnabled = await Task.Run(() => AutoStartManager.IsEnabled());
+                if (!ApiClient.IsCurrentProcessAdmin())
                 {
-                    AutoStartManager.Disable();
-                    if (_itemAutoStart != null) _itemAutoStart.Checked = false;
-                    TxtStatus.Text = "已关闭开机自动启动";
-                    _trayIcon?.ShowBalloonTip(1500, "TurboCache", "已关闭开机自动启动。", Forms.ToolTipIcon.Info);
+                    var action = currentlyEnabled ? "取消" : "开启";
+                    RestoreFromTray();
+                    if (MessageBox.Show(
+                        this,
+                        $"{action}「开机免 UAC 弹窗自动启动」需要管理员权限写入 Windows 任务计划程序。\n\n是否立即以管理员身份重启 TurboCache？",
+                        "需要管理员权限",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question) == MessageBoxResult.Yes)
+                    {
+                        await RestartAsAdministratorAsync();
+                    }
+                    return;
                 }
-                else
+                try
                 {
-                    var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-                    AutoStartManager.Enable(exePath);
-                    if (_itemAutoStart != null) _itemAutoStart.Checked = true;
-                    TxtStatus.Text = "已开启开机自动启动（开机后免 UAC 弹窗静默驻留托盘并自动接管加速盘）";
-                    _trayIcon?.ShowBalloonTip(2000, "TurboCache", "已开启开机自动启动（免 UAC 弹窗，开机静默生效）。", Forms.ToolTipIcon.Info);
+                    if (currentlyEnabled)
+                    {
+                        await Task.Run(() => AutoStartManager.Disable());
+                        if (_itemAutoStart != null) _itemAutoStart.Checked = false;
+                        TxtStatus.Text = "已关闭开机自动启动";
+                        _trayIcon?.ShowBalloonTip(1500, "TurboCache", "已关闭开机自动启动。", Forms.ToolTipIcon.Info);
+                    }
+                    else
+                    {
+                        var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                        await Task.Run(() => AutoStartManager.Enable(exePath));
+                        if (_itemAutoStart != null) _itemAutoStart.Checked = true;
+                        TxtStatus.Text = "已开启开机自动启动（开机后免 UAC 弹窗静默驻留托盘并自动接管加速盘）";
+                        _trayIcon?.ShowBalloonTip(2000, "TurboCache", "已开启开机自动启动（免 UAC 弹窗，开机静默生效）。", Forms.ToolTipIcon.Info);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(ex.Message, "开机自启设置失败", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
-            catch (Exception ex)
+            finally
             {
-                MessageBox.Show(ex.Message, "开机自启设置失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                _actionBusy = false;
             }
         }
 
@@ -304,20 +340,30 @@ namespace TurboCache.Wpf.Windows
             _exiting = true;
             _forceExit = true;
             _timer.Stop();
+            _deviceDebounce.Stop();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 
             try
             {
-                var dirty = await _api.GetDirtySummaryAsync();
+                DirtySummary dirty;
+                try
+                {
+                    dirty = await _api.GetDirtySummaryAsync(throwOnError: true);
+                }
+                catch
+                {
+                    dirty = new DirtySummary();
+                }
+
                 if (dirty.total_dirty_bytes > 0)
                 {
                     double dirtyMb = dirty.total_dirty_bytes / 1048576.0;
-                    TxtStatus.Text = $"正在将 {dirtyMb:F1} MB 缓存脏数据安全刷回磁盘，请稍候...";
-                    SetTrayTooltipSafe($"TurboCache — 退出前刷盘中 ({dirtyMb:F1} MB)");
+                    TxtStatus.Text = $"正在将 {dirtyMb:F1} MiB 缓存脏数据安全刷回磁盘，请稍候...";
+                    SetTrayTooltipSafe($"TurboCache — 退出前刷盘中 ({dirtyMb:F1} MiB)");
                     _trayIcon?.ShowBalloonTip(
                         2000,
                         "TurboCache 正在安全刷盘",
-                        $"还有 {dirtyMb:F1} MB 延迟写入数据待落盘，刷盘完成后将自动退出。",
+                        $"还有 {dirtyMb:F1} MiB 延迟写入数据待落盘，刷盘完成后将自动退出。",
                         Forms.ToolTipIcon.Info);
 
                     var flushTask = _api.FlushAllAsync(sleepOnly: false);
@@ -326,8 +372,8 @@ namespace TurboCache.Wpf.Windows
                         await Task.Delay(300);
                         var cur = await _api.GetDirtySummaryAsync();
                         double remMb = cur.total_dirty_bytes / 1048576.0;
-                        TxtStatus.Text = $"正在安全刷盘，剩余 {remMb:F1} MB...";
-                        SetTrayTooltipSafe($"TurboCache — 退出前刷盘中 ({remMb:F1} MB)");
+                        TxtStatus.Text = $"正在安全刷盘，剩余 {remMb:F1} MiB...";
+                        SetTrayTooltipSafe($"TurboCache — 退出前刷盘中 ({remMb:F1} MiB)");
                     }
                     try
                     {
@@ -342,7 +388,17 @@ namespace TurboCache.Wpf.Windows
                 }
 
                 TxtStatus.Text = "正在卸载加速盘并安全关闭引擎...";
-                await _api.ShutdownServiceAsync();
+                try
+                {
+                    await _api.ShutdownServiceAsync();
+                }
+                catch (ApiException apiEx)
+                {
+                    // 后台服务返回 409/5xx 明确拒绝退出（例如离线原盘仍有脏数据），恢复主界面并提示用户
+                    RestoreAfterExitFailure();
+                    await ExitApplicationWithoutSourceFlushAsync(apiEx.Message);
+                    return;
+                }
                 for (int i = 0; i < 40; i++)
                 {
                     await Task.Delay(100);
@@ -357,6 +413,7 @@ namespace TurboCache.Wpf.Windows
         private async Task ExitApplicationWithoutSourceFlushAsync(string flushError = null)
         {
             if (_exiting) return;
+            if (!IsVisible) RestoreFromTray();
             var reason = string.IsNullOrWhiteSpace(flushError) ? "" : $"常规刷盘失败。\n{flushError}\n\n";
             var confirm = MessageBox.Show(this, reason
                 + "确定跳过源盘刷盘并退出 TurboCache？\n\n"
@@ -368,6 +425,7 @@ namespace TurboCache.Wpf.Windows
             _exiting = true;
             _forceExit = true;
             _timer.Stop();
+            _deviceDebounce.Stop();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             TxtStatus.Text = "正在保留本地 L2 待写记录并停止加速…";
             try
@@ -392,6 +450,7 @@ namespace TurboCache.Wpf.Windows
         {
             _exiting = false;
             _forceExit = false;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _timer.Start();
             TxtStatus.Text = "已保留当前缓存，程序继续运行。";
@@ -399,10 +458,16 @@ namespace TurboCache.Wpf.Windows
 
         private void CloseApplication()
         {
+            _timer.Stop();
+            _deviceDebounce.Stop();
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
-                _trayIcon.ContextMenu.Dispose();
+                var icon = _trayIcon.Icon;
+                _trayIcon.Icon = null;
+                icon?.Dispose();
+                _trayIcon.ContextMenu?.Dispose();
                 _trayIcon.Dispose();
                 _trayIcon = null;
             }
@@ -411,11 +476,22 @@ namespace TurboCache.Wpf.Windows
 
         private async Task RestartAsAdministratorAsync()
         {
+            bool releasedMutex = false;
             try
             {
                 _timer.Stop();
+                _deviceDebounce.Stop();
                 TxtStatus.Text = "正在安全停止当前后台服务并申请管理员权限重启...";
-                await _api.ShutdownServiceAsync();
+                try
+                {
+                    await _api.ShutdownServiceAsync();
+                }
+                catch (ApiException apiEx)
+                {
+                    MessageBox.Show(this, $"当前无法重启后台服务：{apiEx.Message}", "暂不能重启", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    _timer.Start();
+                    return;
+                }
                 for (int i = 0; i < 20; i++)
                 {
                     await Task.Delay(100);
@@ -426,11 +502,13 @@ namespace TurboCache.Wpf.Windows
                 if (string.IsNullOrEmpty(exePath))
                 {
                     MessageBox.Show("无法定位当前程序路径，请手动右键以管理员身份运行 TurboCache.exe。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    await _api.EnsureServiceRunningAsync();
                     _timer.Start();
                     return;
                 }
 
                 App.ReleaseSingleInstanceMutex();
+                releasedMutex = true;
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = exePath,
@@ -438,7 +516,7 @@ namespace TurboCache.Wpf.Windows
                     UseShellExecute = true,
                     Verb = "runas"
                 };
-                System.Diagnostics.Process.Start(psi);
+                using (System.Diagnostics.Process.Start(psi)) { }
 
                 _forceExit = true;
                 CloseApplication();
@@ -446,6 +524,7 @@ namespace TurboCache.Wpf.Windows
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
                 // 用户在 UAC 窗口点击了“否”
+                if (releasedMutex) App.TryReacquireSingleInstance();
                 TxtStatus.Text = "已取消管理员提权，正在重新连接后台服务...";
                 await _api.EnsureServiceRunningAsync();
                 _timer.Start();
@@ -453,6 +532,7 @@ namespace TurboCache.Wpf.Windows
             }
             catch (Exception ex)
             {
+                if (releasedMutex) App.TryReacquireSingleInstance();
                 MessageBox.Show($"提权重启失败：{ex.Message}\n可手动右键 TurboCache.exe 选择「以管理员身份运行」。", "提权失败", MessageBoxButton.OK, MessageBoxImage.Error);
                 await _api.EnsureServiceRunningAsync();
                 _timer.Start();
@@ -478,17 +558,30 @@ namespace TurboCache.Wpf.Windows
             {
                 Hide();
             }
+            // 后台异步检测开机自启状态，避免启动阶段阻塞 UI 线程
+            _ = Task.Run(() => AutoStartManager.IsEnabled()).ContinueWith(t =>
+            {
+                if (!t.IsFaulted && !t.IsCanceled && _itemAutoStart != null)
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_itemAutoStart != null) _itemAutoStart.Checked = t.Result;
+                    }));
+                }
+            });
+
             TxtStatus.Text = "正在启动并连接 TurboCache Rust 核心服务...";
             bool ok = await _api.EnsureServiceRunningAsync();
             if (!ok)
             {
-                TxtStatus.Text = "未检测到后台服务，请先运行 turbocache-service.exe";
+                TxtStatus.Text = "未检测到后台服务，将在后台自动重试连接...";
                 if (!App.StartMinimized)
                 {
                     MessageBox.Show(
-                        "无法连接到 TurboCache 后台服务 (127.0.0.1:17890)。\n请先运行 scripts/run-app.ps1 或手动启动 turbocache-service.exe。",
+                        "无法连接到 TurboCache 后台服务 (127.0.0.1:17890)。\n请先运行 scripts/run-app.ps1 或手动启动 turbocache-service.exe，启动后界面将自动连接。",
                         "服务未启动", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
+                _timer.Start();
                 return;
             }
             TxtStatus.Text = "已连接到 TurboCache 核心引擎，正在实时监控";
@@ -587,15 +680,56 @@ namespace TurboCache.Wpf.Windows
                 TxtKernelBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
             }
 
-            LstVolumes.ItemsSource = _sysInfo.volumes;
+            PreserveVerticalScroll(LstVolumes, () => LstVolumes.ItemsSource = _sysInfo.volumes);
         }
 
         private void UpdateTaskListUi()
         {
             var sel = _tasks.FirstOrDefault(t => t.config.id == _selectedTaskId) ?? _tasks.FirstOrDefault();
             _selectedTaskId = sel?.config.id;
-            LstTasks.ItemsSource = _tasks;
-            LstTasks.SelectedItem = sel;
+            PreserveVerticalScroll(LstTasks, () =>
+            {
+                LstTasks.ItemsSource = _tasks;
+                LstTasks.SelectedItem = sel;
+            });
+        }
+
+        private static ScrollViewer FindScrollViewer(DependencyObject root)
+        {
+            if (root == null) return null;
+            if (root is ScrollViewer sv) return sv;
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var found = FindScrollViewer(VisualTreeHelper.GetChild(root, i));
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void PreserveVerticalScroll(DependencyObject control, Action update)
+        {
+            var sv = FindScrollViewer(control);
+            double offset = sv?.VerticalOffset ?? 0;
+            update();
+            if (sv != null && offset > 0)
+            {
+                sv.ScrollToVerticalOffset(offset);
+            }
+        }
+
+        private static DependencyObject GetParentObject(DependencyObject child)
+        {
+            if (child == null) return null;
+            if (child is Visual || child is Visual3D)
+            {
+                return VisualTreeHelper.GetParent(child);
+            }
+            if (child is ContentElement ce)
+            {
+                return ContentOperations.GetParent(ce) ?? LogicalTreeHelper.GetParent(ce);
+            }
+            return LogicalTreeHelper.GetParent(child);
         }
 
         private TaskSummary CurrentTask => _tasks.FirstOrDefault(t => t.config.id == _selectedTaskId);
@@ -816,14 +950,17 @@ namespace TurboCache.Wpf.Windows
                     Description = $"待刷 {FmtMb(m.l2_dirty_bytes)} · 待收集 {m.l2_pending_gather_blocks} 块"
                 });
             }
-            GridStats.ItemsSource = t.mounted_drives?.Count > 1 && t.volume_stats != null
-                ? rows.Concat(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
-                {
-                    MetricName = $"{entry.Key} 分区读写",
-                    MetricValue = $"读 {FmtMb(entry.Value.read_bytes)} / 写 {FmtMb(entry.Value.write_bytes)}",
-                    Description = $"L1 命中 {FmtMb(entry.Value.l1_read_bytes)} / L2 命中 {FmtMb(entry.Value.l2_read_bytes)}"
-                })).ToArray()
-                : rows;
+            PreserveVerticalScroll(GridStats, () =>
+            {
+                GridStats.ItemsSource = t.mounted_drives?.Count > 1 && t.volume_stats != null
+                    ? rows.Concat(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
+                    {
+                        MetricName = $"{entry.Key} 分区读写",
+                        MetricValue = $"读 {FmtMb(entry.Value.read_bytes)} / 写 {FmtMb(entry.Value.write_bytes)}",
+                        Description = $"L1 命中 {FmtMb(entry.Value.l1_read_bytes)} / L2 命中 {FmtMb(entry.Value.l2_read_bytes)}"
+                    })).ToArray()
+                    : rows;
+            });
         }
 
         private void LstTasks_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -840,7 +977,7 @@ namespace TurboCache.Wpf.Windows
             var dep = e.OriginalSource as DependencyObject;
             while (dep != null && !(dep is System.Windows.Controls.ListBoxItem))
             {
-                dep = VisualTreeHelper.GetParent(dep);
+                dep = GetParentObject(dep);
             }
             if (dep is System.Windows.Controls.ListBoxItem item)
             {
@@ -888,6 +1025,8 @@ namespace TurboCache.Wpf.Windows
 
         private async void BtnNewTask_Click(object sender, RoutedEventArgs e)
         {
+            if (_actionBusy) return;
+            _actionBusy = true;
             try
             {
                 var l2s = await _api.GetL2StoragesAsync();
@@ -918,13 +1057,19 @@ namespace TurboCache.Wpf.Windows
             {
                 MessageBox.Show(ex.Message, "创建任务失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                _actionBusy = false;
+            }
         }
 
         private async void BtnEditTask_Click(object sender, RoutedEventArgs e)
         {
+            if (_actionBusy) return;
             var task = CurrentTask;
             if (task?.CanEdit != true || DeviceActionRunning(task)) return;
             var editing = task.config;
+            _actionBusy = true;
             try
             {
                 var l2s = await _api.GetL2StoragesAsync();
@@ -939,6 +1084,10 @@ namespace TurboCache.Wpf.Windows
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "更新失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _actionBusy = false;
             }
         }
 
@@ -1035,10 +1184,12 @@ namespace TurboCache.Wpf.Windows
 
         private async void BtnFlush_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentTask == null) return;
+            if (_actionBusy || CurrentTask == null) return;
+            var taskId = CurrentTask.config.id;
+            _actionBusy = true;
             try
             {
-                await _api.TaskActionAsync(CurrentTask.config.id, "flush");
+                await _api.TaskActionAsync(taskId, "flush");
                 TxtStatus.Text = "已将所有延迟写入脏数据安全刷回磁盘";
                 await RefreshAllAsync();
             }
@@ -1046,11 +1197,15 @@ namespace TurboCache.Wpf.Windows
             {
                 MessageBox.Show(ex.Message, "刷盘失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                _actionBusy = false;
+            }
         }
 
         private async void BtnClear_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentTask == null) return;
+            if (_actionBusy || CurrentTask == null) return;
             var task = CurrentTask;
             if (task?.CanClearCache != true || DeviceActionRunning(task)) return;
 
@@ -1069,6 +1224,7 @@ namespace TurboCache.Wpf.Windows
                 payload = new { force = true };
             }
 
+            _actionBusy = true;
             try
             {
                 await _api.TaskActionAsync(task.config.id, "clear", payload);
@@ -1081,14 +1237,20 @@ namespace TurboCache.Wpf.Windows
             {
                 MessageBox.Show(ex.Message, "清空失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                _actionBusy = false;
+            }
         }
 
         private async void BtnReset_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentTask == null) return;
+            if (_actionBusy || CurrentTask == null) return;
+            var taskId = CurrentTask.config.id;
+            _actionBusy = true;
             try
             {
-                await _api.TaskActionAsync(CurrentTask.config.id, "reset");
+                await _api.TaskActionAsync(taskId, "reset");
                 TxtStatus.Text = "已重置统计计数";
                 await RefreshAllAsync();
             }
@@ -1096,10 +1258,15 @@ namespace TurboCache.Wpf.Windows
             {
                 MessageBox.Show(ex.Message, "重置失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                _actionBusy = false;
+            }
         }
 
         private async void BtnDelete_Click(object sender, RoutedEventArgs e)
         {
+            if (_actionBusy) return;
             var task = CurrentTask;
             if (task?.CanDelete != true || DeviceActionRunning(task)) return;
             string confirmMsg = task.takeover_active
@@ -1108,6 +1275,7 @@ namespace TurboCache.Wpf.Windows
             if (MessageBox.Show(confirmMsg, "确认删除",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
 
+            _actionBusy = true;
             try
             {
                 await _api.DeleteTaskAsync(task.config.id);
@@ -1118,6 +1286,10 @@ namespace TurboCache.Wpf.Windows
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "删除失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _actionBusy = false;
             }
         }
 

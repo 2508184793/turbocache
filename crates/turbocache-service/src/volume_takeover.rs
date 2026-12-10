@@ -46,6 +46,8 @@ mod imp {
         fn CloseHandle(h: isize) -> i32;
         fn GetLastError() -> u32;
         fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        fn GetSystemWindowsDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+        fn GetVolumePathNameW(lpszFileName: *const u16, lpszVolumePathName: *mut u16, cchBufferLength: u32) -> i32;
         fn GetFinalPathNameByHandleW(handle: isize, path: *mut u16, len: u32, flags: u32) -> u32;
         fn GetVolumeNameForVolumeMountPointW(
             lpszVolumeMountPoint: *const u16,
@@ -153,8 +155,18 @@ mod imp {
     }
 
     fn path_drive_letter(path: &Path) -> Option<char> {
-        let s = path.to_string_lossy();
-        let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let abs;
+        let p = if path.is_relative() {
+            abs = std::env::current_dir().ok()?.join(path);
+            abs.as_path()
+        } else {
+            path
+        };
+        let s = p.to_string_lossy();
+        let trimmed = s
+            .strip_prefix(r"\\?\")
+            .or_else(|| s.strip_prefix(r"\\.\"))
+            .unwrap_or(&s);
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             Some((bytes[0] as char).to_ascii_uppercase())
@@ -163,7 +175,82 @@ mod imp {
         }
     }
 
+    pub fn path_volume_guid(path: &Path) -> Option<String> {
+        let abs;
+        let p = if path.is_relative() {
+            abs = std::env::current_dir().ok()?.join(path);
+            abs.as_path()
+        } else {
+            path
+        };
+        let s = p.to_string_lossy();
+        if s.to_ascii_lowercase().starts_with(r"\\?\volume{") {
+            let end = s.find('}')? + 1;
+            let mut guid = s[..end].to_string();
+            guid.push('\\');
+            return Some(guid);
+        }
+        // 对于尚不存在的目标文件，沿父目录向上找最近存在的路径解析卷 GUID
+        let mut probe = p;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => break,
+            }
+        }
+        let wide = to_wide_z(&probe.to_string_lossy());
+        let mut root_buf = vec![0u16; 4096];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) } == 0 {
+            return None;
+        }
+        let mut vol_buf = [0u16; 128];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root_buf.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        Some(from_wide_z(&vol_buf))
+    }
+
+    pub fn drive_volume_guid(drive_letter: &str) -> Option<String> {
+        let (_, _, root) = normalize_drive(drive_letter).ok()?;
+        let root_w = to_wide_z(&root);
+        let mut vol_buf = [0u16; 128];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root_w.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        Some(from_wide_z(&vol_buf))
+    }
+
+    pub fn is_remote_drive_path(path: &Path) -> bool {
+        let Some(ch) = path_drive_letter(path) else {
+            return false;
+        };
+        let root_w = to_wide_z(&format!("{ch}:\\"));
+        unsafe { GetDriveTypeW(root_w.as_ptr()) == DRIVE_REMOTE }
+    }
+
     fn system_drive_letter() -> char {
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n >= 2 && (n as usize) < buf.len() {
+            let dir = from_wide_z(&buf[..n as usize]);
+            if let Some(ch) = path_drive_letter(Path::new(&dir)) {
+                return ch;
+            }
+        }
         std::env::var("SystemDrive")
             .ok()
             .and_then(|v| v.chars().next())
@@ -578,12 +665,19 @@ mod imp {
         data_dir.join("takeover_journal.json")
     }
 
-    fn load_journal_locked(data_dir: &Path) -> TakeoverJournal {
+    fn load_journal_locked(data_dir: &Path) -> Result<TakeoverJournal, String> {
         let p = journal_path(data_dir);
-        std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<TakeoverJournal>(&raw).ok())
-            .unwrap_or_default()
+        let raw = match std::fs::read_to_string(&p) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(TakeoverJournal::default());
+            }
+            Err(err) => {
+                return Err(format!("读取接管日志失败（已阻止覆写保护其他卷恢复记录）: {err}"));
+            }
+        };
+        serde_json::from_str::<TakeoverJournal>(&raw)
+            .map_err(|err| format!("解析接管日志失败（已保留原文件）: {err}"))
     }
 
     fn save_journal_locked(data_dir: &Path, journal: &TakeoverJournal) -> Result<(), String> {
@@ -595,7 +689,7 @@ mod imp {
         let p = journal_path(data_dir);
         let tmp = data_dir.join("takeover_journal.json.tmp");
         let json = serde_json::to_string_pretty(journal).map_err(|e| e.to_string())?;
-        // 严格 sync_all() 刷至物理磁盘后再通过 MOVEFILE_WRITE_THROUGH 原子替换，防止刚解绑原盘符即断电丢失恢复记录！
+        // 严格 sync_all() 刷至物理磁盘后再通过 MOVEFILE_WRITE_THROUGH 原子替换，绝不原地截断活日志！
         {
             let mut f = std::fs::File::create(&tmp)
                 .map_err(|e| format!("创建临时接管日志失败: {e}"))?;
@@ -606,28 +700,30 @@ mod imp {
         }
         let tmp_w = to_wide_z(&tmp.to_string_lossy());
         let dst_w = to_wide_z(&p.to_string_lossy());
-        let moved = unsafe {
-            MoveFileExW(
-                tmp_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            let mut f = std::fs::File::create(&p)
-                .map_err(|e| format!("保存接管日志失败: {e}"))?;
-            f.write_all(json.as_bytes())
-                .map_err(|e| format!("保存接管日志失败: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("同步接管日志失败: {e}"))?;
-            let _ = std::fs::remove_file(&tmp);
+        let mut last_err = 0u32;
+        for attempt in 0..8 {
+            let moved = unsafe {
+                MoveFileExW(
+                    tmp_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if moved != 0 {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if attempt < 7 {
+                thread::sleep(Duration::from_millis(25));
+            }
         }
-        Ok(())
+        let _ = std::fs::remove_file(&tmp);
+        Err(format!("原子替换接管日志失败（Win32 错误 {last_err}）"))
     }
 
     fn upsert_journal(data_dir: &Path, rec: &TakeoverRecord) -> Result<(), String> {
         let _g = JOURNAL_LOCK.lock().unwrap();
-        let mut j = load_journal_locked(data_dir);
+        let mut j = load_journal_locked(data_dir)?;
         j.records.retain(|r| {
             !(r.task_id == rec.task_id
                 && (r.drive_letter.eq_ignore_ascii_case(&rec.drive_letter)
@@ -641,7 +737,9 @@ mod imp {
 
     fn remove_journal_for_task(data_dir: &Path, task_id: &str, drive_letter: &str) {
         let _g = JOURNAL_LOCK.lock().unwrap();
-        let mut j = load_journal_locked(data_dir);
+        let Ok(mut j) = load_journal_locked(data_dir) else {
+            return;
+        };
         let before = j.records.len();
         j.records.retain(|r| {
             !(r.task_id == task_id && r.drive_letter.eq_ignore_ascii_case(drive_letter))
@@ -653,10 +751,19 @@ mod imp {
 
     fn find_journal_for_task(data_dir: &Path, task_id: &str, drive_letter: &str) -> Option<TakeoverRecord> {
         let _g = JOURNAL_LOCK.lock().unwrap();
-        let j = load_journal_locked(data_dir);
+        let j = load_journal_locked(data_dir).ok()?;
         j.records.into_iter().find(|r| {
             r.task_id == task_id && r.drive_letter.eq_ignore_ascii_case(drive_letter)
         })
+    }
+
+    pub fn remove_device_binding_file(data_dir: &Path, task_id: &str, drive_letter: &str) {
+        if let Ok((ch, _, _)) = normalize_drive(drive_letter) {
+            let path = data_dir
+                .join("device-bindings")
+                .join(format!("{}-{ch}.json", encode_task_id(task_id)));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     const ORPHAN_TASK_ID: &str = "__deleted__";
@@ -667,47 +774,52 @@ mod imp {
         let task_records: Vec<TakeoverRecord> = {
             let _g = JOURNAL_LOCK.lock().unwrap();
             load_journal_locked(data_dir)
-                .records
-                .into_iter()
-                .filter(|r| r.task_id == task_id)
-                .collect()
+                .map(|j| {
+                    j.records
+                        .into_iter()
+                        .filter(|r| r.task_id == task_id)
+                        .collect()
+                })
+                .unwrap_or_default()
         };
 
         let mut resolved_guids: Vec<String> = Vec::new();
         for rec in &task_records {
-            if !is_volume_guid_online(&rec.volume_guid) {
-                continue;
-            }
-            let already_has_letter = query_volume_mount_points(&rec.volume_guid)
-                .iter()
-                .any(|m| is_drive_letter_root(m));
-            if already_has_letter || restore_drive_mount_point(&rec.drive_letter, &rec.volume_guid).is_ok() {
+            let expected_root = format!("{}\\", rec.drive_letter.trim_end_matches('\\'));
+            let already_has_letter = query_volume_mount_points_checked(&rec.volume_guid)
+                .map(|pts| pts.iter().any(|m| m.eq_ignore_ascii_case(&expected_root)))
+                .unwrap_or(false);
+            if already_has_letter
+                || (is_volume_identity_online(&rec.volume_guid, rec.volume_serial)
+                    && restore_drive_mount_point(&rec.drive_letter, &rec.volume_guid).is_ok())
+            {
                 resolved_guids.push(rec.volume_guid.clone());
             }
         }
 
         if !task_records.is_empty() {
             let _g = JOURNAL_LOCK.lock().unwrap();
-            let mut j = load_journal_locked(data_dir);
-            let mut changed = false;
-            j.records.retain_mut(|rec| {
-                if rec.task_id != task_id {
-                    return true;
+            if let Ok(mut j) = load_journal_locked(data_dir) {
+                let mut changed = false;
+                j.records.retain_mut(|rec| {
+                    if rec.task_id != task_id {
+                        return true;
+                    }
+                    changed = true;
+                    if resolved_guids
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(&rec.volume_guid))
+                    {
+                        false
+                    } else {
+                        // 未能立即还原：保留记录但剥离原任务 ID，避免阻挡后续同盘符新任务，同时保留自动自愈能力
+                        rec.task_id = ORPHAN_TASK_ID.to_string();
+                        true
+                    }
+                });
+                if changed {
+                    let _ = save_journal_locked(data_dir, &j);
                 }
-                changed = true;
-                if resolved_guids
-                    .iter()
-                    .any(|g| g.eq_ignore_ascii_case(&rec.volume_guid))
-                {
-                    false
-                } else {
-                    // 未能立即还原：保留记录但剥离原任务 ID，避免阻挡后续同盘符新任务，同时保留自动自愈能力
-                    rec.task_id = ORPHAN_TASK_ID.to_string();
-                    true
-                }
-            });
-            if changed {
-                let _ = save_journal_locked(data_dir, &j);
             }
         }
 
@@ -724,37 +836,52 @@ mod imp {
         }
     }
 
-    /// 仅校验硬性安全规则（不需要管理员权限即可提前拦截非法目标，例如系统盘或与 L2 同盘）
+    /// 仅校验硬性安全规则（不需要管理员权限即可提前拦截非法目标，同时按盘符与物理 Volume GUID 双重比对）
     pub fn validate_takeover_hard_rules(
         drive_letter: &str,
         data_dir: &Path,
         l2_path: Option<&Path>,
     ) -> Result<(char, String, String), String> {
         let (ch, colon, root) = normalize_drive(drive_letter)?;
+        let target_guid = drive_volume_guid(&colon);
+        let same_volume = |path: &Path| -> bool {
+            if path_drive_letter(path) == Some(ch) {
+                return true;
+            }
+            match (&target_guid, path_volume_guid(path)) {
+                (Some(tg), Some(pg)) => tg.eq_ignore_ascii_case(&pg),
+                _ => false,
+            }
+        };
 
         let sys_drive = system_drive_letter();
-        if ch == sys_drive {
+        if ch == sys_drive
+            || target_guid.as_ref().is_some_and(|tg| {
+                drive_volume_guid(&format!("{sys_drive}:"))
+                    .is_some_and(|sg| tg.eq_ignore_ascii_case(&sg))
+            })
+        {
             return Err(format!(
                 "不允许原位接管 Windows 系统盘 {colon}，请选择非系统盘（如机械硬盘数据/游戏分区）"
             ));
         }
 
         if let Ok(exe) = std::env::current_exe() {
-            if path_drive_letter(&exe) == Some(ch) {
+            if same_volume(&exe) {
                 return Err(format!(
                     "不能原位接管 TurboCache 程序自身所在分区 {colon}，请先将程序移至其他分区"
                 ));
             }
         }
 
-        if path_drive_letter(data_dir) == Some(ch) {
+        if same_volume(data_dir) {
             return Err(format!(
                 "不能原位接管 TurboCache 数据目录所在分区 {colon}"
             ));
         }
 
         if let Some(l2) = l2_path {
-            if path_drive_letter(l2) == Some(ch) {
+            if same_volume(l2) {
                 return Err(format!(
                     "L2 二级缓存文件不能放在被接管的原盘 {colon} 上，请将 L2 创建在 SSD 等其他分区"
                 ));
@@ -1030,10 +1157,11 @@ mod imp {
             if serial != self.record.volume_serial {
                 return Err("原卷序列号已改变，已保留盘符恢复记录".into());
             }
+            let expected_root = format!("{}\\", self.record.drive_letter.trim_end_matches('\\'));
             let already_mounted = query_volume_mount_points_checked(&self.record.volume_guid)
                 .map_err(|e| format!("无法核对原卷当前盘符，已保留恢复记录：{e}"))?
                 .iter()
-                .any(|point| is_drive_letter_root(point));
+                .any(|point| point.eq_ignore_ascii_case(&expected_root));
             let res = if already_mounted {
                 Ok(())
             } else {
@@ -1064,7 +1192,10 @@ mod imp {
     pub fn restore_orphan_records(data_dir: &Path, active_drives: &[String]) -> Vec<String> {
         let records = {
             let _g = JOURNAL_LOCK.lock().unwrap();
-            load_journal_locked(data_dir).records
+            match load_journal_locked(data_dir) {
+                Ok(j) => j.records,
+                Err(_) => return Vec::new(),
+            }
         };
         let mut restored_drives = Vec::new();
         for rec in records {
@@ -1074,12 +1205,16 @@ mod imp {
             {
                 continue;
             }
-            if !is_volume_guid_online(&rec.volume_guid) {
+            if !is_volume_identity_online(&rec.volume_guid, rec.volume_serial) {
                 continue;
             }
-            let already_has_letter = query_volume_mount_points(&rec.volume_guid)
+            let Ok(mount_points) = query_volume_mount_points_checked(&rec.volume_guid) else {
+                continue;
+            };
+            let expected_root = format!("{}\\", rec.drive_letter.trim_end_matches('\\'));
+            let already_has_letter = mount_points
                 .iter()
-                .any(|m| is_drive_letter_root(m));
+                .any(|m| m.eq_ignore_ascii_case(&expected_root));
             if already_has_letter {
                 remove_journal_for_task(data_dir, &rec.task_id, &rec.drive_letter);
                 continue;
@@ -1313,8 +1448,9 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     bound_volume_guid, cleanup_task_identity, directory_source, directory_volume_guid,
-    flush_volume, is_directory_volume_online, is_drive_ready_for_takeover, is_elevated,
-    is_volume_identity_online, local_drive_of_path, query_taken_over_volume_info,
+    drive_volume_guid, flush_volume, is_directory_volume_online, is_drive_ready_for_takeover,
+    is_elevated, is_remote_drive_path, is_volume_identity_online, local_drive_of_path,
+    path_volume_guid, query_taken_over_volume_info, remove_device_binding_file,
     restore_orphan_records, validate_takeover_hard_rules, verify_native_volume, TakeoverRecord,
     VolumeTakeoverGuard,
 };

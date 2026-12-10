@@ -36,7 +36,7 @@ impl L1RamCache {
         lock_cache_content: bool,
     ) -> Self {
         let (max_read_blocks, max_write_blocks) = if let Some(r) = read_ratio_percent {
-            let r_cap = (max_blocks * (r as usize)) / 100;
+            let r_cap = ((max_blocks as u128) * (r.min(100) as u128) / 100) as usize;
             let w_cap = max_blocks.saturating_sub(r_cap);
             (Some(r_cap), Some(w_cap))
         } else {
@@ -127,7 +127,7 @@ impl L1RamCache {
             let clean_count = self.blocks.len().saturating_sub(self.dirty_set.len());
             if clean_count >= read_cap {
                 let evicted = self.evict_one_clean();
-                if evicted.is_none() && self.blocks.len() >= self.max_blocks {
+                if evicted.is_none() {
                     return None;
                 }
                 self.blocks.insert(
@@ -290,7 +290,7 @@ impl L1RamCache {
             return;
         }
         self.dirty_set.remove(&block_id);
-        if free_on_written {
+        if free_on_written || self.max_read_blocks == Some(0) {
             self.blocks.remove(&block_id);
             self.evictor.remove(block_id);
         } else if let Some(b) = self.blocks.get_mut(&block_id) {
@@ -307,8 +307,13 @@ impl L1RamCache {
         self.blocks.remove(&block_id).is_some()
     }
 
-    pub(crate) fn discard_file_dirty_blocks(&mut self, start: u64, end: u64) -> u64 {
-        let ids: Vec<_> = self.dirty_set.iter().copied().filter(|id| (start..end).contains(id)).collect();
+    pub(crate) fn discard_file_blocks(&mut self, start: u64, end: u64) -> u64 {
+        let ids: Vec<_> = self
+            .blocks
+            .keys()
+            .copied()
+            .filter(|id| (start..end).contains(id))
+            .collect();
         for &id in &ids {
             self.discard_block(id);
         }

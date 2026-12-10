@@ -71,12 +71,22 @@ impl Cache {
     }
 
     fn new(path: &Path, size_mb: u64) -> io::Result<Self> {
-        let mut index_name = path.as_os_str().to_owned();
-        index_name.push(".idx.json");
-        let index = PathBuf::from(index_name);
+        let sidecar = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let index = sidecar(".idx.bin");
+        let wal = sidecar(".dirty.wal");
         let reservation = OpenOptions::new().write(true).create_new(true).open(path)?;
         if let Err(error) = OpenOptions::new().write(true).create_new(true).open(&index) {
             drop(reservation);
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        if let Err(error) = OpenOptions::new().write(true).create_new(true).open(&wal) {
+            drop(reservation);
+            let _ = std::fs::remove_file(&index);
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
@@ -85,6 +95,7 @@ impl Cache {
         let cache = match Self::open_registered(path, size_mb) {
             Ok(cache) => cache,
             Err(error) => {
+                let _ = std::fs::remove_file(&wal);
                 let _ = std::fs::remove_file(&index);
                 let _ = std::fs::remove_file(path);
                 return Err(error);
@@ -175,8 +186,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     kernel_volume::ensure_separate_disks(drive, &parent)?;
 
     let volume = kernel_volume::open(drive, true)?;
-    let broker = Broker::attach(volume)?;
     let cache = Cache::new(&path, size_mb)?;
+    let broker = Broker::attach(volume)?;
     eprintln!("实验 SSD L2 已连接到 {drive}:，缓存文件 {}", path.display());
     serve(&broker, cache, &AtomicBool::new(false), |_, _| Ok(()))
 }
@@ -253,8 +264,8 @@ impl NativeTask {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         kernel_volume::ensure_separate_disks(letter, parent)?;
 
-        let broker = Broker::attach(volume)?;
         let cache = Cache::open_registered(&path, size_mb)?;
+        let broker = Broker::attach(volume)?;
         let baseline = kernel_volume::query_handle(letter, &broker.volume)?;
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Ok(volume_metrics(baseline, baseline, &cache))));

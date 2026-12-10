@@ -120,13 +120,12 @@ struct MultiFileLayout {
 
 impl MultiFileLayout {
     fn new(count: usize, size_kb: usize, random: bool) -> Result<Self, String> {
-        if count == 0 {
-            return Err("文件数量必须是正整数".into());
+        if count == 0 || count > 65_536 {
+            return Err("文件数量必须在 1 ~ 65536 之间".into());
         }
-        let mut max_kb = size_kb.clamp(16, 4096);
-        if random {
-            max_kb -= max_kb % (SECTOR_ALIGNMENT / 1024);
-        }
+        // 固定大小与随机大小上限均严格对齐 4 KiB 扇区，避免 FILE_FLAG_NO_BUFFERING 报 ERROR_INVALID_PARAMETER
+        let align_kb = SECTOR_ALIGNMENT / 1024;
+        let max_kb = (size_kb.clamp(16, 4096) / align_kb * align_kb).max(align_kb);
         let max_bytes = max_kb * 1024;
         let sizes = if random {
             // Reuse a shuffled set of sizes with a different starting point per cycle.
@@ -245,9 +244,18 @@ pub fn run(
         .as_nanos();
     let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     let name = format!("TurboCache-benchmark-{}-{stamp:x}-{run_id}", std::process::id());
+    struct ScratchGuard(Option<std::path::PathBuf>);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
     let scratch = source.join(&name);
     let mount_scratch = mount.join(&name);
     fs::create_dir(&scratch).map_err(|e| format!("在源路径创建测试目录失败：{e}"))?;
+    let _scratch_guard = ScratchGuard(Some(scratch.clone()));
 
     let direct_file = scratch.join("source.bin");
     let cached_backing = scratch.join("cached.bin");

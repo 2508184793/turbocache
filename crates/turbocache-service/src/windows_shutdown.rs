@@ -55,6 +55,8 @@ extern "system" {
     fn DefWindowProcW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
     fn GetMessageW(message: *mut Message, window: isize, min: u32, max: u32) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
+    fn ShutdownBlockReasonCreate(window: isize, reason: *const u16) -> i32;
+    fn ShutdownBlockReasonDestroy(window: isize) -> i32;
 }
 
 pub fn register(shutdown_requested: Arc<AtomicBool>) {
@@ -77,29 +79,37 @@ pub fn mark_complete() {
     SHUTDOWN_DONE.store(true, Ordering::Release);
 }
 
-fn request_and_wait() {
+fn request_and_wait() -> bool {
     if let Some(flag) = SHUTDOWN_REQUESTED.get() {
         flag.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(45);
         while !SHUTDOWN_DONE.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
+        return SHUTDOWN_DONE.load(Ordering::Acquire);
     }
+    true
 }
 
 unsafe extern "system" fn console_handler(_control: u32) -> i32 {
-    request_and_wait();
-    1
+    if request_and_wait() { 1 } else { 0 }
 }
 
 unsafe extern "system" fn window_proc(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
     match message {
-        WM_QUERYENDSESSION => 1,
+        WM_QUERYENDSESSION => {
+            let reason: Vec<u16> = "TurboCache 正在安全刷盘、保存缓存索引并还原原盘符…\0"
+                .encode_utf16()
+                .collect();
+            let _ = ShutdownBlockReasonCreate(window, reason.as_ptr());
+            1
+        }
         WM_ENDSESSION => {
             if wparam != 0 {
                 SESSION_ENDING.store(true, Ordering::Release);
-                request_and_wait();
+                let _ = request_and_wait();
             }
+            let _ = ShutdownBlockReasonDestroy(window);
             0
         }
         _ => DefWindowProcW(window, message, wparam, lparam),

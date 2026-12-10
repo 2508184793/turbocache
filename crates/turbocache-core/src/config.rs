@@ -260,6 +260,9 @@ impl CacheTaskConfig {
         if self.name.trim().is_empty() {
             return Err("任务名称不能为空".into());
         }
+        if !self.id.is_empty() && !Self::is_valid_task_id(&self.id) {
+            return Err("任务 ID 仅允许 1~64 位字母、数字、下划线或连字符".into());
+        }
         if self.l1_size_mb == 0 && (!self.l2_enabled || (!self.l2_auto_size && self.l2_size_mb == 0)) {
             return Err("L1 内存缓存与 L2 SSD 缓存不能同时为 0".into());
         }
@@ -292,12 +295,22 @@ impl CacheTaskConfig {
         Ok(())
     }
 
+    pub fn is_valid_task_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
     pub fn l1_write_capable(&self) -> bool {
         self.l1_size_mb > 0 && self.l1_read_ratio_percent != Some(100)
     }
 
     pub fn l2_write_capable(&self) -> bool {
-        self.l2_enabled && self.l2_size_mb > 0 && self.l2_read_ratio_percent != Some(100)
+        self.l2_enabled
+            && (self.l2_size_mb > 0 || self.l2_auto_size)
+            && self.l2_read_ratio_percent != Some(100)
     }
 
     pub(crate) fn normalize(&mut self) {

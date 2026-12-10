@@ -235,19 +235,19 @@ namespace TurboCache.Wpf.Models
             ? "已断开"
             : IsWholeVolume
             ? (takeover_active
-                ? (metrics?.paused == true ? "已暂停" : $"原盘加速 {mounted_drive}")
+                ? (metrics?.paused == true ? "已暂停" : $"原盘加速 {DriveDisplay}")
                 : (native_volume_active ? "原盘 L2 运行中" : (metrics?.paused == true ? "已暂停" : "原盘待接管")))
             : !IsImageTask && string.IsNullOrEmpty(mounted_drive)
             ? "未挂载"
             : (metrics?.paused == true ? "已暂停" : (IsImageTask ? "镜像测试" : $"已挂载 {mounted_drive}"));
 
-        public string StatusBadgeBg => device_offline
+        public string StatusBadgeBg => (device_offline || disconnect_failed)
             ? "#FDE8E8"
             : (NeedsConnection || metrics?.paused == true)
             ? "#FEF3C7"
             : "#E6F4EA";
 
-        public string StatusBadgeFg => device_offline
+        public string StatusBadgeFg => (device_offline || disconnect_failed)
             ? "#C42B1C"
             : (NeedsConnection || metrics?.paused == true)
             ? "#B45309"

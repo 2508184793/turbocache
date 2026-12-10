@@ -21,9 +21,10 @@ namespace TurboCache.Wpf.Services
                 dialog.GetOptions(out uint options);
                 // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM (允许网络共享与本地目录，禁用纯虚拟非路径节点)
                 const uint FOS_PICKFOLDERS = 0x00000020;
+                const uint FOS_FORCEFILESYSTEM = 0x00000040;
                 const uint FOS_PATHMUSTEXIST = 0x00000800;
                 const uint FOS_NOVALIDATE = 0x00000100;
-                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_NOVALIDATE);
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOVALIDATE);
 
                 if (!string.IsNullOrWhiteSpace(initialDir))
                 {
@@ -42,12 +43,14 @@ namespace TurboCache.Wpf.Services
                 if (result == null) return null;
                 try
                 {
-                    // 优先获取文件系统路径（含 UNC \\server\share）；若为 WebDAV/网络位置则回退获取解析名或显示名
+                    // 仅接受真实文件系统路径或 UNC 路径，拒绝 ::{CLSID} 虚拟 Shell 节点与 http/file URL
                     if (result.GetDisplayName(SIGDN.SIGDN_FILESYSPATH, out string fsPath) == 0 && !string.IsNullOrWhiteSpace(fsPath))
                         return fsPath;
-                    if (result.GetDisplayName(SIGDN.SIGDN_URL, out string urlPath) == 0 && !string.IsNullOrWhiteSpace(urlPath))
-                        return urlPath;
-                    if (result.GetDisplayName(SIGDN.SIGDN_DESKTOPABSOLUTEPARSING, out string parsePath) == 0 && !string.IsNullOrWhiteSpace(parsePath))
+                    if (result.GetDisplayName(SIGDN.SIGDN_DESKTOPABSOLUTEPARSING, out string parsePath) == 0
+                        && !string.IsNullOrWhiteSpace(parsePath)
+                        && !parsePath.StartsWith("::", StringComparison.Ordinal)
+                        && (parsePath.StartsWith(@"\\", StringComparison.Ordinal)
+                            || (parsePath.Length >= 2 && char.IsLetter(parsePath[0]) && parsePath[1] == ':')))
                         return parsePath;
                     return null;
                 }

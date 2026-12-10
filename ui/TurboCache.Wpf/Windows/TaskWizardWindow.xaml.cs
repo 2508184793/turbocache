@@ -55,7 +55,7 @@ namespace TurboCache.Wpf.Windows
                         firstSelectable = CmbVolumePicker.Items.Count - 1;
                     }
                 }
-                CmbVolumePicker.SelectedIndex = firstSelectable >= 0 ? firstSelectable : 0;
+                CmbVolumePicker.SelectedIndex = firstSelectable;
                 if (CmbVolumePicker.SelectedItem != null)
                 {
                     CmbVolumePicker.ScrollIntoView(CmbVolumePicker.SelectedItem);
@@ -101,6 +101,7 @@ namespace TurboCache.Wpf.Windows
                     || _editing.target?.ContainsKey("WindowsVolumeGroup") == true);
                 TxtTargetPath.IsEnabled = false;
                 BtnBrowseTarget.IsEnabled = false;
+                CmbMountPoint.IsEnabled = false;
                 PanelPresets.Visibility = Visibility.Collapsed;
             }
             else
@@ -126,6 +127,8 @@ namespace TurboCache.Wpf.Windows
                             TxtTargetPath.Text = image?.ToString();
                         if (fields.TryGetValue("source_dir", out var folder))
                             TxtTargetPath.Text = folder?.ToString();
+                        if (fields.TryGetValue("mount_point", out var mountPoint) && mountPoint != null)
+                            SelectOrAddMountPoint(mountPoint.ToString());
                     }
                 }
             }
@@ -169,55 +172,81 @@ namespace TurboCache.Wpf.Windows
 
         private void LoadL2Volumes(List<L2StorageVolume> volumes, string selectedPath, string capacity)
         {
-            CmbL2Volume.Items.Clear();
-            foreach (var volume in volumes)
+            bool prevSync = _syncingRatio;
+            bool userAutoSize = ChkL2AutoSize.IsChecked == true;
+            _syncingRatio = true;
+            try
             {
-                long avail = AvailableL2Mb(volume);
-                long predAuto = PredictedAutoL2Mb(volume);
-                bool canSelect = volume.shared
-                    ? predAuto >= 1
-                    : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id;
-                string label = volume.shared
-                    ? $"{volume.name} · 共享池 {volume.size_mb} MiB（自动起始约 {predAuto} MiB）· {volume.path}"
-                    : $"{volume.name} · 可分配 {avail} MiB · {volume.path}";
-                var item = new ComboBoxItem
+                CmbL2Volume.Items.Clear();
+                foreach (var volume in volumes)
                 {
-                    Content = label,
-                    ToolTip = volume.StatusLabel,
-                    IsEnabled = canSelect,
-                    Tag = volume
-                };
-                CmbL2Volume.Items.Add(item);
-                if (item.IsEnabled && string.Equals(volume.path, selectedPath, StringComparison.OrdinalIgnoreCase))
+                    long avail = AvailableL2Mb(volume);
+                    long predAuto = PredictedAutoL2Mb(volume);
+                    bool canSelect = volume.shared
+                        ? predAuto >= 1
+                        : string.IsNullOrEmpty(volume.used_by_task_id) || volume.used_by_task_id == _editing?.id;
+                    string label = volume.shared
+                        ? $"{volume.name} · 共享池 {volume.size_mb} MiB（自动起始约 {predAuto} MiB）· {volume.path}"
+                        : $"{volume.name} · 可分配 {avail} MiB · {volume.path}";
+                    var item = new ComboBoxItem
+                    {
+                        Content = label,
+                        ToolTip = volume.StatusLabel,
+                        IsEnabled = canSelect,
+                        Tag = volume
+                    };
+                    CmbL2Volume.Items.Add(item);
+                    if (item.IsEnabled && string.Equals(volume.path, selectedPath, StringComparison.OrdinalIgnoreCase))
+                        CmbL2Volume.SelectedItem = item;
+                }
+                if (SelectedL2 == null && !string.IsNullOrWhiteSpace(selectedPath)
+                    && string.Equals(_editing?.l2_storage_path, selectedPath, StringComparison.OrdinalIgnoreCase)
+                    && !volumes.Exists(v => string.Equals(v.path, selectedPath, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var item = new ComboBoxItem
+                    {
+                        Content = $"现有缓存文件 · {selectedPath}",
+                        Tag = new L2StorageVolume { path = selectedPath, size_mb = _editing.l2_size_mb }
+                    };
+                    CmbL2Volume.Items.Add(item);
                     CmbL2Volume.SelectedItem = item;
-            }
-            if (SelectedL2 == null && !string.IsNullOrWhiteSpace(selectedPath)
-                && string.Equals(_editing?.l2_storage_path, selectedPath, StringComparison.OrdinalIgnoreCase)
-                && !volumes.Exists(v => string.Equals(v.path, selectedPath, StringComparison.OrdinalIgnoreCase)))
-            {
-                var item = new ComboBoxItem
+                }
+                if (SelectedL2 != null)
                 {
-                    Content = $"现有缓存文件 · {selectedPath}",
-                    Tag = new L2StorageVolume { path = selectedPath, size_mb = _editing.l2_size_mb }
-                };
-                CmbL2Volume.Items.Add(item);
-                CmbL2Volume.SelectedItem = item;
+                    ChkL2AutoSize.IsChecked = SelectedL2.shared && userAutoSize;
+                    if (SelectedL2.shared && ChkL2AutoSize.IsChecked == true)
+                    {
+                        TxtL2Mb.Text = PredictedAutoL2Mb(SelectedL2).ToString();
+                    }
+                    else
+                    {
+                        long avail = AvailableL2Mb(SelectedL2);
+                        if (long.TryParse(capacity, out long cap) && cap >= 1)
+                        {
+                            TxtL2Mb.Text = Math.Min(cap, Math.Max(1, avail)).ToString();
+                        }
+                        else
+                        {
+                            TxtL2Mb.Text = avail > 0 ? avail.ToString() : capacity;
+                        }
+                    }
+                }
             }
-            if (SelectedL2 != null)
+            finally
             {
-                TxtL2Mb.Text = (SelectedL2.shared && ChkL2AutoSize.IsChecked == true)
-                    ? PredictedAutoL2Mb(SelectedL2).ToString()
-                    : capacity;
+                _syncingRatio = prevSync;
             }
         }
 
         private async void BtnManageL2_Click(object sender, RoutedEventArgs e)
         {
+            string prevPath = SelectedL2?.path;
+            string prevCap = TxtL2Mb.Text;
             var manager = new L2ManagerWindow(_api) { Owner = this };
             manager.ShowDialog();
             try
             {
-                LoadL2Volumes(await _api.GetL2StoragesAsync(), SelectedL2?.path, TxtL2Mb.Text);
+                LoadL2Volumes(await _api.GetL2StoragesAsync(), prevPath, prevCap);
                 UpdateCacheOptions();
             }
             catch (Exception ex)
@@ -228,7 +257,7 @@ namespace TurboCache.Wpf.Windows
 
         private void CmbL2Volume_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (!_initialized) return;
+            if (!_initialized || _syncingRatio) return;
             _syncingRatio = true;
             try
             {
@@ -464,6 +493,31 @@ namespace TurboCache.Wpf.Windows
             }
         }
 
+        private void RatioTextBox_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (!_initialized || _syncingRatio) return;
+            _syncingRatio = true;
+            try
+            {
+                if (sender == TxtL1ReadPct || sender == TxtL1WritePct)
+                {
+                    int r = Math.Max(0, Math.Min(100, (int)Math.Round(SldL1ReadRatio.Value)));
+                    TxtL1ReadPct.Text = r.ToString();
+                    TxtL1WritePct.Text = (100 - r).ToString();
+                }
+                else if (sender == TxtL2ReadPct || sender == TxtL2WritePct)
+                {
+                    int r = Math.Max(0, Math.Min(100, (int)Math.Round(SldL2ReadRatio.Value)));
+                    TxtL2ReadPct.Text = r.ToString();
+                    TxtL2WritePct.Text = (100 - r).ToString();
+                }
+            }
+            finally
+            {
+                _syncingRatio = false;
+            }
+        }
+
         private void BtnL2RatioPreset_Click(object sender, RoutedEventArgs e)
         {
             var tag = (sender as Button)?.Tag?.ToString();
@@ -524,14 +578,14 @@ namespace TurboCache.Wpf.Windows
             }
             else if (l1Auto)
             {
-                TxtL1RatioSummary.Text = $"动态共享 {l1Mb:N0} MB";
+                TxtL1RatioSummary.Text = $"动态共享 {l1Mb:N0} MiB";
             }
             else
             {
                 int r1 = SelectedL1ReadRatio ?? 70;
                 long r1Mb = (l1Mb * r1) / 100;
                 long w1Mb = l1Mb - r1Mb;
-                TxtL1RatioSummary.Text = $"读 {r1Mb:N0} MB ({r1}%) / 写 {w1Mb:N0} MB ({100 - r1}%)";
+                TxtL1RatioSummary.Text = $"读 {r1Mb:N0} MiB ({r1}%) / 写 {w1Mb:N0} MiB ({100 - r1}%)";
             }
 
             // L2 读写分配区域状态
@@ -547,7 +601,7 @@ namespace TurboCache.Wpf.Windows
             else if (l2Auto)
             {
                 TxtL2RatioSummary.Text = l2Mb > 0
-                    ? $"读写动态共享全部 {l2Mb:N0} MB"
+                    ? $"读写动态共享全部 {l2Mb:N0} MiB"
                     : "读写动态共享全部 L2";
             }
             else
@@ -556,7 +610,7 @@ namespace TurboCache.Wpf.Windows
                 long r2Mb = (l2Mb * r2) / 100;
                 long w2Mb = l2Mb - r2Mb;
                 TxtL2RatioSummary.Text = l2Mb > 0
-                    ? $"读 {r2Mb:N0} MB ({r2}%) / 写 {w2Mb:N0} MB ({100 - r2}%)"
+                    ? $"读 {r2Mb:N0} MiB ({r2}%) / 写 {w2Mb:N0} MiB ({100 - r2}%)"
                     : $"读 {r2}% / 写 {100 - r2}%";
             }
 
@@ -597,19 +651,19 @@ namespace TurboCache.Wpf.Windows
             bool useL2 = ChkL2Enabled.IsChecked == true;
             long l2Mb = useL2 && long.TryParse(TxtL2Mb.Text, out long v2) && v2 > 0 ? v2 : 0;
             int blkKb = SelectedBlockSizeKb();
-            long totalBlocks = ((l1Mb + l2Mb) * 1024L) / Math.Max(4, blkKb);
+            double totalBlocks = (((double)l1Mb + l2Mb) * 1024.0) / Math.Max(4, blkKb);
             // u32 槽位索引 + SLRU 节点估算约 64 字节/块
             double metaMb = (totalBlocks * 64.0) / (1024.0 * 1024.0);
 
             if (useL2 && l2Mb >= 16384 && blkKb <= 8)
             {
                 TxtMetaRamHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(180, 83, 9));
-                TxtMetaRamHint.Text = $"⚠ 当前配置将产生约 {totalBlocks / 10000.0:F1} 万条索引（预计元数据内存 ~{metaMb:F0} MB）。大容量 L2 建议改用 32 KB ~ 64 KB 块，可大幅降低内存占用并提升顺序读写速度！";
+                TxtMetaRamHint.Text = $"⚠ 当前配置将产生约 {totalBlocks / 10000.0:F1} 万条索引（预计元数据内存 ~{metaMb:F0} MiB）。大容量 L2 建议改用 32 KB ~ 64 KB 块，可大幅降低内存占用并提升顺序读写速度！";
             }
             else if (totalBlocks > 0)
             {
                 TxtMetaRamHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(16, 137, 62));
-                TxtMetaRamHint.Text = $"预计索引条目：{totalBlocks:N0} 块，元数据内存开销约 {metaMb:F1} MB（已启用紧凑 u32 索引优化）。";
+                TxtMetaRamHint.Text = $"预计索引条目：{totalBlocks:N0} 块，元数据内存开销约 {metaMb:F1} MiB（已启用紧凑 u32 索引优化）。";
             }
             else
             {
@@ -806,6 +860,24 @@ namespace TurboCache.Wpf.Windows
             }
         }
 
+        private void SelectOrAddMountPoint(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            var norm = raw.Trim().TrimEnd('\\').ToUpperInvariant();
+            if (norm.Length == 1 && char.IsLetter(norm[0])) norm += ":";
+            foreach (ComboBoxItem item in CmbMountPoint.Items)
+            {
+                if (string.Equals(item.Tag?.ToString(), norm, StringComparison.OrdinalIgnoreCase))
+                {
+                    CmbMountPoint.SelectedItem = item;
+                    return;
+                }
+            }
+            var added = new ComboBoxItem { Content = norm, Tag = norm };
+            CmbMountPoint.Items.Add(added);
+            CmbMountPoint.SelectedItem = added;
+        }
+
         private void SelectByTag(ComboBox cb, string tag)
         {
             foreach (ComboBoxItem item in cb.Items)
@@ -835,8 +907,14 @@ namespace TurboCache.Wpf.Windows
                 MessageBox.Show("L1 内存大小必须为非负整数。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            if (!long.TryParse(TxtLatencySecs.Text, out long latency) || latency < 1)
+            bool deferEnabled = !IsVolumeGroup && ChkDeferEnabled.IsEnabled && ChkDeferEnabled.IsChecked == true;
+            if (!long.TryParse(TxtLatencySecs.Text, out long latency) || latency < 1 || latency > 86400)
             {
+                if (deferEnabled)
+                {
+                    MessageBox.Show("延迟写秒数必须为 1 到 86400 之间的整数。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
                 latency = 10;
             }
 
@@ -890,12 +968,18 @@ namespace TurboCache.Wpf.Windows
                 var btype = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "WindowsVolume";
                 if (btype == "DirectoryProxy")
                 {
+                    var sourcePath = TxtTargetPath.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(sourcePath))
+                    {
+                        MessageBox.Show("请输入或选择要加速的目标文件夹路径。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
                     var mp = (CmbMountPoint.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "X:";
                     targetObj = new Dictionary<string, object>
                     {
                         ["DirectoryProxy"] = new Dictionary<string, object>
                         {
-                            ["source_dir"] = TxtTargetPath.Text.Trim(),
+                            ["source_dir"] = sourcePath,
                             ["mount_point"] = mp
                         }
                     };
@@ -919,11 +1003,17 @@ namespace TurboCache.Wpf.Windows
                 }
                 else
                 {
+                    var imgPath = TxtTargetPath.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(imgPath))
+                    {
+                        MessageBox.Show("请输入或选择虚拟块镜像文件路径（.img）。", "校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
                     targetObj = new Dictionary<string, object>
                     {
                         ["FileImage"] = new Dictionary<string, object>
                         {
-                            ["path"] = TxtTargetPath.Text.Trim(),
+                            ["path"] = imgPath,
                             ["size_mb"] = 64,
                             ["simulated_hdd_latency_us"] = 0
                         }

@@ -89,9 +89,22 @@ pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport
     let bs = block_size.bytes();
     let mode = req.defer_write_mode.unwrap_or(DeferWriteMode::Intelligent);
 
-    let bench_dir = std::env::temp_dir().join("turbocache_bench_run");
-    let _ = std::fs::remove_dir_all(&bench_dir);
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let bench_dir = std::env::temp_dir().join(format!(
+        "turbocache_bench_run_{}_{stamp:x}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&bench_dir).map_err(|e| e.to_string())?;
+    let _dir_guard = TempDirGuard(bench_dir.clone());
 
     let disk_path = bench_dir.join("bench_disk.img");
     let l2_path = bench_dir.join("bench_l2.cache");

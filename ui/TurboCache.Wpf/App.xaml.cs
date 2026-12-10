@@ -20,6 +20,59 @@ namespace TurboCache.Wpf
             try { _singleMutex?.Dispose(); _singleMutex = null; } catch { }
         }
 
+        public static bool TryReacquireSingleInstance()
+        {
+            if (_singleMutex != null) return true;
+            try
+            {
+                _singleMutex = new Mutex(true, "Local\\TurboCache_SingleInstance_Mutex", out bool createdNew);
+                if (!createdNew)
+                {
+                    _singleMutex.Dispose();
+                    _singleMutex = null;
+                    return false;
+                }
+                StartShowEventListener();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void StartShowEventListener()
+        {
+            try { _showEvent?.Dispose(); } catch { }
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            var ev = _showEvent;
+            var listenThread = new Thread(() =>
+            {
+                while (true)
+                {
+                    try
+                    {
+                        ev.WaitOne();
+                        Current?.Dispatcher?.BeginInvoke(new Action(() =>
+                        {
+                            if (Current?.MainWindow is Windows.MainWindow mw)
+                            {
+                                mw.RestoreFromTray();
+                            }
+                        }));
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            })
+            {
+                IsBackground = true
+            };
+            listenThread.Start();
+        }
+
         protected override void OnStartup(StartupEventArgs e)
         {
             StartMinimized = e.Args != null && Array.Exists(e.Args, a => a == "--minimized");
@@ -54,32 +107,7 @@ namespace TurboCache.Wpf
                 return;
             }
 
-            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
-            var listenThread = new Thread(() =>
-            {
-                while (true)
-                {
-                    try
-                    {
-                        _showEvent.WaitOne();
-                        Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            if (MainWindow is Windows.MainWindow mw)
-                            {
-                                mw.RestoreFromTray();
-                            }
-                        }));
-                    }
-                    catch
-                    {
-                        break;
-                    }
-                }
-            })
-            {
-                IsBackground = true
-            };
-            listenThread.Start();
+            StartShowEventListener();
 
             DispatcherUnhandledException += (s, ex) =>
             {
