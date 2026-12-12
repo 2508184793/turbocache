@@ -132,7 +132,14 @@ impl HandlePool {
 
     fn get_or_open_rw(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
         let now = std::time::Instant::now();
-        if let Some(idx) = self.entries.iter().position(|(id, _, _)| *id == slot_id) {
+        // 新创建文件的句柄和连续写入的句柄通常都在队尾。
+        if let Some((id, file, touched)) = self.entries.last_mut() {
+            if *id == slot_id {
+                *touched = now;
+                return Ok(Arc::clone(file));
+            }
+        }
+        if let Some(idx) = self.entries.iter().rposition(|(id, _, _)| *id == slot_id) {
             let mut entry = self.entries.remove(idx);
             entry.2 = now;
             let arc = Arc::clone(&entry.1);
@@ -1473,7 +1480,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
             return Ok(());
         }
 
-        let file = if let Some(cutoff) = pending_truncate {
+        let mut file = if let Some(cutoff) = pending_truncate {
             let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), max_len)?;
             if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
                 if entry.file_size == max_len && entry.pending_truncate == Some(cutoff) {
@@ -1487,8 +1494,8 @@ impl BlockBackend for VirtualFileSpaceBackend {
         };
         if let Err(err) = seek_write_all(&file, file_off, &data[..write_len]) {
             self.write_pool.lock().unwrap().evict_slot(slot_id);
-            let fresh = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
-            seek_write_all(&fresh, file_off, &data[..write_len]).map_err(|_| err)?;
+            file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
+            seek_write_all(&file, file_off, &data[..write_len]).map_err(|_| err)?;
         }
 
         let end_off = file_off + write_len as u64;

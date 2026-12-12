@@ -1309,6 +1309,19 @@ impl L2SsdCache {
         self.queued.insert(block_id, (seq, Arc::new(data)));
     }
 
+    pub(crate) fn invalidate_clean_range(&mut self, start: u64, end: u64) {
+        debug_assert!(self.dirty_blocks.is_empty());
+        if self.block_to_slot.is_empty() && self.pending_gather_count() == 0 {
+            return;
+        }
+        for id in start..=end {
+            self.cancel_gather(id);
+            if let Some(&slot) = self.block_to_slot.get(&id) {
+                self.remove_slot(id, slot);
+            }
+        }
+    }
+
     /// 如果 L2 中已存在某块且底层被写入了新数据，立即失效以保持强一致性（若旧槽位正被并发读则延迟回收）
     pub fn invalidate_or_update(&mut self, block_id: u64, new_data: Option<&[u8]>) -> io::Result<()> {
         self.cancel_gather(block_id);

@@ -149,7 +149,8 @@ impl WriteEpochStripes {
         }
         let mut mask = 0u64;
         for chunk in start_chunk..=end_chunk {
-            let s = ((chunk ^ (chunk >> 13) ^ (chunk >> 20)) & 63) as u32;
+            // 不同文件的起始位置相差 1 TiB，乘法散列使高位也参与分片。
+            let s = chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
             mask |= 1u64 << s;
         }
         mask
@@ -263,7 +264,7 @@ impl Drop for WriteEpochGuard<'_> {
     }
 }
 
-const BLOCK_WRITE_STRIPES: usize = 64;
+const BLOCK_WRITE_STRIPES: usize = WRITE_EPOCH_STRIPES;
 
 /// 按排序后的分片索引获取块级写锁，序列化对同一块的并发 RMW 写入且绝无死锁
 fn lock_block_stripes<'a>(
@@ -294,7 +295,8 @@ pub struct CacheEngine {
     inner: Arc<Mutex<EngineInner>>,
     operation: Arc<RwLock<()>>,
     block_write_locks: Box<[Mutex<()>; BLOCK_WRITE_STRIPES]>,
-    source_write: Arc<Mutex<()>>,
+    // 干净直写共享源盘访问权，刷脏、同步元数据和回退写需要独占。
+    source_write: Arc<RwLock<()>>,
     metrics: Arc<CacheMetrics>,
     paused: Arc<AtomicBool>,
     io_frozen: Arc<AtomicBool>,
@@ -338,7 +340,7 @@ impl CacheEngine {
             })),
             operation: Arc::new(RwLock::new(())),
             block_write_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
-            source_write: Arc::new(Mutex::new(())),
+            source_write: Arc::new(RwLock::new(())),
             metrics: Arc::new(CacheMetrics::default()),
             paused: Arc::new(AtomicBool::new(false)),
             io_frozen: Arc::new(AtomicBool::new(false)),
@@ -1017,6 +1019,19 @@ impl CacheEngine {
         }
     }
 
+    fn write_clean_direct(&self, offset: u64, data: &[u8], start_bid: u64, end_bid: u64) -> io::Result<()> {
+        // 后端可能部分写入后报错，先使旧数据失效。调用方持有写纪元直到 I/O 完成。
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(l2) = &mut g.l2 {
+                l2.invalidate_clean_range(start_bid, end_bid);
+            }
+        }
+        self.backend.write_at(offset, data)?;
+        self.metrics.normal_flushed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn write_locked(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.notify_foreground_activity();
         self.metrics
@@ -1024,28 +1039,40 @@ impl CacheEngine {
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.metrics.write_ops.fetch_add(1, Ordering::Relaxed);
 
-        let (block_size, allow_write_cache, defer_enabled, l1_write_ok, l2_write_ok) = {
+        let (block_size, defer, l1_write_ok, l2_write_ok, clean_direct) = {
             let g = self.inner.lock().unwrap();
-            (
-                g.config.block_size.bytes(),
-                !matches!(g.config.strategy, CacheStrategy::ReadOnly),
-                g.config.defer_write.enabled,
-                g.config.l1_write_capable() && g.l1.is_enabled(),
-                g.l2.as_ref().is_some_and(|l2| l2.is_write_enabled()),
-            )
+            let l1_write = g.config.l1_write_capable() && g.l1.is_enabled();
+            let l2_write = g.l2.as_ref().is_some_and(|l2| l2.is_write_enabled());
+            let defer = g.config.strategy != CacheStrategy::ReadOnly
+                && g.config.defer_write.enabled && (l1_write || l2_write);
+            // operation 读锁保证配置稳定。暂停中的延迟写任务仍走原来的脏块合并路径。
+            let clean_direct = !defer && !g.l1.is_enabled() && g.l1.dirty_block_count() == 0
+                && g.l2.as_ref().is_some_and(|l2| l2.dirty_block_count() == 0);
+            (g.config.block_size.bytes(), defer, l1_write, l2_write, clean_direct)
         };
         let bs = block_size as u64;
         let start_bid = offset / bs;
         let end_bid = offset.saturating_add(data.len() as u64 - 1) / bs;
-        let _epoch = WriteEpochGuard::enter_range(&self.write_epochs, start_bid, end_bid);
+        let epoch = WriteEpochGuard::enter_range(&self.write_epochs, start_bid, end_bid);
+        if clean_direct {
+            // 单分片直写只串行化本分片，跨分片直写独占源盘。
+            if epoch.mask.is_power_of_two() {
+                let stripe = epoch.mask.trailing_zeros() as usize;
+                let _range = self.block_write_locks[stripe].lock().unwrap();
+                let _source = self.source_write.read().unwrap();
+                return self.write_clean_direct(offset, data, start_bid, end_bid);
+            }
+            let _source = self.source_write.write().unwrap();
+            return self.write_clean_direct(offset, data, start_bid, end_bid);
+        }
         // 按块号分片加写锁，避免并发部分块 RMW 写互相覆写丢失更新
         let _block_guards = lock_block_stripes(&self.block_write_locks, start_bid, end_bid);
 
         let is_paused = self.paused.load(Ordering::Acquire);
         // Write-Through / Paused 直通路径：若命中残留未落盘的脏 L1/L2 块（如崩溃恢复后切直写），
         // 必须先 RMW 合并并同步源盘后再失效脏块，绝不可直接丢弃同块内其余未刷字节！
-        if is_paused || !allow_write_cache || !defer_enabled || (!l1_write_ok && !l2_write_ok) {
-            let _source_write = self.source_write.lock().unwrap();
+        if is_paused || !defer {
+            let _source_write = self.source_write.write().unwrap();
             let has_residual_dirty = {
                 let g = self.inner.lock().unwrap();
                 (start_bid..=end_bid).any(|bid| {
@@ -1201,7 +1228,7 @@ impl CacheEngine {
                     }
                 }
                 if !retry_ok {
-                    let _source_write = self.source_write.lock().unwrap();
+                    let _source_write = self.source_write.write().unwrap();
                     self.backend
                         .write_at(block_id * block_size as u64, &full_block)?;
                     let l2_has_dirty = self
@@ -1311,7 +1338,7 @@ impl CacheEngine {
 
         // 兜底：若 L2 仍无空间，将已完成 RMW 合并的整块直通写入并同步到底层盘，再清理 L2 脏块与 WAL，
         // 避免部分块覆写时丢掉同块原有未落盘脏数据，也避免未同步源盘就清除 WAL！
-        let _source_write = self.source_write.lock().unwrap();
+        let _source_write = self.source_write.write().unwrap();
         let mut i = 0usize;
         let mut flushed_bytes = 0u64;
         while i < owned_blocks.len() {
@@ -1908,7 +1935,7 @@ impl CacheEngine {
     }
 
     fn flush_urgent_batch(&self, max_blocks: usize) -> io::Result<usize> {
-        let _source_write = self.source_write.lock().unwrap();
+        let _source_write = self.source_write.write().unwrap();
         let (block_size, free_on_written, candidates) = {
             let g = self.inner.lock().unwrap();
             (
@@ -1921,7 +1948,7 @@ impl CacheEngine {
     }
 
     fn flush_l2_urgent_batch(&self, max_blocks: usize) -> io::Result<usize> {
-        let _source_write = self.source_write.lock().unwrap();
+        let _source_write = self.source_write.write().unwrap();
         let job = {
             let mut g = self.inner.lock().unwrap();
             let bs = g.config.block_size.bytes();
@@ -2165,7 +2192,7 @@ impl CacheEngine {
                 let now = Instant::now();
                 // Take the gate before selecting snapshots so older data cannot
                 // reach the source after a newer urgent or direct write.
-                let source_writer = source_write.try_lock().ok();
+                let source_writer = source_write.try_write().ok();
                 let in_backoff = source_writer.is_none()
                     || flush_backoff_until.is_some_and(|until| now < until);
 
@@ -3481,18 +3508,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn pending_reads_respect_overwrites_and_partial_trim() {
-        let dir = std::env::temp_dir().join(format!("tc-pending-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("disk.img");
-        let backend = Arc::new(FileBlockBackend::open_or_create(&path, 4, 0).unwrap());
-        backend.write_at(0, &[7; 8192]).unwrap();
-        let cfg = CacheTaskConfig {
+    fn read_cache_config(dir: &std::path::Path) -> CacheTaskConfig {
+        CacheTaskConfig {
             id: "pending".into(),
             name: "pending".into(),
             target: TargetBackendConfig::FileImage {
-                path, size_mb: 4, simulated_hdd_latency_us: 0,
+                path: dir.join("disk.img"), size_mb: 4, simulated_hdd_latency_us: 0,
             },
             block_size: BlockSize::Kb4,
             strategy: CacheStrategy::ReadWrite,
@@ -3507,7 +3528,77 @@ mod tests {
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn clean_writes_overlap_and_partial_errors_invalidate_cached_data() {
+        use std::sync::mpsc;
+        struct Source {
+            started: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            first_byte: AtomicUsize,
+        }
+        impl BlockBackend for Source {
+            fn total_bytes(&self) -> u64 { 4 << 40 }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                buf.fill(7);
+                if offset == 0 {
+                    buf[0] = self.first_byte.load(Ordering::Acquire) as u8;
+                }
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+                if offset == 0 {
+                    self.started.send(()).unwrap();
+                    self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    self.first_byte.store(data[0] as usize, Ordering::Release);
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(())
+            }
+            fn flush(&self) -> io::Result<()> { Ok(()) }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tc-direct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (started, wait_started) = mpsc::channel();
+        let (resume, wait_resume) = mpsc::channel();
+        let source = Arc::new(Source {
+            started, resume: Mutex::new(wait_resume), first_byte: AtomicUsize::new(7),
+        });
+        let engine = CacheEngine::new(read_cache_config(&dir), source).unwrap();
+        engine.set_system_idle(false);
+        engine.read(0, &mut [0; 4096]).unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| engine.write(0, &[9; 4096]));
+            wait_started.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (done, wait_done) = mpsc::channel();
+            let writer = &engine;
+            scope.spawn(move || done.send(writer.write(1 << 40, &[3; 4096])).unwrap());
+            let result = wait_done.recv_timeout(Duration::from_secs(2));
+            resume.send(()).unwrap();
+            result.unwrap().unwrap();
+            assert_eq!(first.join().unwrap().unwrap_err().kind(), io::ErrorKind::WriteZero);
+        });
+        let mut buf = [0; 2];
+        engine.read(0, &mut buf).unwrap();
+        assert_eq!(buf, [9, 7]);
+        let stats = engine.metrics_snapshot();
+        assert_eq!(stats.normal_flushed_bytes, 4096);
+        assert_eq!(stats.deferred_write_bytes, 0);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_reads_respect_overwrites_and_partial_trim() {
+        let dir = std::env::temp_dir().join(format!("tc-pending-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        let backend = Arc::new(FileBlockBackend::open_or_create(&path, 4, 0).unwrap());
+        backend.write_at(0, &[7; 8192]).unwrap();
+        let cfg = read_cache_config(&dir);
         let engine = CacheEngine::new(cfg, backend).unwrap();
         engine.set_system_idle(false);
         engine.read(4096, &mut [0; 4096]).unwrap();
@@ -4274,7 +4365,7 @@ mod tests {
         let engine = CacheEngine::new(cfg, Arc::clone(&backend) as Arc<dyn BlockBackend>).unwrap();
 
         // 持有 source_write 期间写入脏块：后台 L2 刷盘必须等待闸门释放，不得并发写源盘
-        let gate = engine.source_write.lock().unwrap();
+        let gate = engine.source_write.write().unwrap();
         engine.write(0, &vec![0x77u8; 16384]).unwrap();
         thread::sleep(Duration::from_millis(120));
         assert_eq!(
