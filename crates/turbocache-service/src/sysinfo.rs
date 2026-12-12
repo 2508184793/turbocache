@@ -278,6 +278,18 @@ pub fn kernel_driver_loaded() -> bool {
     { false }
 }
 
+pub fn gather_memory_budget() -> usize {
+    #[cfg(windows)]
+    {
+        let (_, available, _) = win32::query_memory();
+        (available / 32).min(256 << 20) as usize
+    }
+    #[cfg(not(windows))]
+    {
+        128 << 20
+    }
+}
+
 pub fn collect_system_info(
     cpu_busy_percent: f64,
     skip_drives: &[String],

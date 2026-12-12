@@ -81,6 +81,7 @@ struct EngineInner {
 pub struct ReadBreakdown {
     pub l1_bytes: u64,
     pub l2_bytes: u64,
+    pub gather_bytes: u64,
 }
 
 struct L2ReadPinGuard<'a> {
@@ -708,6 +709,7 @@ impl CacheEngine {
             // 单次短暂持锁：优先连续拷贝所有 L1 命中块；若未命中 L1，则规划 L2 连续批量读或冷读批次
             enum Step {
                 L1Copied { bytes: usize, hits: u64 },
+                GatherCopied,
                 L2Run { run: crate::l2::L2ReadRun, l1_enabled: bool },
                 ColdMiss { batch_blocks: usize },
             }
@@ -746,7 +748,12 @@ impl CacheEngine {
                         || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(block_id));
                     if l2_can_serve {
                         if let Some(ref mut l2) = g.l2 {
-                            if let Some(run) =
+                            if let Some(data) = l2.gather_data(block_id).filter(|_| allow_read_cache) {
+                                buf[pos..pos + chunk_len]
+                                    .copy_from_slice(&data[in_block_off..in_block_off + chunk_len]);
+                                l2.gather_hit_bytes += chunk_len as u64;
+                                Step::GatherCopied
+                            } else if let Some(run) =
                                 l2.plan_contiguous_read(block_id, remaining_blocks, !allow_read_cache)
                             {
                                 Step::L2Run { run, l1_enabled }
@@ -764,7 +771,7 @@ impl CacheEngine {
                                     if (l1_enabled && g.l1.contains(bid))
                                         || g.l2.as_ref().is_some_and(|l2| {
                                             if allow_read_cache {
-                                                l2.contains_block(bid)
+                                                l2.contains(bid)
                                             } else {
                                                 l2.is_dirty(bid)
                                             }
@@ -815,7 +822,7 @@ impl CacheEngine {
                     }
                 };
                 let epoch_before = match &s {
-                    Step::L1Copied { .. } => None,
+                    Step::L1Copied { .. } | Step::GatherCopied => None,
                     Step::L2Run { run, l1_enabled } if *l1_enabled && allow_read_cache => self
                         .write_epochs
                         .snapshot_clean(block_id, block_id + run.block_count as u64 - 1),
@@ -829,6 +836,12 @@ impl CacheEngine {
             };
 
             match step {
+                Step::GatherCopied => {
+                    breakdown.gather_bytes += chunk_len as u64;
+                    self.metrics.cached_read_bytes.fetch_add(chunk_len as u64, Ordering::Relaxed);
+                    self.metrics.read_hits.fetch_add(1, Ordering::Relaxed);
+                    pos += chunk_len;
+                }
                 Step::L1Copied { bytes, hits } => {
                     breakdown.l1_bytes += bytes as u64;
                     self.metrics
@@ -1696,7 +1709,17 @@ impl CacheEngine {
 
     /// 重置性能统计计数器
     pub fn reset_metrics(&self) {
+        let mut g = self.inner.lock().unwrap();
         self.metrics.reset();
+        if let Some(l2) = &mut g.l2 {
+            l2.reset_gather_metrics();
+        }
+    }
+
+    pub fn sample_gather(&self, budget_bytes: usize) {
+        if let Some(l2) = &mut self.inner.lock().unwrap().l2 {
+            l2.sample_gather(budget_bytes);
+        }
     }
 
     /// 获取实时性能指标快照
@@ -1714,7 +1737,7 @@ impl CacheEngine {
             } else {
                 (0, 0, 0, 0, 0)
             };
-        self.metrics.snapshot(
+        let mut snapshot = self.metrics.snapshot(
             g.l1.capacity_bytes(),
             g.l1.used_bytes(),
             g.l1.dirty_bytes(),
@@ -1726,7 +1749,15 @@ impl CacheEngine {
             l2_pending,
             self.paused.load(Ordering::Relaxed),
             self.system_idle.load(Ordering::Relaxed),
-        )
+        );
+        if let Some(l2) = &g.l2 {
+            snapshot.l2_pending_gather_bytes = (l2_pending * g.config.block_size.bytes()) as u64;
+            snapshot.l2_gather_dropped_bytes = l2.gather_dropped_bytes;
+            snapshot.l2_gather_failed_bytes = l2.gather_failed_bytes;
+            snapshot.l2_gather_hit_bytes = l2.gather_hit_bytes;
+            snapshot.l2_gather_mib_s = l2.gather_mib_s;
+        }
+        snapshot
     }
 
     /// 保存热点快照并执行安全关机流程（刷盘 + L2 索引安全落盘）
@@ -2110,6 +2141,7 @@ impl CacheEngine {
 
         let handle = thread::spawn(move || {
             let mut rapid_gather = false;
+            let mut gather_batch_bytes = 8 * 1024 * 1024usize;
             let mut consecutive_flush_errors: u32 = 0;
             let mut flush_backoff_until: Option<Instant> = None;
             let mut last_meta_sync = Instant::now();
@@ -2466,7 +2498,7 @@ impl CacheEngine {
                             while n < capped {
                                 let bid = start_bid + n as u64;
                                 if (l1_on && g.l1.contains(bid))
-                                    || g.l2.as_ref().is_some_and(|l2| l2.contains_block(bid))
+                                    || g.l2.as_ref().is_some_and(|l2| l2.contains(bid))
                                 {
                                     break;
                                 }
@@ -2532,12 +2564,21 @@ impl CacheEngine {
                 // 2. 两阶段无锁处理 L2 Gather 收集队列：写 SSD 全程不持有 EngineInner 锁，彻底消除读取卡顿！
                 let gather_batch = {
                     let mut g = inner.lock().unwrap();
+                    let batch_blocks = (gather_batch_bytes / g.config.block_size.bytes()).max(1);
                     g.l2.as_mut()
-                        .and_then(|l2| l2.begin_gather_batch(idle, false, 1024))
+                        .and_then(|l2| l2.begin_gather_batch(idle, false, batch_blocks))
                 };
                 if let Some(batch) = gather_batch {
                     let clear_gen = batch.clear_generation;
+                    let started = Instant::now();
                     let results = L2SsdCache::execute_gather_batch(batch);
+                    // 慢批次缩小下一批，给前台和延迟写调度留出机会。
+                    let elapsed = started.elapsed();
+                    if elapsed > Duration::from_millis(25) {
+                        gather_batch_bytes = (gather_batch_bytes / 2).max(512 * 1024);
+                    } else if elapsed < Duration::from_millis(8) {
+                        gather_batch_bytes = (gather_batch_bytes * 2).min(16 * 1024 * 1024);
+                    }
                     let mut g = inner.lock().unwrap();
                     if let Some(ref mut l2) = g.l2 {
                         let written = l2.commit_gather_batch(clear_gen, results);
@@ -3438,6 +3479,52 @@ mod tests {
         engine.shutdown().unwrap();
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_reads_respect_overwrites_and_partial_trim() {
+        let dir = std::env::temp_dir().join(format!("tc-pending-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        let backend = Arc::new(FileBlockBackend::open_or_create(&path, 4, 0).unwrap());
+        backend.write_at(0, &[7; 8192]).unwrap();
+        let cfg = CacheTaskConfig {
+            id: "pending".into(),
+            name: "pending".into(),
+            target: TargetBackendConfig::FileImage {
+                path, size_mb: 4, simulated_hdd_latency_us: 0,
+            },
+            block_size: BlockSize::Kb4,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(dir.join("cache.tcl2")),
+            l2_size_mb: 2,
+            l2_auto_size: false,
+            l2_read_ratio_percent: Some(100),
+            l2_gather_interval: GatherInterval::Slow,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, backend).unwrap();
+        engine.set_system_idle(false);
+        engine.read(4096, &mut [0; 4096]).unwrap();
+        let mut buf = [0; 1024];
+        let hit = engine.read_with_breakdown(3584, &mut buf).unwrap();
+        assert_eq!(hit.gather_bytes, 512);
+        assert_eq!(buf, [7; 1024]);
+        engine.write(4096, &[9; 512]).unwrap();
+        engine.read(4096, &mut buf).unwrap();
+        assert_eq!(buf[..512], [9; 512]);
+        engine.trim(4608, 512).unwrap();
+        assert!(!engine.inner.lock().unwrap().l2.as_ref().unwrap().contains(1));
+        engine.reset_metrics();
+        assert_eq!(engine.metrics_snapshot().l2_gather_hit_bytes, 0);
+        engine.shutdown().unwrap();
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

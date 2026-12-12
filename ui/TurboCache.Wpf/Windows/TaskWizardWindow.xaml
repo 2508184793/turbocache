@@ -175,7 +175,7 @@
                             </DockPanel>
 
                             <TextBlock Grid.Row="3" Grid.Column="0" Text="L2 收集间隔：" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="CmbGather" Grid.Row="3" Grid.Column="1" Margin="0,3,12,3" SelectedIndex="2">
+                            <ComboBox x:Name="CmbGather" ToolTip="系统忙时两轮收集的间隔。空闲或队列达到 75% 时提前收集，触发后连续处理积压。立即模式随时收集。" Grid.Row="3" Grid.Column="1" Margin="0,3,12,3" SelectedIndex="2">
                                 <ComboBoxItem Content="Slow (60s)" Tag="Slow"/>
                                 <ComboBoxItem Content="Normal (30s)" Tag="Normal"/>
                                 <ComboBoxItem Content="Fast (10s)" Tag="Fast"/>

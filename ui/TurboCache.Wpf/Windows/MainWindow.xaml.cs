@@ -919,7 +919,7 @@ namespace TurboCache.Wpf.Windows
                     ? t.backend_mode : "文件夹任务通过加速盘访问" },
                 new StatRow { MetricName = "块大小 (Block Size)", MetricValue = c.block_size, Description = "4KB ~ 512KB 可配置缓存粒度" },
                 new StatRow { MetricName = "总读取 (Total Read)", MetricValue = $"{FmtMb(m.total_read_bytes)} ({m.read_ops} ops)", Description = "应用层发出的全部读取请求" },
-                new StatRow { MetricName = "缓存命中读取 (Cached Read)", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "由 L1 内存或 L2 SSD 直接返回的读取量" },
+                new StatRow { MetricName = "缓存命中读取 (Cached Read)", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "包含 L1、L2 SSD 和收集队列命中" },
                 new StatRow { MetricName = "L1 内存读取 / L2 SSD 读取", MetricValue = $"{FmtMb(m.l1_read_bytes)} / {FmtMb(m.l2_read_bytes)}", Description = "一级物理内存与二级持久化 SSD 分层命中统计" },
                 new StatRow { MetricName = "总写入 (Total Write)", MetricValue = $"{FmtMb(m.total_write_bytes)} ({m.write_ops} ops)", Description = "应用层发出的全部写入请求" },
                 new StatRow { MetricName = "延迟写入量 (Deferred Write)", MetricValue = FmtMb(m.deferred_write_bytes), Description = $"模式: {c.defer_write?.mode} | 延迟: {c.defer_write?.latency_secs}s | 开启: {c.defer_write?.enabled}" },
@@ -949,6 +949,15 @@ namespace TurboCache.Wpf.Windows
                     MetricValue = t.native_volume_active ? "只缓存读取" : ratio,
                     Description = $"待刷 {FmtMb(m.l2_dirty_bytes)} · 待收集 {m.l2_pending_gather_blocks} 块"
                 });
+                if (!t.native_volume_active)
+                {
+                    rows.Insert(4, new StatRow
+                    {
+                        MetricName = "L2 收集速度 / 积压",
+                        MetricValue = $"{m.l2_gather_mib_s:F2} MiB/s / {m.l2_pending_gather_bytes / 1048576.0:F2} MiB",
+                        Description = $"队列命中 {FmtMb(m.l2_gather_hit_bytes)} · 队列或槽位不足跳过 {FmtMb(m.l2_gather_dropped_bytes)} · SSD 写失败 {FmtMb(m.l2_gather_failed_bytes)}"
+                    });
+                }
             }
             PreserveVerticalScroll(GridStats, () =>
             {

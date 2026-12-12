@@ -125,6 +125,11 @@ namespace TurboCache.Wpf.Models
         public long l2_dirty_bytes { get; set; }
         public int l2_dirty_blocks { get; set; }
         public int l2_pending_gather_blocks { get; set; }
+        public long l2_pending_gather_bytes { get; set; }
+        public long l2_gather_hit_bytes { get; set; }
+        public long l2_gather_dropped_bytes { get; set; }
+        public long l2_gather_failed_bytes { get; set; }
+        public double l2_gather_mib_s { get; set; }
 
         public bool paused { get; set; }
         public bool system_idle { get; set; }

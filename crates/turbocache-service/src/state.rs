@@ -2765,13 +2765,17 @@ impl AppState {
         *self.last_cpu_busy.lock().unwrap() = cpu_busy;
         let idle = cpu_busy < 20.0;
         let ts = now_unix_secs();
+        let budget = crate::sysinfo::gather_memory_budget();
 
         let mut g = self.tasks.lock().unwrap();
+        let active = g.values().filter(|task| !task.safely_detached && !task.device_offline).count();
+        let per_task = (budget / active.max(1)).max(4 << 20);
         for task in g.values_mut() {
             if task.safely_detached {
                 continue;
             }
             task.engine.set_system_idle(idle);
+            task.engine.sample_gather(per_task);
             let snap = task.current_metrics();
             let d_read = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
             let d_write = snap.total_write_bytes.saturating_sub(task.last_write_bytes);

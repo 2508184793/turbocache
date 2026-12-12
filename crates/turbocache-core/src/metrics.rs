@@ -80,6 +80,16 @@ pub struct MetricsSnapshot {
     #[serde(default)]
     pub l2_dirty_blocks: usize,
     pub l2_pending_gather_blocks: usize,
+    #[serde(default)]
+    pub l2_pending_gather_bytes: u64,
+    #[serde(default)]
+    pub l2_gather_dropped_bytes: u64,
+    #[serde(default)]
+    pub l2_gather_failed_bytes: u64,
+    #[serde(default)]
+    pub l2_gather_hit_bytes: u64,
+    #[serde(default)]
+    pub l2_gather_mib_s: f64,
 
     pub paused: bool,
     pub system_idle: bool,
@@ -196,6 +206,7 @@ impl CacheMetrics {
 
             paused,
             system_idle,
+            ..Default::default()
         }
     }
 }

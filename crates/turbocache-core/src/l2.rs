@@ -1,7 +1,7 @@
 use crate::config::GatherInterval;
 use crate::eviction::AdaptiveLruLfu;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -105,6 +105,49 @@ mod recovery_tests {
         std::fs::remove_dir(&tmp).unwrap();
         cache.shutdown_cleanly().unwrap();
         assert_eq!(L2SsdCache::load_binary_index(&cache.index_path, "replace-test", 4096, 256).unwrap().len(), 1);
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn busy_gather_drains_backlog_and_cancels_stale_reads() {
+        let root = std::env::temp_dir().join(format!("tc-gather-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cache = L2SsdCache::open_or_create(
+            "busy", &root.join("cache.tcl2"), 1, 4096, Some(100), GatherInterval::Slow, true,
+        ).unwrap();
+        cache.sample_gather(8 * 4096);
+        for id in 0..5 {
+            cache.enqueue_gather(id, vec![id as u8; 4096]);
+        }
+        assert!(!cache.should_gather_now(false));
+        cache.enqueue_gather(5, vec![5; 4096]);
+        let batch = cache.begin_gather_batch(false, false, 2).unwrap();
+        assert_eq!(cache.gather_data(1).unwrap()[0], 1);
+        cache.discard_file_blocks(1, 3).unwrap();
+        cache.enqueue_gather(1, vec![42; 4096]);
+        let generation = batch.clear_generation;
+        let results = L2SsdCache::execute_gather_batch(batch);
+        cache.commit_gather_batch(generation, results);
+        assert!(!cache.contains_block(1));
+        assert!(!cache.contains(2));
+        assert_eq!(cache.gather_data(1).unwrap()[0], 42);
+        assert_eq!(cache.process_gather(false, false, 2).unwrap(), 8192);
+        assert_eq!(cache.process_gather(false, false, 2).unwrap(), 8192);
+        assert_eq!(cache.read_block(1).unwrap().unwrap()[0], 42);
+        assert_eq!(cache.pending_gather_count(), 0);
+
+        for id in 10..19 {
+            cache.enqueue_gather(id, vec![0; 4096]);
+        }
+        assert_eq!(cache.gather_dropped_bytes, 4096);
+        assert!(!cache.contains(10));
+        let batch = cache.begin_gather_batch(false, false, 1).unwrap();
+        let (slot, id, _) = batch.staged[0];
+        cache.commit_gather_batch(batch.clear_generation, vec![(vec![(slot, id)], 4096, false)]);
+        assert_eq!(cache.gather_failed_bytes, 4096);
+        assert!(!cache.contains(id));
+        drop(batch);
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -518,7 +561,7 @@ pub struct L2GatherBatch {
     file: Arc<File>,
     block_size: usize,
     pub clear_generation: u64,
-    staged: Vec<(u32, u64, Vec<u8>)>,
+    staged: Vec<(u32, u64, Arc<Vec<u8>>)>,
 }
 
 /// L2 SSD 延迟写缓存：锁外批量顺序写入计划（采用 Copy-on-Write 写私有新槽位，零撕裂读！）
@@ -597,14 +640,21 @@ pub struct L2SsdCache {
     /// 自上次 WAL 清空/压缩以来累计追加的 WAL 条目数，用于定期原子检查点压缩防 WAL 无限膨胀
     wal_entries_since_compact: usize,
 
-    /// 待异步写入 L2 的收集队列（Gather Queue）
-    gather_queue: VecDeque<(u64, Vec<u8>)>,
-    /// O(1) 快速判断块是否在 gather_queue 中，避免写入时对 gather_queue 做 O(N) 线性扫描
-    gather_queued_ids: HashSet<u64>,
+    // 按序号出队，按块号读取或撤销。锁外写 SSD 时共享同一份只读数据。
+    gather_queue: BTreeMap<u64, u64>,
+    queued: HashMap<u64, (u64, Arc<Vec<u8>>)>,
+    next_sequence: u64,
+    gather_budget: usize,
+    draining: bool,
     last_gather_flush: Instant,
-    /// 并发锁外写盘期间的防竞态保护（跟踪期间被修改/失效的块与清表代数）
+    pub(crate) gather_dropped_bytes: u64,
+    pub(crate) gather_failed_bytes: u64,
+    pub(crate) gather_hit_bytes: u64,
+    gather_written_bytes: u64,
+    gather_sample: Instant,
+    pub(crate) gather_mib_s: f64,
     clear_generation: u64,
-    in_flight_invalidated: Option<HashSet<u64>>,
+    gather_in_flight: Option<HashMap<u64, Arc<Vec<u8>>>>,
 }
 
 impl L2SsdCache {
@@ -803,11 +853,20 @@ impl L2SsdCache {
             dirty_gen_seq,
             in_flight_dirty_slots: 0,
             wal_entries_since_compact: 0,
-            gather_queue: VecDeque::new(),
-            gather_queued_ids: HashSet::new(),
+            gather_queue: BTreeMap::new(),
+            queued: HashMap::new(),
+            next_sequence: 0,
+            gather_budget: 128 << 20,
+            draining: false,
+            gather_dropped_bytes: 0,
+            gather_failed_bytes: 0,
+            gather_hit_bytes: 0,
+            gather_written_bytes: 0,
+            gather_sample: Instant::now(),
+            gather_mib_s: 0.0,
             last_gather_flush: Instant::now(),
             clear_generation: 0,
-            in_flight_invalidated: None,
+            gather_in_flight: None,
         };
 
         // 如果 WAL 无残留脏块，清空旧 WAL；若恢复出了脏块，保留 WAL 直到全部刷盘完成
@@ -1001,7 +1060,7 @@ impl L2SsdCache {
     }
 
     pub fn pending_gather_count(&self) -> usize {
-        self.gather_queue.len()
+        self.queued.len() + self.gather_in_flight.as_ref().map_or(0, HashMap::len)
     }
 
     pub fn is_write_enabled(&self) -> bool {
@@ -1013,7 +1072,7 @@ impl L2SsdCache {
     }
 
     pub fn contains(&self, block_id: u64) -> bool {
-        self.block_to_slot.contains_key(&block_id)
+        self.contains_block(block_id) || self.gather_data(block_id).is_some()
     }
 
     pub fn is_dirty(&self, block_id: u64) -> bool {
@@ -1058,6 +1117,14 @@ impl L2SsdCache {
         self.read_ratio_percent = read_ratio_percent.map(|r| r.min(100));
         self.max_write_slots = Self::compute_max_write_slots(self.max_slots, self.read_ratio_percent);
         self.gather_interval = gather_interval;
+        if self.read_ratio_percent == Some(0) {
+            self.gather_queue.clear();
+            self.queued.clear();
+            self.draining = false;
+            if let Some(batch) = &mut self.gather_in_flight {
+                batch.clear();
+            }
+        }
         self.trim_enabled = trim_enabled;
     }
 
@@ -1069,11 +1136,48 @@ impl L2SsdCache {
         if self.gather_queue.is_empty() {
             return false;
         }
-        if self.gather_interval.ignore_busy() || system_idle {
-            return true;
+        self.draining
+            || self.gather_queue.len() * 4 >= self.gather_limit() * 3
+            || self.gather_interval.ignore_busy()
+            || system_idle
+            || self.last_gather_flush.elapsed() >= Duration::from_millis(self.gather_interval.as_millis())
+    }
+
+    fn gather_limit(&self) -> usize {
+        self.max_slots.min(self.gather_budget / self.block_size).max(1)
+    }
+
+    pub(crate) fn reset_gather_metrics(&mut self) {
+        self.gather_dropped_bytes = 0;
+        self.gather_failed_bytes = 0;
+        self.gather_hit_bytes = 0;
+        self.gather_written_bytes = 0;
+        self.gather_sample = Instant::now();
+        self.gather_mib_s = 0.0;
+    }
+
+    pub(crate) fn sample_gather(&mut self, bytes: usize) {
+        self.gather_budget = bytes;
+        let elapsed = self.gather_sample.elapsed().as_secs_f64();
+        if elapsed >= 0.5 {
+            self.gather_mib_s = self.gather_written_bytes as f64 / 1048576.0 / elapsed;
+            self.gather_written_bytes = 0;
+            self.gather_sample = Instant::now();
         }
-        let interval_ms = self.gather_interval.as_millis();
-        self.last_gather_flush.elapsed().as_millis() >= interval_ms as u128
+    }
+
+    pub(crate) fn gather_data(&self, id: u64) -> Option<&[u8]> {
+        self.queued.get(&id).map(|(_, data)| data.as_slice())
+            .or_else(|| self.gather_in_flight.as_ref()?.get(&id).map(|data| data.as_slice()))
+    }
+
+    fn cancel_gather(&mut self, id: u64) {
+        if let Some((seq, _)) = self.queued.remove(&id) {
+            self.gather_queue.remove(&seq);
+        }
+        if let Some(batch) = &mut self.gather_in_flight {
+            batch.remove(&id);
+        }
     }
 
     fn pin_slot(&mut self, slot: u32) {
@@ -1184,30 +1288,30 @@ impl L2SsdCache {
         if self.read_ratio_percent == Some(0) {
             return;
         }
-        if self.block_to_slot.contains_key(&block_id) || !self.gather_queued_ids.insert(block_id) {
+        if self.block_to_slot.contains_key(&block_id) || self.gather_data(block_id).is_some() {
             return;
         }
-        let max_pending = self
-            .max_slots
-            .min(8192)
-            .min((128 * 1024 * 1024) / self.block_size)
-            .max(1);
-        if self.gather_queue.len() >= max_pending {
-            if let Some((dropped_id, _)) = self.gather_queue.pop_front() {
-                self.gather_queued_ids.remove(&dropped_id);
+        let pending = self.pending_gather_count();
+        let limit = self.gather_limit();
+        if pending >= limit {
+            self.gather_dropped_bytes += self.block_size as u64;
+            // 缩减预算时由后台排空，避免在前台一次性释放大量内存。
+            if pending > limit || self.gather_queue.is_empty() {
+                return;
+            }
+            if let Some((_, id)) = self.gather_queue.pop_first() {
+                self.queued.remove(&id);
             }
         }
-        self.gather_queue.push_back((block_id, data));
+        let seq = self.next_sequence;
+        self.next_sequence = seq.wrapping_add(1);
+        self.gather_queue.insert(seq, block_id);
+        self.queued.insert(block_id, (seq, Arc::new(data)));
     }
 
     /// 如果 L2 中已存在某块且底层被写入了新数据，立即失效以保持强一致性（若旧槽位正被并发读则延迟回收）
     pub fn invalidate_or_update(&mut self, block_id: u64, new_data: Option<&[u8]>) -> io::Result<()> {
-        if let Some(ref mut set) = self.in_flight_invalidated {
-            set.insert(block_id);
-        }
-        if self.gather_queued_ids.remove(&block_id) {
-            self.gather_queue.retain(|(queued_id, _)| *queued_id != block_id);
-        }
+        self.cancel_gather(block_id);
         if let Some(&slot) = self.block_to_slot.get(&block_id) {
             if self.dirty_blocks.contains_key(&block_id) {
                 if self.dirty_blocks.len() == 1 {
@@ -1242,40 +1346,33 @@ impl L2SsdCache {
         force: bool,
         max_batch: usize,
     ) -> Option<L2GatherBatch> {
-        if self.gather_queue.is_empty() || self.in_flight_invalidated.is_some() {
+        if self.gather_in_flight.is_some() || self.gather_queue.is_empty()
+            || (!force && !self.should_gather_now(system_idle))
+        {
             return None;
         }
-        let now = Instant::now();
-        if !force {
-            let interval_ms = self.gather_interval.as_millis();
-            if !self.gather_interval.ignore_busy() && !system_idle {
-                if now.saturating_duration_since(self.last_gather_flush).as_millis() < interval_ms as u128 {
-                    return None;
-                }
-            }
-        }
-
         let count = self.gather_queue.len().min(max_batch);
-        let mut staged: Vec<(u32, u64, Vec<u8>)> = Vec::with_capacity(count);
-        let mut seen_in_batch: HashSet<u64> = HashSet::with_capacity(count);
+        let mut staged = Vec::with_capacity(count);
+        let mut in_flight = HashMap::with_capacity(count);
         for _ in 0..count {
-            let Some((block_id, data)) = self.gather_queue.pop_front() else {
-                break;
-            };
-            self.gather_queued_ids.remove(&block_id);
-            if self.block_to_slot.contains_key(&block_id) || !seen_in_batch.insert(block_id) {
+            let (_, id) = self.gather_queue.pop_first().unwrap();
+            let (_, data) = self.queued.remove(&id).unwrap();
+            if self.block_to_slot.contains_key(&id) {
                 continue;
             }
             if let Some(slot) = self.reserve_slot_uncommitted() {
-                staged.push((slot, block_id, data));
+                in_flight.insert(id, Arc::clone(&data));
+                staged.push((slot, id, data));
+            } else {
+                self.gather_dropped_bytes += self.block_size as u64;
             }
         }
+        self.draining = !self.gather_queue.is_empty();
         if staged.is_empty() {
-            self.last_gather_flush = now;
+            self.last_gather_flush = Instant::now();
             return None;
         }
-
-        self.in_flight_invalidated = Some(HashSet::new());
+        self.gather_in_flight = Some(in_flight);
         Some(L2GatherBatch {
             file: Arc::clone(&self.file),
             block_size: self.block_size,
@@ -1328,8 +1425,9 @@ impl L2SsdCache {
         clear_generation: u64,
         results: Vec<(Vec<(u32, u64)>, u64, bool)>,
     ) -> u64 {
-        let invalidated = self.in_flight_invalidated.take().unwrap_or_default();
+        let valid = self.gather_in_flight.take().unwrap_or_default();
         self.last_gather_flush = Instant::now();
+        self.draining = !self.gather_queue.is_empty();
 
         if clear_generation != self.clear_generation {
             return 0;
@@ -1338,6 +1436,7 @@ impl L2SsdCache {
         let mut written = 0u64;
         for (items, bytes, ok) in results {
             if !ok {
+                self.gather_failed_bytes += bytes;
                 for (slot, _) in items {
                     self.release_slot(slot);
                 }
@@ -1345,7 +1444,7 @@ impl L2SsdCache {
             }
             written += bytes;
             for (slot, block_id) in items {
-                if invalidated.contains(&block_id) || self.block_to_slot.contains_key(&block_id) {
+                if !valid.contains_key(&block_id) || self.block_to_slot.contains_key(&block_id) {
                     self.release_slot(slot);
                 } else {
                     self.block_to_slot.insert(block_id, slot);
@@ -1353,6 +1452,7 @@ impl L2SsdCache {
                 }
             }
         }
+        self.gather_written_bytes += written;
         written
     }
 
@@ -1422,12 +1522,7 @@ impl L2SsdCache {
         // 总是分配私有新槽位执行 Copy-on-Write，彻底杜绝锁外写 SSD 期间并发读者读到半写/错块！
         let mut assigned: Vec<(u32, u64, bool, usize)> = Vec::with_capacity(blocks.len());
         for (idx, &(bid, _)) in blocks.iter().enumerate() {
-            if let Some(ref mut set) = self.in_flight_invalidated {
-                set.insert(bid);
-            }
-            if self.gather_queued_ids.remove(&bid) {
-                self.gather_queue.retain(|(qid, _)| *qid != bid);
-            }
+            self.cancel_gather(bid);
             let was_dirty = self.dirty_blocks.contains_key(&bid);
             let Some(slot) = self.reserve_slot_uncommitted() else {
                 for (prev_slot, _, _, _) in assigned {
@@ -1636,6 +1731,7 @@ impl L2SsdCache {
 
     /// 直接写入 L2（用于 Instant 模式或测试）
     pub fn write_block_now(&mut self, block_id: u64, data: &[u8]) -> io::Result<()> {
+        self.cancel_gather(block_id);
         let existing_unpinned = self
             .block_to_slot
             .get(&block_id)
@@ -1673,12 +1769,7 @@ impl L2SsdCache {
     /// TRIM / 文件截断删除支持：对脏块先持久化 WAL_OP_DISCARD 再清脏与释放槽位；
     /// 干净块同样必须无条件失效以防后续扩展/重建命中已截断或已删除的过期缓存数据。
     pub fn discard_block(&mut self, block_id: u64) -> io::Result<bool> {
-        if let Some(ref mut set) = self.in_flight_invalidated {
-            set.insert(block_id);
-        }
-        if self.gather_queued_ids.remove(&block_id) {
-            self.gather_queue.retain(|(queued_id, _)| *queued_id != block_id);
-        }
+        self.cancel_gather(block_id);
         let was_dirty = self.dirty_blocks.contains_key(&block_id);
         if was_dirty {
             if self.dirty_blocks.len() == 1 {
@@ -1710,18 +1801,15 @@ impl L2SsdCache {
             .copied()
             .filter(|id| (start..end).contains(id))
             .collect();
-        if let Some(ref mut set) = self.in_flight_invalidated {
-            for &id in &clean_ids {
-                set.insert(id);
-            }
+        if let Some(batch) = &mut self.gather_in_flight {
+            batch.retain(|id, _| !(start..end).contains(id));
         }
-        self.gather_queue.retain(|(qid, _)| {
-            if (start..end).contains(qid) {
-                self.gather_queued_ids.remove(qid);
-                false
-            } else {
-                true
+        self.queued.retain(|id, (seq, _)| {
+            if (start..end).contains(id) {
+                self.gather_queue.remove(seq);
+                return false;
             }
+            true
         });
         for &id in &clean_ids {
             if let Some(&slot) = self.block_to_slot.get(&id) {
@@ -1733,9 +1821,9 @@ impl L2SsdCache {
 
     fn discard_dirty_ids(&mut self, ids: &[u64]) -> io::Result<()> {
         if !ids.is_empty() {
-            if let Some(ref mut set) = self.in_flight_invalidated {
-                for &id in ids {
-                    set.insert(id);
+            if let Some(batch) = &mut self.gather_in_flight {
+                for id in ids {
+                    batch.remove(id);
                 }
             }
             let unique_ids: HashSet<u64> = ids.iter().copied().collect();
@@ -1812,7 +1900,7 @@ impl L2SsdCache {
             self.truncate_wal()?;
         }
         self.clear_generation = self.clear_generation.wrapping_add(1);
-        self.in_flight_invalidated = None;
+        self.gather_in_flight = None;
         self.in_flight_dirty_slots = 0;
         self.pending_wal_free_slots.clear();
         self.block_to_slot.clear();
@@ -1836,7 +1924,8 @@ impl L2SsdCache {
         }
         self.evictor.clear();
         self.gather_queue.clear();
-        self.gather_queued_ids.clear();
+        self.queued.clear();
+        self.draining = false;
         self.persist_index(false)?;
         Ok(())
     }
