@@ -52,6 +52,11 @@ namespace TurboCache.Wpf.Windows
         public MainWindow()
         {
             InitializeComponent();
+            ChartRange.SelectionChanged += async (_, __) =>
+            {
+                UpdateLiveChart(CurrentTask);
+                if (ChartSeconds > 60) await RefreshAllAsync();
+            };
             UpdateVersionFooter();
             InitTrayIcon();
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -597,6 +602,12 @@ namespace TurboCache.Wpf.Windows
             {
                 _sysInfo = await _api.GetSystemInfoAsync();
                 var response = await _api.GetTasksAsync();
+                if (ChartSeconds > 60)
+                {
+                    var selected = response.tasks.FirstOrDefault(t => t.config.id == _selectedTaskId);
+                    if (selected != null && !selected.NeedsConnection && selected.history.Count >= 60)
+                        await ExtendChartHistoryAsync(selected);
+                }
                 _tasks = response.tasks;
                 _sharedL2Pools = response.shared_l2_pools;
                 ProcessDeviceAlerts();
@@ -814,6 +825,32 @@ namespace TurboCache.Wpf.Windows
             L2Card.ToolTip = enabled ? $"本任务当前配额 {task.L2Quota}{poolHint}{autoHint}" : null;
         }
 
+        private int ChartSeconds => int.Parse((string)((ComboBoxItem)ChartRange.SelectedItem).Tag);
+
+        // 每秒只合并最近的采样，首次切换长窗口或刷新中断后才补取完整历史。
+        private async Task ExtendChartHistoryAsync(TaskSummary task)
+        {
+            var previous = CurrentTask;
+            var recent = task.history;
+            long first = recent[0].timestamp_sec;
+            long cutoff = recent.Last().timestamp_sec - 3600;
+            if (previous?.config.id == task.config.id && previous.history.Count > 60
+                && previous.history[0].timestamp_sec < first
+                && previous.history.Last().timestamp_sec >= first)
+            {
+                recent.InsertRange(0, previous.history.Where(s => s.timestamp_sec >= cutoff && s.timestamp_sec < first));
+                return;
+            }
+            try
+            {
+                task.history = await _api.GetHistoryAsync(task.config.id);
+            }
+            catch (ApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // 旧服务或刚被删除的任务仍可显示本轮任务列表返回的采样。
+            }
+        }
+
         private void UpdateLiveChart(TaskSummary task)
         {
             var samples = task?.NeedsConnection == false ? task.history : null;
@@ -821,7 +858,7 @@ namespace TurboCache.Wpf.Windows
             TxtChartRead.Text = $"■ 读 {(latest == null ? "—" : latest.read_mb_s.ToString("F2"))} MB/s";
             TxtChartWrite.Text = $"■ 写 {(latest == null ? "—" : latest.write_mb_s.ToString("F2"))} MB/s";
             TxtChartHitRate.Text = $"┄ 命中率 {(latest == null ? "—" : $"{latest.hit_rate_percent:F2}%")}";
-            LiveChart.SetSamples(samples);
+            LiveChart.SetSamples(samples, ChartSeconds);
         }
 
         private void UpdateDetailUi()

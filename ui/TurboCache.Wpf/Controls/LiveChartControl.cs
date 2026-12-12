@@ -10,10 +10,11 @@ using TurboCache.Wpf.Models;
 namespace TurboCache.Wpf.Controls
 {
     /// <summary>
-    /// 原生高性能 WPF 实时监控折线图（绘制近 60 秒读吞吐、写吞吐与缓存命中率趋势）
+    /// 原生高性能 WPF 实时监控折线图（按采样时间绘制读写吞吐与累计命中率）
     /// </summary>
     public class LiveChartControl : Canvas
     {
+        private int _seconds = 60;
         private List<ThroughputSample> _samples = new List<ThroughputSample>();
 
         public LiveChartControl()
@@ -23,9 +24,11 @@ namespace TurboCache.Wpf.Controls
             SizeChanged += (_, __) => Redraw();
         }
 
-        public void SetSamples(List<ThroughputSample> samples)
+        public void SetSamples(List<ThroughputSample> samples, int seconds)
         {
-            _samples = samples ?? new List<ThroughputSample>();
+            _seconds = seconds;
+            long start = (samples?.LastOrDefault()?.timestamp_sec ?? 0) - seconds;
+            _samples = samples?.Where(s => s.timestamp_sec >= start).ToList() ?? new List<ThroughputSample>();
             Redraw();
         }
 
@@ -55,6 +58,25 @@ namespace TurboCache.Wpf.Controls
                     Stroke = gridBrush,
                     StrokeThickness = 1
                 });
+            }
+
+            // 时间轴固定在所选窗口，采样不足时保留左侧空白。
+            int divisions = _seconds == 300 ? 5 : (_seconds == 900 || _seconds == 1800 ? 3 : 4);
+            if (plotW < 300) divisions = 1;
+            for (int i = 0; i <= divisions; i++)
+            {
+                int age = _seconds * (divisions - i) / divisions;
+                var label = new TextBlock
+                {
+                    Text = age == 0 ? "现在" : age < 60 ? $"{age} 秒前" : $"{age / 60} 分钟前",
+                    Foreground = new SolidColorBrush(Color.FromRgb(90, 107, 130)),
+                    FontSize = 10,
+                    Width = 64,
+                    TextAlignment = TextAlignment.Center
+                };
+                SetLeft(label, padL + plotW * i / divisions - 32);
+                SetTop(label, padT + plotH + 3);
+                Children.Add(label);
             }
 
             if (_samples.Count < 2)
@@ -99,15 +121,28 @@ namespace TurboCache.Wpf.Controls
                 Children.Add(rightLbl);
             }
 
+            long start = _samples.Last().timestamp_sec - _seconds;
+            int segmentStart = 0;
+            for (int i = 1; i <= _samples.Count; i++)
+            {
+                if (i < _samples.Count && _samples[i].timestamp_sec - _samples[i - 1].timestamp_sec <= 3)
+                    continue;
+                DrawSegment(segmentStart, i, start, padL, padT, plotW, plotH, maxMb);
+                segmentStart = i;
+            }
+        }
+
+        private void DrawSegment(int first, int end, long start, double padL, double padT,
+                                 double plotW, double plotH, double maxMb)
+        {
             var readPts = new PointCollection();
             var writePts = new PointCollection();
             var hitPts = new PointCollection();
 
-            int count = _samples.Count;
-            for (int i = 0; i < count; i++)
+            for (int i = first; i < end; i++)
             {
-                double x = padL + plotW * i / Math.Max(1, count - 1);
                 var s = _samples[i];
+                double x = padL + plotW * (s.timestamp_sec - start) / _seconds;
                 double yr = padT + plotH * (1.0 - Math.Min(1.0, s.read_mb_s / maxMb));
                 double yw = padT + plotH * (1.0 - Math.Min(1.0, s.write_mb_s / maxMb));
                 double yh = padT + plotH * (1.0 - Math.Min(1.0, s.hit_rate_percent / 100.0));

@@ -170,7 +170,7 @@
                 <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,12">
                     <Border Style="{StaticResource CardBorder}" Margin="0,0,8,0">
                         <StackPanel>
-                            <TextBlock Text="缓存命中率 (Hit Rate)" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
+                            <TextBlock Text="累计缓存命中率" ToolTip="当前任务累计命中读取量 ÷ 总读取量。切换趋势时间范围只改变图表显示时长。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
                             <TextBlock x:Name="KpiHitRate" Text="0.00%" FontSize="24" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" Margin="0,4,0,2"/>
                             <TextBlock x:Name="KpiHitSub" Text="L1: 0 MB | L2: 0 MB" FontSize="11" Foreground="{StaticResource TextMutedBrush}"/>
                         </StackPanel>
@@ -216,6 +216,15 @@
                 <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <DockPanel>
                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6" LastChildFill="True">
+                            <ComboBox x:Name="ChartRange" DockPanel.Dock="Right" Width="88" Height="26"
+                                      Margin="12,0,0,0" VerticalContentAlignment="Center" SelectedIndex="0"
+                                      ToolTip="实时趋势时间范围" AutomationProperties.Name="实时趋势时间范围">
+                                <ComboBoxItem Content="1 分钟" Tag="60"/>
+                                <ComboBoxItem Content="5 分钟" Tag="300"/>
+                                <ComboBoxItem Content="15 分钟" Tag="900"/>
+                                <ComboBoxItem Content="30 分钟" Tag="1800"/>
+                                <ComboBoxItem Content="1 小时" Tag="3600"/>
+                            </ComboBox>
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
                                 <TextBlock x:Name="TxtChartRead" Text="■ 读 — MB/s" Margin="0,0,10,0"
                                            FontSize="11" Foreground="#0F6CBD" FontWeight="SemiBold"/>
@@ -224,7 +233,7 @@
                                 <TextBlock x:Name="TxtChartHitRate" Text="┄ 命中率 —" ToolTip="所选任务当前累计缓存命中率"
                                            FontSize="11" Foreground="#10893E" FontWeight="SemiBold"/>
                             </StackPanel>
-                            <TextBlock x:Name="TxtSelectedTaskHeader" Text="实时 I/O 吞吐与命中率趋势 (近 60 秒)" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxtSelectedTaskHeader" Text="实时趋势" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                         </DockPanel>
                         <Border x:Name="TaskNotice" DockPanel.Dock="Top" Visibility="Collapsed"
                                 CornerRadius="5" Padding="9,6" Margin="0,0,0,6">

@@ -12,6 +12,9 @@ use turbocache_core::{
 
 mod l2_auto;
 
+const HISTORY_SECONDS: u64 = 3600;
+const SUMMARY_SAMPLES: usize = 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThroughputSample {
     pub timestamp_sec: u64,
@@ -105,6 +108,22 @@ pub struct ManagedTask {
     pub volume_takeovers: Vec<crate::volume_takeover::VolumeTakeoverGuard>,
 }
 
+fn record_sample(history: &mut VecDeque<ThroughputSample>, sample: ThroughputSample) {
+    let now = sample.timestamp_sec;
+    // 时钟回拨后重新计时，避免未来的记录挤占当前窗口。
+    if history.back().is_some_and(|last| last.timestamp_sec > now) {
+        history.clear();
+    }
+    if history.back().is_some_and(|last| last.timestamp_sec == now) {
+        history.pop_back();
+    }
+    let start = now.saturating_sub(HISTORY_SECONDS);
+    while history.front().is_some_and(|first| first.timestamp_sec < start) {
+        history.pop_front();
+    }
+    history.push_back(sample);
+}
+
 impl ManagedTask {
     pub fn push_device_alert(&mut self, msg: String) {
         self.device_alert = Some(msg);
@@ -176,7 +195,7 @@ impl ManagedTask {
         let mut summary = TaskSummary {
             config: self.engine.config(),
             metrics: self.engine.metrics_snapshot(),
-            history: self.history.iter().cloned().collect(),
+            history: self.history.range(self.history.len().saturating_sub(SUMMARY_SAMPLES)..).cloned().collect(),
             backend_mode: self.backend_mode.clone(),
             native_volume_active: false,
             native_volume_paused: false,
@@ -558,7 +577,7 @@ impl AppState {
                         let device_event_seq = u64::from(device_alert.is_some());
                         let task = ManagedTask {
                             engine,
-                            history: VecDeque::with_capacity(60),
+                            history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
                             last_write_bytes: 0,
                             backend_mode,
@@ -588,7 +607,7 @@ impl AppState {
                         );
                         let task = ManagedTask {
                             engine,
-                            history: VecDeque::with_capacity(60),
+                            history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
                             last_write_bytes: 0,
                             backend_mode: format!("{} 原盘待接管：{takeover_err}", letters.join("、")),
@@ -736,7 +755,7 @@ impl AppState {
         let device_event_seq = u64::from(device_alert.is_some());
         let task = ManagedTask {
             engine,
-            history: VecDeque::with_capacity(60),
+            history: VecDeque::with_capacity(SUMMARY_SAMPLES),
             last_read_bytes: 0,
             last_write_bytes: 0,
             backend_mode,
@@ -1487,6 +1506,11 @@ impl AppState {
             .collect();
         items.sort_by(|a, b| a.config.id.cmp(&b.config.id));
         items
+    }
+
+    pub fn task_history(&self, id: &str) -> Option<Vec<ThroughputSample>> {
+        let tasks = self.tasks.lock().unwrap();
+        tasks.get(id).map(|task| task.history.iter().cloned().collect())
     }
 
     pub fn get_task_summary(&self, id: &str) -> Option<TaskSummary> {
@@ -2792,10 +2816,7 @@ impl AppState {
                     .round()
                     / 100.0,
             };
-            if task.history.len() >= 60 {
-                task.history.pop_front();
-            }
-            task.history.push_back(sample);
+            record_sample(&mut task.history, sample);
         }
     }
 
@@ -3511,6 +3532,26 @@ mod tests {
         assert!(!path.exists());
         drop(restored);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chart_retains_one_hour_by_timestamp() {
+        let mut history = VecDeque::new();
+        let sample = |timestamp_sec| ThroughputSample {
+            timestamp_sec, read_mb_s: 1.0, write_mb_s: 0.0, hit_rate_percent: 0.0, dirty_mb: 0.0,
+        };
+        for second in 0..=4000 {
+            record_sample(&mut history, sample(second));
+        }
+        assert_eq!(history.front().unwrap().timestamp_sec, 400);
+        assert_eq!(history.len(), 3601);
+        record_sample(&mut history, sample(4000));
+        assert_eq!(history.len(), 3601);
+        record_sample(&mut history, sample(8000));
+        assert_eq!(history.len(), 1);
+        record_sample(&mut history, sample(7000));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.back().unwrap().timestamp_sec, 7000);
     }
 
     #[test]

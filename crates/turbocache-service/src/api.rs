@@ -537,6 +537,12 @@ fn route(
                     Err(error) => (400, json!({ "error": error })),
                 };
             }
+            ("GET", Some("history")) if segs.len() == 2 => {
+                return match state.task_history(id) {
+                    Some(samples) => (200, json!(samples)),
+                    None => (404, json!({ "error": format!("任务 {} 不存在", id) })),
+                };
+            }
             ("GET", None) => match state.get_task_summary(id) {
                 Some(s) => return (200, serde_json::to_value(s).unwrap_or_default()),
                 None => return (404, json!({ "error": format!("任务 {} 不存在", id) })),
@@ -700,7 +706,7 @@ mod tests {
         let tok = Arc::clone(&token);
         let sf_bg = Arc::clone(&sf);
         let server = std::thread::spawn(move || {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (stream, _) = listener.accept().unwrap();
                 handle_connection(stream, Arc::clone(&st), Arc::clone(&sf_bg), Arc::clone(&tok));
             }
@@ -757,6 +763,10 @@ mod tests {
         assert!(r_create.starts_with("HTTP/1.1 201"), "unexpected: {r_create}");
         assert!(r_create.contains("\"l2_size_mb\":20"));
         assert!(r_create.contains("\"l2_auto_size\":true"));
+
+        let history = send_json("GET", "/api/tasks/api-offline/history", "");
+        assert!(history.starts_with("HTTP/1.1 200"), "unexpected: {history}");
+        assert!(history.trim_end().ends_with("[]"));
 
         // 3. 写入非空 .dirty.wal -> 普通清空 (400) 与离线编辑 (400) 均被拦截
         let child = turbocache_core::l2::L2SsdCache::task_storage_path(&pool_path, "api-offline");

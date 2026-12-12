@@ -271,6 +271,12 @@ namespace TurboCache.Wpf.Services
             return _json.Deserialize<SystemInfo>(raw);
         }
 
+        public async Task<List<ThroughputSample>> GetHistoryAsync(string taskId)
+        {
+            var raw = await GetRawAsync($"/api/tasks/{Uri.EscapeDataString(taskId)}/history").ConfigureAwait(false);
+            return _json.Deserialize<List<ThroughputSample>>(raw);
+        }
+
         public async Task<TaskListResponse> GetTasksAsync()
         {
             var raw = await GetRawAsync("/api/tasks").ConfigureAwait(false);
