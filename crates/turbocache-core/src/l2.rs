@@ -406,7 +406,8 @@ mod recovery_tests {
         // 2. 人为追加半条损坏的 WAL 残尾（模拟写帧中途断电）
         {
             let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
-            f.write_all(b"TCW1\x01\x01\x00").unwrap();
+            f.write_all(L2_WAL_FRAME_MAGIC).unwrap();
+            f.write_all(b"\x01\x01\x00").unwrap();
             f.sync_data().unwrap();
         }
         assert!(std::fs::metadata(&wal_path).unwrap().len() > valid_len);
@@ -444,6 +445,58 @@ mod recovery_tests {
         pread_exact(&reopened.file, off2, &mut buf).unwrap();
         assert_eq!(buf, dd);
         drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_wal_frame_preserves_the_entire_log() {
+        let root = std::env::temp_dir().join(format!("tc-wal-crc-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let open = || L2SsdCache::open_or_create(
+            "wal-crc", &storage, 1, 4096, None, GatherInterval::Instant, true,
+        );
+        let mut cache = open().unwrap();
+        let wal = cache.wal_path.clone();
+        for id in 0..3 {
+            let plan = cache.prepare_dirty_write(&[(id, &[4; 4096])]).unwrap();
+            L2SsdCache::execute_dirty_write(&plan).unwrap();
+            cache.commit_dirty_write(plan, true, Instant::now()).unwrap();
+        }
+        cache.sync_dirty_wal().unwrap();
+        drop(cache);
+        let original = std::fs::read(&wal).unwrap();
+        let frame = original.len() / 3;
+        for offset in [0, frame + 4, frame + 5, frame + 13, original.len() - 1] {
+            let mut damaged = original.clone();
+            damaged[offset] ^= 0x80;
+            std::fs::write(&wal, &damaged).unwrap();
+            assert_eq!(open().err().unwrap().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&wal).unwrap(), damaged);
+        }
+        std::fs::write(&wal, original).unwrap();
+        assert_eq!(open().unwrap().dirty_block_count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unclean_binary_index_prevents_stale_legacy_slot_reuse() {
+        let root = std::env::temp_dir().join(format!("tc-legacy-unclean-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = root.join("cache.tcl2");
+        let open = || L2SsdCache::open_or_create(
+            "legacy", &storage, 1, 4096, None, GatherInterval::Instant, true,
+        ).unwrap();
+        let mut cache = open();
+        cache.write_block_now(42, &[9; 4096]).unwrap();
+        let legacy = L2IndexFile {
+            magic: L2_INDEX_MAGIC.into(), task_id: "legacy".into(),
+            block_size: 4096, max_slots: 256, clean_shutdown: true,
+            mapping: vec![(1, 0)],
+        };
+        std::fs::write(&cache.legacy_json_index_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        drop(cache);
+        assert!(open().read_block(1).unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -729,11 +782,12 @@ impl L2SsdCache {
         let mut dirty_blocks: HashMap<u64, (Instant, u64)> = HashMap::new();
         let mut dirty_gen_seq: u64 = 0;
 
-        // 1. 若上次安全关闭，优先加载紧凑二进制索引 (*.idx.bin)，兼容回退旧版 *.idx.json
-        let restored_pairs =
-            Self::load_binary_index(&index_path, task_id, block_size, max_slots).or_else(|| {
-                Self::load_legacy_json_index(&legacy_json_index_path, task_id, block_size, max_slots)
-            });
+        // 仅首次迁移使用旧索引。二进制索引标记异常退出后，旧 JSON 的槽位可能已经被复用。
+        let restored_pairs = if index_path.try_exists()? {
+            Self::load_binary_index(&index_path, task_id, block_size, max_slots)
+        } else {
+            Self::load_legacy_json_index(&legacy_json_index_path, task_id, block_size, max_slots)
+        };
         if let Some(pairs) = restored_pairs {
             block_to_slot.reserve(pairs.len());
             slot_to_bid.reserve(pairs.len());
@@ -2153,8 +2207,17 @@ impl L2SsdCache {
             Err(err) => return Err(err),
         };
         let mut off = 0usize;
-        while off + 13 <= bytes.len() {
-            if &bytes[off..off + 4] != L2_WAL_FRAME_MAGIC {
+        while off < bytes.len() {
+            let corrupt = || io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("L2 待写日志在偏移 {off} 处损坏，已保留原日志"),
+            );
+            let tail = &bytes[off..];
+            let prefix = tail.len().min(L2_WAL_FRAME_MAGIC.len());
+            if tail[..prefix] != L2_WAL_FRAME_MAGIC[..prefix] {
+                return Err(corrupt());
+            }
+            if tail.len() < 13 {
                 break;
             }
             let op = bytes[off + 4];
@@ -2163,21 +2226,21 @@ impl L2SsdCache {
             let entry_len = match op {
                 WAL_OP_DIRTY => 12usize,
                 WAL_OP_CLEAN | WAL_OP_DISCARD => 8usize,
-                _ => break,
+                _ => return Err(corrupt()),
             };
-            let Some(payload_len) = count.checked_mul(entry_len) else {
-                break;
-            };
+            let payload_len = count.checked_mul(entry_len).ok_or_else(corrupt)?;
             let payload_start = off + 13;
-            let Some(payload_end) = payload_start.checked_add(payload_len) else {
-                break;
-            };
+            let payload_end = payload_start.checked_add(payload_len).ok_or_else(corrupt)?;
             if payload_end > bytes.len() {
+                // 长度字段损坏也可能越过文件末尾。后面还存在帧头时禁止截断。
+                if bytes[payload_start..].windows(4).any(|w| w == L2_WAL_FRAME_MAGIC) {
+                    return Err(corrupt());
+                }
                 break;
             }
             let payload = &bytes[payload_start..payload_end];
             if crc32_ieee(payload) != expected_crc {
-                break;
+                return Err(corrupt());
             }
             match op {
                 WAL_OP_DIRTY => {
@@ -2193,7 +2256,7 @@ impl L2SsdCache {
                         dirty.remove(&bid);
                     }
                 }
-                _ => break,
+                _ => return Err(corrupt()),
             }
             off = payload_end;
         }

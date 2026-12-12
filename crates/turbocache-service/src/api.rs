@@ -602,8 +602,8 @@ fn route(
                 };
             }
             ("POST", Some("reset")) => {
-                let tasks = state.tasks.lock().unwrap();
-                let Some(task) = tasks.get(id) else {
+                let mut tasks = state.tasks.lock().unwrap();
+                let Some(task) = tasks.get_mut(id) else {
                     return (404, json!({ "error": "任务不存在" }));
                 };
                 task.reset_metrics();

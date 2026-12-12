@@ -5,6 +5,19 @@ use std::sync::Arc;
 use turbocache_core::CacheEngine;
 
 const MIB: u64 = 1_048_576;
+const MAX_RECLAIM_MB: u64 = 256;
+
+// A sparse cache may have valid blocks well beyond the sum of its live bytes.
+// Only the unoccupied tail can be lent without evicting those blocks.
+fn unused_tail_mb(size: u64, used: u64, reserve: u64, retained: u64) -> u64 {
+    size.saturating_sub(used.saturating_add(reserve).max(retained))
+}
+
+fn fair_reclaim_mb(receiver: u64, donor: u64, fair: u64) -> u64 {
+    fair.saturating_sub(receiver)
+        .min(donor.saturating_sub(fair))
+        .min(MAX_RECLAIM_MB)
+}
 
 struct Share {
     id: String,
@@ -106,21 +119,25 @@ impl AppState {
             available += self.lend_inactive_space(donor, 1, true)?;
         }
 
-        // A task below its fair share can take back capacity previously lent out.
+        // First exhaust safe tails across the entire pool. Recheck under the
+        // engine operation lock in case a new read used the tail meanwhile.
         for donor in donors.iter().filter(|s| !s.inactive && receiver.wants_more) {
             let fair_deficit = fair_mb.saturating_sub(receiver.size_mb + available);
-            let reclaim = fair_deficit.min(donor.size_mb.saturating_sub(fair_mb));
-            let unused = if donor.wants_more {
-                0
-            } else {
-                donor.size_mb.saturating_sub(donor.used_mb.saturating_add(reserve_mb))
-            };
-            let amount = reclaim.max(unused);
+            if donor.size_mb <= donor.used_mb.saturating_add(reserve_mb)
+                || (donor.wants_more && (fair_deficit == 0 || donor.size_mb <= fair_mb))
+            {
+                continue;
+            }
+            let mut amount = unused_tail_mb(
+                donor.size_mb, donor.used_mb, reserve_mb, donor.engine.retained_l2_mb()?,
+            );
+            if donor.wants_more {
+                amount = amount.min(fair_deficit).min(donor.size_mb.saturating_sub(fair_mb));
+            }
             if amount == 0 {
                 continue;
             }
-            let headroom = (unused > reclaim).then_some(reserve_mb);
-            match donor.engine.try_resize_shared_l2(donor.size_mb - amount, headroom) {
+            match donor.engine.try_resize_shared_l2(donor.size_mb - amount, Some(reserve_mb)) {
                 Ok(()) => {
                     // Persist each shrink before growing another file. A crash here
                     // can leave space unassigned, but cannot overcommit the pool.
@@ -136,10 +153,26 @@ impl AppState {
         // from at most one inactive cache per pass, in small increments.
         if available == 0 && receiver.near_full && receiver.new_cache_writes {
             for donor in donors.iter().filter(|s| s.inactive && s.size_mb > 1) {
-                let step_mb = (donor.size_mb / 16).clamp(1, 256);
+                let step_mb = (donor.size_mb / 16).clamp(1, MAX_RECLAIM_MB);
                 available = self.lend_inactive_space(donor, donor.size_mb - step_mb, false)?;
                 if available != 0 {
                     break;
+                }
+            }
+        }
+        // Reclaim live blocks from one online borrower only under renewed
+        // pressure, with the same per-pass ceiling as disconnected caches.
+        if available == 0 && receiver.new_cache_writes && receiver.size_mb < fair_mb {
+            for donor in donors.iter().filter(|s| !s.inactive && s.size_mb > fair_mb) {
+                let amount = fair_reclaim_mb(receiver.size_mb, donor.size_mb, fair_mb);
+                match donor.engine.try_resize_shared_l2(donor.size_mb - amount, None) {
+                    Ok(()) => {
+                        self.write_store(&self.persisted_store())?;
+                        available = amount;
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -173,5 +206,21 @@ impl AppState {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(0),
             Err(err) => Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_tail_and_live_reclaim_use_separate_limits() {
+        // Only 1 MiB is valid, but it occupies the 18th MiB of a 24 MiB cache.
+        assert_eq!(unused_tail_mb(24, 1, 1, 18), 6);
+        assert_eq!(unused_tail_mb(24, 1, 1, 24), 0);
+        assert_eq!(unused_tail_mb(24, 18, 1, 18), 5);
+        assert_eq!(fair_reclaim_mb(1024, 49 * 1024, 25 * 1024), 256);
+        assert_eq!(fair_reclaim_mb(10, 19, 12), 2);
+        assert_eq!(fair_reclaim_mb(1, 13, 12), 1);
     }
 }

@@ -222,12 +222,15 @@ namespace TurboCache.Wpf.Windows
                 TxtKpiPeakSub.Text = "无结果";
             }
 
-            long totalHit = rep.l1_read_bytes + rep.l2_read_bytes;
+            long totalHit = rep.l1_read_bytes + rep.l2_read_bytes + rep.gather_read_bytes;
             TxtKpiHit.Text = FormatMib(totalHit);
-            TxtKpiHitSub.Text = $"L1 {FormatMib(rep.l1_read_bytes)} / L2 {FormatMib(rep.l2_read_bytes)}";
+            TxtKpiHitSub.Text = $"L1 {FormatMib(rep.l1_read_bytes)} / L2 {FormatMib(rep.l2_read_bytes)}"
+                + (rep.gather_read_bytes > 0 ? $" / 队列 {FormatMib(rep.gather_read_bytes)}" : "");
+            TxtKpiHitSub.ToolTip = TxtKpiHitSub.Text;
 
             TxtKpiOrigin.Text = $"{FormatMib(rep.first_read_task_bytes)}";
             TxtKpiOriginSub.Text = $"回源 {FormatMib(rep.first_read_origin_bytes)} · 预读 {FormatMib(rep.first_read_readahead_bytes)} · L2 {FormatMib(rep.first_read_l2_bytes)}";
+            TxtKpiOriginSub.ToolTip = TxtKpiOriginSub.Text + $" · L1 {FormatMib(rep.first_read_l1_bytes)} · 队列 {FormatMib(rep.first_read_gather_bytes)}";
 
             TxtKpiTime.Text = $"{rep.elapsed_total_ms / 1000.0:F1} 秒";
             TxtKpiTimeSub.Text = FormatSuiteScope(rep);
@@ -344,8 +347,8 @@ namespace TurboCache.Wpf.Windows
             sb.AppendLine($"- L1 {report.l1_size_mb} MiB / L2 {report.l2_size_mb} MiB / {(report.defer_write_enabled ? "延迟写入" : "直写模式")}");
             sb.AppendLine($"- `{report.direct_path}` → `{report.cached_path}`");
             sb.AppendLine($"- {FormatSuiteScope(report)}，耗时 {report.elapsed_total_ms / 1000.0:F1} 秒");
-            sb.AppendLine($"- 读取命中 L1 {FormatMib(report.l1_read_bytes)} / L2 {FormatMib(report.l2_read_bytes)}");
-            sb.AppendLine($"- 首读请求 {FormatMib(report.first_read_task_bytes)}，回源 {FormatMib(report.first_read_origin_bytes)}，预读 {FormatMib(report.first_read_readahead_bytes)}，L2 命中 {FormatMib(report.first_read_l2_bytes)}");
+            sb.AppendLine($"- 读取命中 L1 {FormatMib(report.l1_read_bytes)} / L2 {FormatMib(report.l2_read_bytes)} / 收集队列 {FormatMib(report.gather_read_bytes)}");
+            sb.AppendLine($"- 首读请求 {FormatMib(report.first_read_task_bytes)}，回源 {FormatMib(report.first_read_origin_bytes)}，预读 {FormatMib(report.first_read_readahead_bytes)}，L1 命中 {FormatMib(report.first_read_l1_bytes)}，L2 命中 {FormatMib(report.first_read_l2_bytes)}，队列命中 {FormatMib(report.first_read_gather_bytes)}");
             sb.AppendLine($"- {FormatReadMode(report)}");
             sb.AppendLine();
             sb.AppendLine("| 分类 | 测试项目 | 源路径直通 | 任务加速路径 | 加速倍率 |");

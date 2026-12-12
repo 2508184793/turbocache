@@ -388,11 +388,9 @@ impl CacheEngine {
 
     /// 将 L2 脏块数据与 WAL 落盘到 SSD（不阻塞等待刷回慢速 NAS/HDD，供延迟写模式下的显式刷盘保证 SSD 持久化）
     pub fn sync_l2_wal(&self) -> io::Result<()> {
+        self.backend.sync_cache_metadata()?;
         let mut g = self.inner.lock().unwrap();
-        if let Some(ref mut l2) = g.l2 {
-            l2.sync_dirty_wal()?;
-        }
-        Ok(())
+        g.l2.as_mut().map_or(Ok(()), L2SsdCache::sync_dirty_wal)
     }
 
     pub fn quarantine_unmapped_l2_writes(
@@ -1020,15 +1018,51 @@ impl CacheEngine {
     }
 
     fn write_clean_direct(&self, offset: u64, data: &[u8], start_bid: u64, end_bid: u64) -> io::Result<()> {
-        // 后端可能部分写入后报错，先使旧数据失效。调用方持有写纪元直到 I/O 完成。
-        {
+        // 先失效，部分写后报错也不能读到旧副本。仅在成功后补回原先命中的完整 L1 块。
+        let mut refresh = Vec::new();
+        let bs = {
             let mut g = self.inner.lock().unwrap();
+            let bs = g.config.block_size.bytes();
+            if g.l1.used_bytes() > 0 {
+                let end = offset.saturating_add(data.len() as u64);
+                let update = !self.paused.load(Ordering::Acquire);
+                for bid in start_bid..=end_bid {
+                    let block = bid * bs as u64;
+                    if g.l1.discard_block(bid) && update && block >= offset && end - block >= bs as u64 {
+                        refresh.push(bid);
+                    }
+                }
+            }
             if let Some(l2) = &mut g.l2 {
                 l2.invalidate_clean_range(start_bid, end_bid);
             }
-        }
+            bs
+        };
         self.backend.write_at(offset, data)?;
+        if !refresh.is_empty() {
+            let mut g = self.inner.lock().unwrap();
+            for bid in refresh {
+                let start = (bid * bs as u64 - offset) as usize;
+                g.l1.insert_clean(bid, data[start..start + bs].to_vec());
+            }
+        }
         self.metrics.normal_flushed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    // 回退写可能包含残留脏块。只撤销干净副本，保留未成功同步的修改供重试。
+    fn invalidate_clean_copies(&self, start: u64, end: u64) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        for bid in start..=end {
+            if !g.l1.is_dirty(bid) {
+                g.l1.discard_block(bid);
+            }
+            if let Some(l2) = &mut g.l2 {
+                if !l2.is_dirty(bid) {
+                    l2.invalidate_or_update(bid, None)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1046,8 +1080,8 @@ impl CacheEngine {
             let defer = g.config.strategy != CacheStrategy::ReadOnly
                 && g.config.defer_write.enabled && (l1_write || l2_write);
             // operation 读锁保证配置稳定。暂停中的延迟写任务仍走原来的脏块合并路径。
-            let clean_direct = !defer && !g.l1.is_enabled() && g.l1.dirty_block_count() == 0
-                && g.l2.as_ref().is_some_and(|l2| l2.dirty_block_count() == 0);
+            let clean_direct = !defer && g.l1.dirty_block_count() == 0
+                && g.l2.as_ref().is_none_or(|l2| l2.dirty_block_count() == 0);
             (g.config.block_size.bytes(), defer, l1_write, l2_write, clean_direct)
         };
         let bs = block_size as u64;
@@ -1079,6 +1113,7 @@ impl CacheEngine {
                     g.l1.is_dirty(bid) || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(bid))
                 })
             };
+            self.invalidate_clean_copies(start_bid, end_bid)?;
             if has_residual_dirty {
                 let mut pos = 0usize;
                 let mut merged_blocks: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -1095,7 +1130,7 @@ impl CacheEngine {
                             .copy_from_slice(&data[pos..pos + chunk_len]);
                         existing
                     };
-                    self.backend.write_at(bid * bs, &full)?;
+                    self.backend.write_back_at(bid * bs, &full)?;
                     merged_blocks.push((bid, full));
                     pos += chunk_len;
                 }
@@ -1118,27 +1153,7 @@ impl CacheEngine {
             }
 
             self.backend.write_at(offset, data)?;
-            self.metrics
-                .normal_flushed_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            let mut g = self.inner.lock().unwrap();
-            for bid in start_bid..=end_bid {
-                if is_paused {
-                    g.l1.discard_block(bid);
-                } else {
-                    let b_start = bid * bs;
-                    let b_end = b_start + bs;
-                    if offset <= b_start && offset.saturating_add(data.len() as u64) >= b_end {
-                        let s = (b_start - offset) as usize;
-                        g.l1.update_if_present(bid, &data[s..s + block_size]);
-                    } else {
-                        g.l1.discard_block(bid);
-                    }
-                }
-                if let Some(ref mut l2) = g.l2 {
-                    l2.invalidate_or_update(bid, None)?;
-                }
-            }
+            self.metrics.normal_flushed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -1229,8 +1244,9 @@ impl CacheEngine {
                 }
                 if !retry_ok {
                     let _source_write = self.source_write.write().unwrap();
+                    self.invalidate_clean_copies(block_id, block_id)?;
                     self.backend
-                        .write_at(block_id * block_size as u64, &full_block)?;
+                        .write_back_at(block_id * block_size as u64, &full_block)?;
                     let l2_has_dirty = self
                         .inner
                         .lock()
@@ -1339,6 +1355,7 @@ impl CacheEngine {
         // 兜底：若 L2 仍无空间，将已完成 RMW 合并的整块直通写入并同步到底层盘，再清理 L2 脏块与 WAL，
         // 避免部分块覆写时丢掉同块原有未落盘脏数据，也避免未同步源盘就清除 WAL！
         let _source_write = self.source_write.write().unwrap();
+        self.invalidate_clean_copies(owned_blocks[0].0, owned_blocks.last().unwrap().0)?;
         let mut i = 0usize;
         let mut flushed_bytes = 0u64;
         while i < owned_blocks.len() {
@@ -1352,7 +1369,7 @@ impl CacheEngine {
                 merged.extend_from_slice(&owned_blocks[k].1);
             }
             self.backend
-                .write_at(start_bid * block_size as u64, &merged)?;
+                .write_back_at(start_bid * block_size as u64, &merged)?;
             flushed_bytes += merged.len() as u64;
             i = j;
         }
@@ -1459,7 +1476,7 @@ impl CacheEngine {
                         } else {
                             &block[..]
                         };
-                        self.backend.write_at(head_bid * block_size, write_slice)?;
+                        self.backend.write_back_at(head_bid * block_size, write_slice)?;
                         self.backend.flush()?;
                         let mut g = self.inner.lock().unwrap();
                         if let Some(ref mut l2) = g.l2 {
@@ -1548,7 +1565,7 @@ impl CacheEngine {
                             }
                         }
                     } else {
-                        self.backend.write_at(tail_bid * block_size, &block)?;
+                        self.backend.write_back_at(tail_bid * block_size, &block)?;
                         self.backend.flush()?;
                         let mut g = self.inner.lock().unwrap();
                         if let Some(ref mut l2) = g.l2 {
@@ -1625,16 +1642,45 @@ impl CacheEngine {
         self.flush_all_locked()
     }
 
-    /// WinFsp serializes writes with a flush on the same file. Keep the cache
-    /// configuration stable while allowing I/O on other files to continue.
     pub fn flush_file_from_client(&self, flush_source: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        self.flush_file_range_from_client(0, u64::MAX, flush_source)
+    }
+
+    /// WinFsp 持有对应的文件写锁。仅回写这个文件的 L1 脏块，其他文件仍可读写缓存。
+    pub fn flush_file_range_from_client(
+        &self,
+        offset: u64,
+        len: u64,
+        flush_source: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
-        if self.is_defer_write_enabled() {
-            self.sync_l2_wal()
-        } else {
-            flush_source()
+        if !self.is_defer_write_enabled() {
+            return flush_source();
         }
+
+        let l1_writes = self.inner.lock().unwrap().config.l1_write_capable();
+        if !l1_writes {
+            // 恢复 L2 脏块同时需要虚拟地址映射和 WAL。先同步槽位表，再确认数据和 WAL。
+            return self.sync_l2_wal();
+        }
+
+        // 与后台及紧急回写互斥，防止旧快照在客户端刷盘后覆盖新数据。
+        let _source = self.source_write.write().unwrap();
+        let (bs, free_on_written, candidates) = {
+            let g = self.inner.lock().unwrap();
+            let bs = g.config.block_size.bytes();
+            let start = offset / bs as u64;
+            let end = offset.saturating_add(len).div_ceil(bs as u64);
+            let mut ids = g.l1.collect_dirty_candidates(None, usize::MAX, Instant::now());
+            ids.retain(|&(id, _)| id >= start && id < end);
+            (bs, g.config.defer_write.free_cache_on_written, ids)
+        };
+        self.flush_block_ids(&candidates, bs, free_on_written, false, || {
+            flush_source()?;
+            self.sync_l2_wal()
+        })?;
+        Ok(())
     }
 
     fn flush_all_locked(&self) -> io::Result<usize> {
@@ -1659,8 +1705,13 @@ impl CacheEngine {
             slots: items.iter().map(|x| x.slot).collect(),
         });
 
-        let mut flushed = self.flush_block_ids(&l1_candidates, block_size, free_on_written, false)?;
-        let mut synced_backend = false;
+        let mut flushed = 0;
+        if !l1_candidates.is_empty() {
+            flushed = self.flush_block_ids(&l1_candidates, block_size, free_on_written, false, || {
+                self.backend.flush()
+            })?;
+        }
+        let mut synced_backend = flushed > 0;
         if let Some((l2_file, items)) = l2_job {
             let l2_flushed =
                 self.flush_l2_items(&l2_file, &items, block_size, free_on_written, false)?;
@@ -1902,6 +1953,13 @@ impl CacheEngine {
             if bid >= max_valid_block {
                 continue;
             }
+            // WAL 恢复的 L2 脏块比源盘新，不能让源盘旧数据在 L1 遮住它。
+            {
+                let g = self.inner.lock().unwrap();
+                if g.l1.contains(bid) || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(bid)) {
+                    continue;
+                }
+            }
             let mut buf = vec![0u8; block_size];
             if self.backend.read_at(bid * block_size as u64, &mut buf).is_ok() {
                 let mut g = self.inner.lock().unwrap();
@@ -1944,7 +2002,7 @@ impl CacheEngine {
                 g.l1.collect_dirty_candidates(None, max_blocks, Instant::now()),
             )
         };
-        self.flush_block_ids(&candidates, block_size, free_on_written, true)
+        self.flush_block_ids(&candidates, block_size, free_on_written, true, || Ok(()))
     }
 
     fn flush_l2_urgent_batch(&self, max_blocks: usize) -> io::Result<usize> {
@@ -2057,7 +2115,7 @@ impl CacheEngine {
 
             if let Err(err) = self
                 .backend
-                .write_at(start_bid * block_size as u64, &merged)
+                .write_back_at(start_bid * block_size as u64, &merged)
             {
                 self.metrics.record_flush_error(err.to_string());
                 return Err(err);
@@ -2074,82 +2132,59 @@ impl CacheEngine {
         Ok(flushed_count)
     }
 
-    /// 顺序聚合刷盘：将连续的 block_id 合并为单次大 I/O 写入物理盘，显著提升机械硬盘写吞吐
+    /// 按连续区间分批拷贝，避免显式刷盘时一次复制整个 L1。同步失败保留脏标记以便重试。
     fn flush_block_ids(
         &self,
         sorted_ids: &[(u64, u64)],
         block_size: usize,
         free_on_written: bool,
         urgent: bool,
+        sync: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<usize> {
-        if sorted_ids.is_empty() {
-            return Ok(0);
-        }
-
-        let mut blocks_to_write: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(sorted_ids.len());
-        {
-            let g = self.inner.lock().unwrap();
-            for &(bid, dirty_gen) in sorted_ids {
-                if let Some(data) = g.l1.clone_block_data(bid) {
-                    blocks_to_write.push((bid, dirty_gen, data));
-                }
-            }
-        }
-
-        let mut flushed_count = 0usize;
-        let max_merge_blocks = (2 * 1024 * 1024 / block_size).clamp(64, 512);
-        let mut i = 0usize;
-        while i < blocks_to_write.len() {
-            let start_bid = blocks_to_write[i].0;
+        let max_merge = (2 * 1024 * 1024 / block_size).max(1);
+        let mut merged = Vec::new();
+        let mut i = 0;
+        while i < sorted_ids.len() {
+            let start = sorted_ids[i].0;
             let mut j = i + 1;
-            // 最多合并 2MB 连续块为一次顺序写（跑满 NAS 千兆网 / 机械盘顺序写带宽）
-            while j < blocks_to_write.len()
-                && blocks_to_write[j].0 == blocks_to_write[j - 1].0 + 1
-                && (j - i) < max_merge_blocks
-            {
+            while j < sorted_ids.len() && j - i < max_merge && sorted_ids[j].0 == sorted_ids[j - 1].0 + 1 {
                 j += 1;
             }
-            let mut merged = Vec::with_capacity((j - i) * block_size);
-            for k in i..j {
-                merged.extend_from_slice(&blocks_to_write[k].2);
-            }
-
-            if let Err(err) = self
-                .backend
-                .write_at(start_bid * block_size as u64, &merged)
+            merged.clear();
+            merged.reserve((j - i) * block_size);
             {
+                let g = self.inner.lock().unwrap();
+                for &(id, _) in &sorted_ids[i..j] {
+                    let data = g.l1.clone_block_data(id)
+                        .ok_or_else(|| io::Error::other("待刷 L1 块已不可用"))?;
+                    merged.extend_from_slice(&data);
+                }
+            }
+            if let Err(err) = self.backend.write_back_at(start * block_size as u64, &merged) {
                 self.metrics.record_flush_error(err.to_string());
                 return Err(err);
             }
-            self.metrics.clear_flush_error();
-
-            let written_bytes = merged.len() as u64;
-            if urgent {
-                self.metrics
-                    .urgent_flushed_bytes
-                    .fetch_add(written_bytes, Ordering::Relaxed);
-            } else {
-                self.metrics
-                    .normal_flushed_bytes
-                    .fetch_add(written_bytes, Ordering::Relaxed);
-            }
-
-            {
-                let mut g = self.inner.lock().unwrap();
-                for k in i..j {
-                    g.l1.mark_flushed(
-                        blocks_to_write[k].0,
-                        blocks_to_write[k].1,
-                        free_on_written,
-                    );
-                }
-            }
-
-            flushed_count += j - i;
             i = j;
         }
 
-        Ok(flushed_count)
+        if let Err(err) = sync() {
+            self.metrics.record_flush_error(err.to_string());
+            return Err(err);
+        }
+        if !sorted_ids.is_empty() {
+            self.metrics.clear_flush_error();
+            let counter = if urgent {
+                &self.metrics.urgent_flushed_bytes
+            } else {
+                &self.metrics.normal_flushed_bytes
+            };
+            counter.fetch_add((sorted_ids.len() * block_size) as u64, Ordering::Relaxed);
+            let mut g = self.inner.lock().unwrap();
+            for &(id, generation) in sorted_ids {
+                g.l1.mark_flushed(id, generation, free_on_written);
+            }
+        }
+        Ok(sorted_ids.len())
     }
 
     fn start_background_worker(&self) {
@@ -2268,7 +2303,7 @@ impl CacheEngine {
                         for k in i..j {
                             merged.extend_from_slice(&payload[k].2);
                         }
-                        match backend.write_at(start_bid * bs as u64, &merged) {
+                        match backend.write_back_at(start_bid * bs as u64, &merged) {
                             Ok(()) => {
                                 consecutive_flush_errors = 0;
                                 flush_backoff_until = None;
@@ -2449,7 +2484,7 @@ impl CacheEngine {
                             had_error = true;
                             break;
                         }
-                        if let Err(err) = backend.write_at(start_bid * bs as u64, &merged) {
+                        if let Err(err) = backend.write_back_at(start_bid * bs as u64, &merged) {
                             consecutive_flush_errors =
                                 consecutive_flush_errors.saturating_add(1);
                             let backoff_secs =
@@ -2623,9 +2658,17 @@ impl CacheEngine {
                 // 3. 定期持久化 L2 WAL 并释放 CoW 隔离旧槽位 / 压缩膨胀 WAL
                 if last_wal_sync.elapsed() >= Duration::from_secs(1) {
                     last_wal_sync = Instant::now();
-                    let mut g = inner.lock().unwrap();
-                    if let Some(ref mut l2) = g.l2 {
-                        let _ = l2.sync_dirty_wal();
+                    let dirty = inner.lock().unwrap().l2.as_ref()
+                        .is_some_and(|l2| l2.dirty_block_count() > 0);
+                    if dirty {
+                        // 不持引擎锁保存槽位表，避免磁盘 I/O 阻塞前台读写。
+                        let sync = backend.sync_cache_metadata().and_then(|_| {
+                            let mut g = inner.lock().unwrap();
+                            g.l2.as_mut().map_or(Ok(()), L2SsdCache::sync_dirty_wal)
+                        });
+                        if let Err(error) = sync {
+                            metrics.record_flush_error(error.to_string());
+                        }
                     }
                 }
             }
@@ -3533,6 +3576,12 @@ mod tests {
 
     #[test]
     fn clean_writes_overlap_and_partial_errors_invalidate_cached_data() {
+        for l1_mb in [0, 1] {
+            check_clean_writes(l1_mb);
+        }
+    }
+
+    fn check_clean_writes(l1_mb: u64) {
         use std::sync::mpsc;
         struct Source {
             started: mpsc::Sender<()>,
@@ -3567,7 +3616,9 @@ mod tests {
         let source = Arc::new(Source {
             started, resume: Mutex::new(wait_resume), first_byte: AtomicUsize::new(7),
         });
-        let engine = CacheEngine::new(read_cache_config(&dir), source).unwrap();
+        let mut cfg = read_cache_config(&dir);
+        cfg.l1_size_mb = l1_mb;
+        let engine = CacheEngine::new(cfg, source).unwrap();
         engine.set_system_idle(false);
         engine.read(0, &mut [0; 4096]).unwrap();
         thread::scope(|scope| {
@@ -3587,6 +3638,84 @@ mod tests {
         let stats = engine.metrics_snapshot();
         assert_eq!(stats.normal_flushed_bytes, 4096);
         assert_eq!(stats.deferred_write_bytes, 0);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn client_flush_syncs_l1_only_for_the_requested_file_and_retries_errors() {
+        let dir = std::env::temp_dir().join(format!("tc-l1-client-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Arc::new(FileBlockBackend::open_or_create(dir.join("disk.img"), 4, 0).unwrap());
+        let mut cfg = read_cache_config(&dir);
+        cfg.l1_size_mb = 1;
+        cfg.defer_write.enabled = true;
+        cfg.defer_write.latency_secs = 60;
+        let engine = CacheEngine::new(cfg, source.clone()).unwrap();
+        engine.write(0, &[7; 4096]).unwrap();
+        engine.write(4096, &[9; 4096]).unwrap();
+        let failure = engine.flush_file_range_from_client(0, 4096, || Err(io::ErrorKind::WriteZero.into()));
+        assert!(failure.is_err());
+        assert_eq!(engine.metrics_snapshot().l1_dirty_blocks, 2);
+        engine.flush_file_range_from_client(0, 4096, || source.flush()).unwrap();
+        assert_eq!(engine.metrics_snapshot().l1_dirty_blocks, 1);
+        let mut buf = vec![0; 8192];
+        source.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..4096], &[7; 4096]);
+        assert_eq!(&buf[4096..], &[0; 4096]);
+        engine.flush_from_client().unwrap();
+        source.read_at(4096, &mut buf[..4096]).unwrap();
+        assert_eq!(&buf[..4096], &[9; 4096]);
+        drop(engine);
+        drop(source);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn client_flush_persists_slot_mapping_and_prefetch_respects_recovered_l2() {
+        struct Source(AtomicBool);
+        impl BlockBackend for Source {
+            fn total_bytes(&self) -> u64 { 4 << 20 }
+            fn read_at(&self, _offset: u64, data: &mut [u8]) -> io::Result<()> {
+                data.fill(0);
+                Ok(())
+            }
+            fn write_at(&self, _offset: u64, _data: &[u8]) -> io::Result<()> { Ok(()) }
+            fn flush(&self) -> io::Result<()> { Ok(()) }
+            fn sync_cache_metadata(&self) -> io::Result<()> {
+                if self.0.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tc-l2-client-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Arc::new(Source(AtomicBool::new(true)));
+        let mut cfg = read_cache_config(&dir);
+        cfg.l2_read_ratio_percent = None;
+        cfg.defer_write.enabled = true;
+        cfg.defer_write.latency_secs = 60;
+        let engine = CacheEngine::new(cfg.clone(), source.clone()).unwrap();
+        engine.write(0, &[7; 4096]).unwrap();
+        assert!(engine.flush_file_from_client(|| panic!("unexpected source flush")).is_err());
+        source.0.store(false, Ordering::Relaxed);
+        engine.flush_file_from_client(|| panic!("unexpected source flush")).unwrap();
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 1);
+        engine.shutdown_without_source_flush().unwrap();
+        drop(engine);
+
+        let snapshot = dir.join("prefetch.json");
+        prefetch::save_snapshot(&snapshot, &cfg.cache_identity(), 4096, vec![0, 1]).unwrap();
+        cfg.l1_size_mb = 1;
+        cfg.l1_read_ratio_percent = Some(100);
+        cfg.prefetch.prefetch_last_cache = true;
+        cfg.prefetch.snapshot_path = Some(snapshot);
+        let engine = CacheEngine::new(cfg, source).unwrap();
+        let mut buf = [0; 4096];
+        engine.read(0, &mut buf).unwrap();
+        assert_eq!(buf, [7; 4096]);
+        assert_eq!(engine.metrics_snapshot().prefetched_blocks, 1);
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }

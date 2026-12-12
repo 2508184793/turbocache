@@ -91,6 +91,7 @@ pub struct ManagedTask {
     pub history: VecDeque<ThroughputSample>,
     pub last_read_bytes: u64,
     pub last_write_bytes: u64,
+    last_sample_at: std::time::Instant,
     pub backend_mode: String,
     pub mounted_drive: Option<String>,
     pub device_offline: bool,
@@ -106,6 +107,11 @@ pub struct ManagedTask {
     pub winfsp_mounts: Vec<crate::winfsp_fs::WinFspMountHandle>,
     #[cfg(windows)]
     pub volume_takeovers: Vec<crate::volume_takeover::VolumeTakeoverGuard>,
+}
+
+fn throughput_mib_s(bytes: u64, elapsed: std::time::Duration) -> f64 {
+    let rate = bytes as f64 / 1_048_576.0 / elapsed.as_secs_f64().max(0.001);
+    (rate * 100.0).round() / 100.0
 }
 
 fn record_sample(history: &mut VecDeque<ThroughputSample>, sample: ThroughputSample) {
@@ -179,9 +185,7 @@ impl ManagedTask {
         };
         self.native = Some(result?);
         self.native_paused = false;
-        self.last_read_bytes = 0;
-        self.last_write_bytes = 0;
-        self.history.clear();
+        self.reset_history();
         Ok(())
     }
 
@@ -243,7 +247,15 @@ impl ManagedTask {
         self.engine.metrics_snapshot()
     }
 
-    pub fn reset_metrics(&self) {
+    fn reset_history(&mut self) {
+        self.last_sample_at = std::time::Instant::now();
+        self.last_read_bytes = 0;
+        self.last_write_bytes = 0;
+        self.history.clear();
+    }
+
+    pub fn reset_metrics(&mut self) {
+        self.reset_history();
         self.engine.reset_metrics();
         #[cfg(windows)]
         for mount in &self.winfsp_mounts {
@@ -580,6 +592,7 @@ impl AppState {
                             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
                             last_write_bytes: 0,
+                            last_sample_at: std::time::Instant::now(),
                             backend_mode,
                             mounted_drive: guards.first().map(|guard| guard.record().drive_letter.clone()),
                             device_offline: false,
@@ -610,6 +623,7 @@ impl AppState {
                             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
                             last_write_bytes: 0,
+                            last_sample_at: std::time::Instant::now(),
                             backend_mode: format!("{} 原盘待接管：{takeover_err}", letters.join("、")),
                             mounted_drive: None,
                             device_offline: letters.iter().any(|letter| {
@@ -710,9 +724,26 @@ impl AppState {
             }
         };
 
-        let engine = Arc::new(
-            CacheEngine::new(cfg.clone(), backend).map_err(|e| format!("启动缓存引擎失败: {}", e))?,
-        );
+        #[cfg(windows)]
+        let startup = match &mount_spec {
+            Some((_, _, _, vfs)) => open_file_cache(&cfg, vfs),
+            None => CacheEngine::new(cfg.clone(), backend),
+        };
+        #[cfg(not(windows))]
+        let startup = CacheEngine::new(cfg.clone(), backend);
+        let engine = Arc::new(match startup {
+            Ok(engine) => engine,
+            #[cfg(windows)]
+            Err(err) if !persist && mount_spec.is_some() => {
+                // 保留恢复失败的任务及其存储绑定，避免下一次保存配置时遗失。
+                mount_spec = None;
+                device_offline = true;
+                backend_mode = format!("目录缓存待恢复：{err}");
+                crate::log_util::log_info(&format!("[Recovery] {} {backend_mode}", cfg.id));
+                CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume)).map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(format!("启动缓存引擎失败: {err}")),
+        });
 
         let mut mounted_drive: Option<String> = None;
         #[allow(unused_mut)]
@@ -758,6 +789,7 @@ impl AppState {
             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
             last_read_bytes: 0,
             last_write_bytes: 0,
+            last_sample_at: std::time::Instant::now(),
             backend_mode,
             mounted_drive,
             device_offline,
@@ -921,9 +953,7 @@ impl AppState {
                     task.device_offline = false;
                     task.safely_detached = false;
                     task.disconnect_failed = false;
-                    task.last_read_bytes = 0;
-                    task.last_write_bytes = 0;
-                    task.history.clear();
+                    task.reset_history();
                     if let Some(alert) = recovery_alert {
                         task.push_device_alert(alert);
                     } else if auto_recovered {
@@ -976,7 +1006,7 @@ impl AppState {
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("{} (TurboCache)", s))
                 .unwrap_or_else(|| "TurboCache".into());
-            let new_engine = match CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>) {
+            let new_engine = match open_file_cache(&cfg, &vfs) {
                 Ok(e) => Arc::new(e),
                 Err(e) => {
                     if let Ok(placeholder) = CacheEngine::new(cfg.clone(), Arc::new(InactiveVolume)) {
@@ -1022,9 +1052,7 @@ impl AppState {
                     task.device_offline = false;
                     task.safely_detached = false;
                     task.disconnect_failed = false;
-                    task.last_read_bytes = 0;
-                    task.last_write_bytes = 0;
-                    task.history.clear();
+                    task.reset_history();
                     if let Some(alert) = recovery_alert {
                         task.push_device_alert(alert);
                     } else if auto_recovered {
@@ -1172,9 +1200,7 @@ impl AppState {
         task.device_offline = false;
         task.safely_detached = true;
         task.disconnect_failed = false;
-        task.last_read_bytes = 0;
-        task.last_write_bytes = 0;
-        task.history.clear();
+        task.reset_history();
 
         let alert = if is_whole_vol {
             format!("已刷盘、停止接管并还原原盘符 {drives_label}。拔盘前请在 Windows 托盘安全弹出，等待系统确认。")
@@ -1906,9 +1932,7 @@ impl AppState {
                     task.backend_mode = mode;
                     task.device_offline = false;
                     task.disconnect_failed = false;
-                    task.history.clear();
-                    task.last_read_bytes = 0;
-                    task.last_write_bytes = 0;
+                    task.reset_history();
                     if let Some(alert) = recovery_alert {
                         task.push_device_alert(alert);
                     }
@@ -2788,7 +2812,6 @@ impl AppState {
     pub fn tick_sample(&self, cpu_busy: f64) {
         *self.last_cpu_busy.lock().unwrap() = cpu_busy;
         let idle = cpu_busy < 20.0;
-        let ts = now_unix_secs();
         let budget = crate::sysinfo::gather_memory_budget();
 
         let mut g = self.tasks.lock().unwrap();
@@ -2801,15 +2824,18 @@ impl AppState {
             task.engine.set_system_idle(idle);
             task.engine.sample_gather(per_task);
             let snap = task.current_metrics();
+            let sampled_at = std::time::Instant::now();
+            let elapsed = sampled_at.duration_since(task.last_sample_at);
+            task.last_sample_at = sampled_at;
             let d_read = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
             let d_write = snap.total_write_bytes.saturating_sub(task.last_write_bytes);
             task.last_read_bytes = snap.total_read_bytes;
             task.last_write_bytes = snap.total_write_bytes;
 
             let sample = ThroughputSample {
-                timestamp_sec: ts,
-                read_mb_s: ((d_read as f64 / 1_048_576.0) * 100.0).round() / 100.0,
-                write_mb_s: ((d_write as f64 / 1_048_576.0) * 100.0).round() / 100.0,
+                timestamp_sec: now_unix_secs(),
+                read_mb_s: throughput_mib_s(d_read, elapsed),
+                write_mb_s: throughput_mib_s(d_write, elapsed),
                 hit_rate_percent: snap.cache_hit_rate_percent,
                 dirty_mb: (((snap.l1_dirty_bytes + snap.l2_dirty_bytes) as f64 / 1_048_576.0)
                     * 100.0)
@@ -2982,6 +3008,33 @@ impl AppState {
 }
 
 #[cfg(windows)]
+fn open_file_cache(
+    cfg: &CacheTaskConfig,
+    vfs: &Arc<crate::winfsp_fs::VirtualFileSpaceBackend>,
+) -> io::Result<CacheEngine> {
+    // 虚拟块地址依赖文件槽位，必须在预热和后台刷盘线程启动之前验证。
+    if !vfs.has_verified_slot_table() {
+        if let Some(pool) = cfg.l2_storage_path.as_deref().filter(|_| cfg.l2_enabled) {
+            let data = turbocache_core::l2::L2SsdCache::task_storage_path(pool, &cfg.id);
+            ensure_no_pending_pool_writes(&pool_sidecar(&data, ".dirty.wal")).map_err(|err| {
+                io::Error::new(err.kind(), format!("文件槽位表缺失或损坏，无法安全恢复待写数据，已保留原缓存和日志：{err}"))
+            })?;
+            // 先移除旧格式，保证中断后不会重新加载之前的 JSON 索引。
+            for suffix in [".idx.json", ".idx.bin"] {
+                match std::fs::remove_file(pool_sidecar(&data, suffix)) {
+                    Ok(()) => crate::log_util::log_info(&format!(
+                        "[Recovery] {} 文件槽位表不可用，已重置无对应文件的 L2 读索引 {suffix}", cfg.id
+                    )),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    CacheEngine::new(cfg.clone(), Arc::clone(vfs) as Arc<dyn BlockBackend>)
+}
+
+#[cfg(windows)]
 fn start_winfsp_takeover(
     data_dir: &Path,
     cfg: &CacheTaskConfig,
@@ -3038,25 +3091,12 @@ fn start_winfsp_takeover(
     use crate::winfsp_fs::{VirtualFileSpaceBackend, WinFspMountHandle};
     let vfs = Arc::new(if group {
         let table = data_dir.join(format!("group_file_slots_{}.bin", cfg.id));
-        if !table.exists() && !table.with_extension("json").exists() {
-            if let Some(path) = l2_path {
-                let child = turbocache_core::l2::L2SsdCache::task_storage_path(path, &cfg.id);
-                // A lost slot table makes any old cache addresses meaningless.
-                for suffix in [".idx.bin", ".idx.json"] {
-                    match std::fs::remove_file(pool_sidecar(&child, suffix)) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(format!("无法重置旧的 L2 索引：{e}")),
-                    }
-                }
-            }
-        }
         VirtualFileSpaceBackend::new_group(&roots, table).map_err(|e| e.to_string())?
     } else {
         let table = data_dir.join(format!("file_slots_{}.json", cfg.id));
         VirtualFileSpaceBackend::new(guards[0].source_root_path(), table)
     });
-    let engine = Arc::new(CacheEngine::new(cfg.clone(), Arc::clone(&vfs) as Arc<dyn BlockBackend>)
+    let engine = Arc::new(open_file_cache(cfg, &vfs)
         .map_err(|e| format!("启动缓存引擎失败：{e}"))?);
     let mut recovery_alert = None;
     match engine.quarantine_unmapped_l2_writes(&data_dir.join("recovery"), |offset| {
@@ -3532,6 +3572,75 @@ mod tests {
         assert!(!path.exists());
         drop(restored);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lost_slot_table_never_reuses_another_files_bytes_or_replays_unmapped_writes() {
+        use crate::winfsp_fs::VirtualFileSpaceBackend;
+        let root = std::env::temp_dir().join(format!("tc-slot-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let table = root.join("slots.bin");
+        let data = root.join("cache.tcl2");
+        let cfg = CacheTaskConfig {
+            id: "slot-recovery".into(),
+            name: "slot recovery".into(),
+            target: TargetBackendConfig::DirectoryProxy {
+                source_dir: root.clone(),
+                mount_point: None,
+            },
+            block_size: BlockSize::Kb4,
+            strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0,
+            l1_read_ratio_percent: None,
+            l2_enabled: true,
+            l2_storage_path: Some(data.clone()),
+            l2_size_mb: 1,
+            l2_auto_size: false,
+            l2_read_ratio_percent: Some(100),
+            l2_gather_interval: GatherInterval::Instant,
+            l2_trim_enabled: true,
+            defer_write: DeferWriteConfig::default(),
+            prefetch: PrefetchConfig::default(),
+        };
+        let open = || Arc::new(VirtualFileSpaceBackend::new(root.clone(), table.clone()));
+        let read_first_slot = |name: &str, byte: u8| {
+            let path = root.join(name);
+            std::fs::write(&path, [byte; 4096]).unwrap();
+            let vfs = open();
+            let engine = open_file_cache(&cfg, &vfs).unwrap();
+            let id = vfs.resolve_slot(name, &path, 4096, 1);
+            assert_eq!(id, 1);
+            let mut buf = [0; 4096];
+            engine.read(VirtualFileSpaceBackend::virtual_offset(id, 0), &mut buf).unwrap();
+            assert_eq!(buf, [byte; 4096]);
+            engine.shutdown().unwrap();
+        };
+        read_first_slot("a.bin", 0xaa);
+        {
+            let engine = open_file_cache(&cfg, &open()).unwrap();
+            assert_eq!(engine.metrics_snapshot().l2_used_bytes, 4096);
+            engine.shutdown().unwrap();
+        }
+        std::fs::remove_file(&table).unwrap();
+        let wal = pool_sidecar(&data, ".dirty.wal");
+        let index = pool_sidecar(&data, ".idx.bin");
+        let before = std::fs::read(&index).unwrap();
+        std::fs::write(&wal, b"unmapped").unwrap();
+        assert!(open_file_cache(&cfg, &open()).is_err());
+        assert_eq!(std::fs::read(&wal).unwrap(), b"unmapped");
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        std::fs::remove_file(&wal).unwrap();
+        read_first_slot("b.bin", 0xbb);
+        std::fs::write(&table, b"damaged").unwrap();
+        read_first_slot("c.bin", 0xcc);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chart_speed_includes_time_spent_in_device_checks() {
+        assert_eq!(throughput_mib_s(10 << 20, Duration::from_millis(2500)), 4.0);
+        assert_eq!(throughput_mib_s(0, Duration::ZERO), 0.0);
     }
 
     #[test]

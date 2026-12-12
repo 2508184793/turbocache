@@ -262,6 +262,8 @@ pub struct VirtualFileSpaceBackend {
     registry: RwLock<SlotRegistry>,
     read_pool: Mutex<HandlePool>,
     write_pool: Mutex<HandlePool>,
+    // 延迟回写的文件必须留到同步成功。直写仍使用原来的有界句柄池。
+    pending_writebacks: Mutex<HashMap<u32, Arc<File>>>,
     io_gate: RwLock<()>,
     slot_writes: [Mutex<()>; 64],
     metadata_writes: [Mutex<()>; 64],
@@ -308,12 +310,15 @@ impl VirtualFileSpaceBackend {
             by_id: HashMap::new(),
         };
 
-        // 优先加载紧凑二进制槽位表 (*.bin)，兼容回退读取旧版 *.json
-        let binary = Self::load_binary_slots(&bin_path);
-        let binary_valid = binary.is_some();
-        let loaded = binary.or_else(|| Self::load_legacy_json_slots(&legacy_json_path));
-        let verified_slot_table = binary_valid || (!bin_path.exists() && loaded.is_some());
-        if strict && loaded.is_none() && (bin_path.exists() || legacy_json_path.exists()) {
+        // 仅首次迁移才允许读旧 JSON。损坏或无法访问的二进制表不能回退到过期的槽位映射。
+        let binary_present = bin_path.try_exists().unwrap_or(true);
+        let loaded = if binary_present {
+            Self::load_binary_slots(&bin_path)
+        } else {
+            Self::load_legacy_json_slots(&legacy_json_path)
+        };
+        let verified_slot_table = loaded.is_some();
+        if strict && !verified_slot_table && (binary_present || legacy_json_path.try_exists().unwrap_or(true)) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "共享缓存的文件索引无法读取"));
         }
         if let Some(table) = loaded {
@@ -359,12 +364,17 @@ impl VirtualFileSpaceBackend {
             registry: RwLock::new(reg),
             read_pool: Mutex::new(HandlePool::new(128)),
             write_pool: Mutex::new(HandlePool::new(64)),
+            pending_writebacks: Mutex::new(HashMap::new()),
             io_gate: RwLock::new(()),
             slot_writes: std::array::from_fn(|_| Mutex::new(())),
             metadata_writes: std::array::from_fn(|_| Mutex::new(())),
             dirty_table: AtomicBool::new(false),
             last_slot_save: Mutex::new(std::time::Instant::now()),
         })
+    }
+
+    pub(crate) fn has_verified_slot_table(&self) -> bool {
+        self.verified_slot_table
     }
 
     pub fn quarantinable_address(&self, offset: u64) -> bool {
@@ -539,29 +549,47 @@ impl VirtualFileSpaceBackend {
                     // The normal open reuses an unchanged slot without locking the cache engine.
                     return (id, disk_file_size);
                 }
-                Some(id)
+                Some((id, entry.file_size, entry.last_write_time, entry.open_handles == 0
+                    && entry.pending_truncate.is_none() && !has_pending_basic))
             } else {
                 None
             }
         };
 
         // 绝不持有 registry 写锁调用 engine.has_dirty_in_range()，杜绝与 CacheEngine 锁序反转死锁！
-        let engine_has_dirty = probe_existing.is_some_and(|id| {
+        let engine_has_dirty = probe_existing.is_some_and(|(id, ..)| {
             let vstart = Self::virtual_offset(id, 0);
             let vend = vstart.saturating_add(SLOT_OFFSET_MASK);
             engine.has_dirty_in_range(vstart, vend)
         });
+
+        // 二次确认 250ms 元数据缓存中的旧时间戳。慢速 SMB 请求不能阻塞整个槽位表。
+        let (disk_file_size, last_write_time) = probe_existing
+            .filter(|&(_, size, time, can_probe)| {
+                can_probe && !engine_has_dirty && (size, time) != (disk_file_size, last_write_time)
+            })
+            .and_then(|_| fs::metadata(full_path).ok())
+            .map(|m| (m.file_size(), m.last_write_time()))
+            .unwrap_or((disk_file_size, last_write_time));
 
         let mut stale_to_trim: Option<(u32, u64)> = None;
         {
             let mut reg = self.registry.write().unwrap();
             if let Some(&existing_id) = reg.by_rel_key.get(rel_key_lower) {
                 if let Some(entry) = reg.by_id.get_mut(&existing_id) {
+                    // 锁外查询期间其他线程可能已完成写入、重新分配槽位或关闭文件。
+                    if !probe_existing.is_some_and(|(id, size, time, can_probe)| {
+                        id == existing_id && size == entry.file_size && time == entry.last_write_time
+                            && (can_probe || entry.open_handles > 0 || entry.pending_truncate.is_some()
+                                || entry.pending_basic.as_ref().is_some_and(|b| !b.is_empty()))
+                    }) {
+                        return (existing_id, entry.file_size);
+                    }
                     let has_pending_basic = entry.pending_basic.as_ref().is_some_and(|b| !b.is_empty());
                     let has_local_dirty = entry.open_handles > 0
                         || entry.pending_truncate.is_some()
                         || has_pending_basic
-                        || (probe_existing == Some(existing_id) && engine_has_dirty);
+                        || engine_has_dirty;
 
                     if has_local_dirty {
                         let sz = if entry.pending_truncate.is_some() || entry.open_handles > 0 {
@@ -578,16 +606,6 @@ impl VirtualFileSpaceBackend {
                         && entry.last_write_time == last_write_time
                     {
                         return (existing_id, disk_file_size);
-                    }
-
-                    // 防止 cb_open 的 250ms 元数据缓存返回陈旧 mtime 误触发整文件清缓存：
-                    // 仅在直读物理磁盘元数据二次复核仍不一致时，才判定外部修改并淘汰旧槽位！
-                    if let Ok(fresh_meta) = fs::metadata(full_path) {
-                        let fresh_size = fresh_meta.file_size();
-                        let fresh_mtime = fresh_meta.last_write_time();
-                        if entry.file_size == fresh_size && entry.last_write_time == fresh_mtime {
-                            return (existing_id, fresh_size);
-                        }
                     }
 
                     // 外部设备或本机旁路改动了底层文件 -> 立即撤除旧槽位并准备 TRIM 旧干净缓存！
@@ -949,6 +967,7 @@ impl VirtualFileSpaceBackend {
         if let Some(old_id) = reg.by_rel_key.remove(rel_key_lower) {
             self.read_pool.lock().unwrap().evict_slot(old_id);
             self.write_pool.lock().unwrap().evict_slot(old_id);
+            self.pending_writebacks.lock().unwrap().remove(&old_id);
             if let Some(entry) = reg.by_id.remove(&old_id) {
                 reg.by_fingerprint.remove(&(
                     entry.rel_key,
@@ -1131,10 +1150,8 @@ impl VirtualFileSpaceBackend {
         Ok(())
     }
 
-    /// 取出并关闭该槽位的写句柄，并在关闭句柄【之后】从磁盘读取最新的 (file_size, last_write_time)，
-    /// 避免 Windows NTFS 在 CloseHandle 时推进 LastWriteTime 导致下次打开误判外部修改而整文件清空 L2！
-    pub fn release_write_handle_with_meta(&self, slot_id: u32, path: &Path) -> Option<(u64, u64)> {
-        use std::os::windows::fs::MetadataExt;
+    /// 调用方持有槽位写锁。关句柄后仅校准时间戳，不能把旧的磁盘长度覆盖到逻辑 EOF。
+    pub fn close_direct_writer(&self, slot_id: u32, path: &Path) {
         let handle = {
             let mut pool = self.write_pool.lock().unwrap();
             pool.entries
@@ -1144,8 +1161,22 @@ impl VirtualFileSpaceBackend {
         };
         // 先 drop 句柄确保 NTFS 完成 CloseHandle 时的时间戳更新，再读取磁盘最终元数据
         drop(handle);
-        let meta = fs::metadata(path).ok()?;
-        Some((meta.file_size(), meta.last_write_time()))
+        let Ok(meta) = fs::metadata(path) else { return; };
+        let mut reg = self.registry.write().unwrap();
+        let Some(entry) = reg.by_id.get_mut(&slot_id) else { return; };
+        if entry.full_path != path || entry.file_size != meta.file_size()
+            || entry.persisted_size != entry.file_size || entry.pending_truncate.is_some()
+            || entry.pending_basic.as_ref().and_then(|b| b.wtime).is_some()
+            || entry.last_write_time == meta.last_write_time()
+        {
+            return;
+        }
+        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+        entry.last_write_time = meta.last_write_time();
+        let new_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+        reg.by_fingerprint.remove(&old_fp);
+        reg.by_fingerprint.insert(new_fp, slot_id);
+        self.dirty_table.store(true, Ordering::Relaxed);
     }
 
     pub fn release_all_handles(&self) {
@@ -1382,26 +1413,143 @@ impl VirtualFileSpaceBackend {
         Ok(more_ready)
     }
 
-    pub fn flush_file(&self, slot_id: u32, has_write_access: bool) -> io::Result<()> {
+    fn write_source(&self, offset: u64, data: &[u8], write_back: bool) -> io::Result<()> {
         let _gate = self.io_gate.read().unwrap();
-        let cached_file = self.write_pool.lock().unwrap().entries.iter()
-            .find(|(id, _, _)| *id == slot_id)
-            .map(|(_, file, _)| Arc::clone(file));
-        let file = match (cached_file, has_write_access) {
-            (Some(file), _) => Some(file),
-            (None, true) => {
-                let path = self.registry.read().unwrap().by_id.get(&slot_id)
-                    .map(|entry| entry.full_path.clone())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位要刷盘的源文件"))?;
-                Some(Arc::new(OpenOptions::new().write(true).open(path)?))
+        let slot_id = (offset >> SLOT_SHIFT) as u32;
+        let file_off = offset & SLOT_OFFSET_MASK;
+        let (path, max_len, pending_truncate) = {
+            let reg = self.registry.read().unwrap();
+            match reg.by_id.get(&slot_id) {
+                Some(e) => (e.full_path.clone(), e.file_size, e.pending_truncate),
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, "无法定位待写数据的源文件槽位")),
             }
-            (None, false) => None,
         };
-        self.sync_file_metadata(slot_id, true)?;
-        if let Some(file) = file {
-            file.sync_all()?;
+        // 仅整块回写允许裁掉文件末尾的块填充。直写必须完整提交客户端请求。
+        if !write_back && data.len() as u64 > max_len.saturating_sub(file_off) {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "直写超出文件逻辑长度"));
+        }
+        if file_off >= max_len {
+            return Ok(());
+        }
+        let write_len = (data.len() as u64).min(max_len - file_off) as usize;
+        if write_len == 0 {
+            return Ok(());
+        }
+
+        let mut file = if let Some(cutoff) = pending_truncate {
+            let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), max_len)?;
+            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
+                if entry.file_size == max_len && entry.pending_truncate == Some(cutoff) {
+                    entry.pending_truncate = None;
+                    entry.persisted_size = max_len;
+                }
+            }
+            f
+        } else {
+            self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?
+        };
+        if let Err(err) = seek_write_all(&file, file_off, &data[..write_len]) {
+            self.write_pool.lock().unwrap().evict_slot(slot_id);
+            file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
+            seek_write_all(&file, file_off, &data[..write_len]).map_err(|_| err)?;
+        }
+
+        let full = if write_back {
+            let mut pending = self.pending_writebacks.lock().unwrap();
+            pending.insert(slot_id, Arc::clone(&file));
+            pending.len() >= 256
+        } else {
+            false
+        };
+
+        let end_off = file_off + write_len as u64;
+        let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
+        {
+            let mut reg = self.registry.write().unwrap();
+            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                if end_off > entry.persisted_size {
+                    entry.persisted_size = end_off;
+                }
+                if let Some(mt) = fresh_mtime
+                    .filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none())
+                {
+                    if entry.last_write_time != mt {
+                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+                        entry.last_write_time = mt;
+                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((old_fp, new_fp)) = updated_fp {
+                reg.by_fingerprint.remove(&old_fp);
+                reg.by_fingerprint.insert(new_fp, slot_id);
+                self.dirty_table.store(true, Ordering::Relaxed);
+            }
+        }
+        if full {
+            // 大批多文件回写期间分批提交，限制额外打开的文件数。
+            drop(file);
+            self.sync_source_handles()?;
         }
         Ok(())
+    }
+
+    pub fn flush_file(&self, slot_id: u32, has_write_access: bool) -> io::Result<()> {
+        let _gate = self.io_gate.read().unwrap();
+        self.sync_file_metadata(slot_id, true)?;
+        let pending = self.pending_writebacks.lock().unwrap().get(&slot_id).cloned();
+        let cached = self.write_pool.lock().unwrap().entries.iter()
+            .find(|(id, _, _)| *id == slot_id)
+            .map(|(_, file, _)| Arc::clone(file));
+        if let Some(file) = pending.as_ref() {
+            file.sync_all()?;
+        }
+        if let Some(file) = cached {
+            if !pending.as_ref().is_some_and(|f| Arc::ptr_eq(f, &file)) {
+                file.sync_all()?;
+            }
+        } else if pending.is_none() && has_write_access {
+            let path = self.registry.read().unwrap().by_id.get(&slot_id)
+                .map(|entry| entry.full_path.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位要刷盘的源文件"))?;
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+        }
+        if let Some(file) = pending {
+            let mut entries = self.pending_writebacks.lock().unwrap();
+            if entries.get(&slot_id).is_some_and(|f| Arc::ptr_eq(f, &file)) {
+                entries.remove(&slot_id);
+            }
+        }
+        Ok(())
+    }
+
+    // 引擎已经串行化回写。先快照再同步，任何失败都不能提前释放待重试的句柄。
+    fn sync_source_handles(&self) -> io::Result<Vec<u32>> {
+        let pending = self.pending_writebacks.lock().unwrap().clone();
+        let cached: HashMap<_, _> = self.write_pool.lock().unwrap().entries.iter()
+            .map(|(id, file, _)| (*id, Arc::clone(file))).collect();
+        for file in pending.values() {
+            file.sync_data()?;
+        }
+        for (id, file) in &cached {
+            if !pending.get(id).is_some_and(|f| Arc::ptr_eq(f, file)) {
+                file.sync_data()?;
+            }
+        }
+        self.pending_writebacks.lock().unwrap().retain(|id, file| {
+            !pending.get(id).is_some_and(|f| Arc::ptr_eq(f, file))
+        });
+        self.write_pool.lock().unwrap().entries.retain(|(id, file, _)| {
+            !cached.get(id).is_some_and(|f| Arc::ptr_eq(f, file))
+        });
+        Ok(cached.keys().chain(pending.keys().filter(|id| !cached.contains_key(id)))
+            .copied().collect())
     }
 }
 
@@ -1462,73 +1610,11 @@ impl BlockBackend for VirtualFileSpaceBackend {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let _gate = self.io_gate.read().unwrap();
-        let slot_id = (offset >> SLOT_SHIFT) as u32;
-        let file_off = offset & SLOT_OFFSET_MASK;
-        let (path, max_len, pending_truncate) = {
-            let reg = self.registry.read().unwrap();
-            match reg.by_id.get(&slot_id) {
-                Some(e) => (e.full_path.clone(), e.file_size, e.pending_truncate),
-                None => return Err(io::Error::new(io::ErrorKind::NotFound, "无法定位待写数据的源文件槽位")),
-            }
-        };
-        if file_off >= max_len {
-            return Ok(());
-        }
-        let write_len = (data.len() as u64).min(max_len - file_off) as usize;
-        if write_len == 0 {
-            return Ok(());
-        }
+        self.write_source(offset, data, false)
+    }
 
-        let mut file = if let Some(cutoff) = pending_truncate {
-            let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), max_len)?;
-            if let Some(entry) = self.registry.write().unwrap().by_id.get_mut(&slot_id) {
-                if entry.file_size == max_len && entry.pending_truncate == Some(cutoff) {
-                    entry.pending_truncate = None;
-                    entry.persisted_size = max_len;
-                }
-            }
-            f
-        } else {
-            self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?
-        };
-        if let Err(err) = seek_write_all(&file, file_off, &data[..write_len]) {
-            self.write_pool.lock().unwrap().evict_slot(slot_id);
-            file = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path)?;
-            seek_write_all(&file, file_off, &data[..write_len]).map_err(|_| err)?;
-        }
-
-        let end_off = file_off + write_len as u64;
-        let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
-        {
-            let mut reg = self.registry.write().unwrap();
-            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
-                if end_off > entry.persisted_size {
-                    entry.persisted_size = end_off;
-                }
-                if let Some(mt) = fresh_mtime
-                    .filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none())
-                {
-                    if entry.last_write_time != mt {
-                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
-                        entry.last_write_time = mt;
-                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((old_fp, new_fp)) = updated_fp {
-                reg.by_fingerprint.remove(&old_fp);
-                reg.by_fingerprint.insert(new_fp, slot_id);
-                self.dirty_table.store(true, Ordering::Relaxed);
-            }
-        }
-        Ok(())
+    fn write_back_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.write_source(offset, data, true)
     }
 
     fn sync_pending_metadata(&self) -> io::Result<bool> {
@@ -1602,17 +1688,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
 
     fn flush(&self) -> io::Result<()> {
         self.sync_pending_items(true, usize::MAX)?;
-        let handles: Vec<(u32, Arc<File>)> = {
-            let mut pool = self.write_pool.lock().unwrap();
-            pool.entries.drain(..).map(|(id, f, _)| (id, f)).collect()
-        };
-        let mut flushed_slots = Vec::with_capacity(handles.len());
-        for (slot_id, f) in handles {
-            f.sync_data()?;
-            flushed_slots.push(slot_id);
-            // 先 drop 句柄确保 NTFS 完成 CloseHandle 时间戳更新，再读取磁盘最终元数据
-            drop(f);
-        }
+        let flushed_slots = self.sync_source_handles()?;
         if !flushed_slots.is_empty() {
             let candidates: Vec<(u32, PathBuf)> = {
                 let reg = self.registry.read().unwrap();
@@ -1856,6 +1932,31 @@ mod tests {
         engine.shutdown().unwrap();
         drop(engine);
         drop(vfs);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writebacks_survive_pool_eviction_and_only_padded_blocks_can_be_clipped() {
+        let dir = std::env::temp_dir().join(format!("tc_pending_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let vfs = VirtualFileSpaceBackend::new(dir.clone(), dir.join("slots.json"));
+        for i in 0..80u8 {
+            let name = format!("{i}.bin");
+            let path = dir.join(&name);
+            fs::write(&path, [0; 3]).unwrap();
+            let id = vfs.resolve_slot(&name, &path, 3, 0);
+            let off = VirtualFileSpaceBackend::virtual_offset(id, 0);
+            assert_eq!(vfs.write_at(off, &[9; 4]).unwrap_err().kind(), io::ErrorKind::WriteZero);
+            assert_eq!(fs::read(&path).unwrap(), [0; 3]);
+            vfs.write_back_at(off, &[i; 4]).unwrap();
+        }
+        assert_eq!(vfs.pending_writebacks.lock().unwrap().len(), 80);
+        vfs.flush().unwrap();
+        assert!(vfs.pending_writebacks.lock().unwrap().is_empty());
+        drop(vfs);
+        for i in 0..80u8 {
+            assert_eq!(fs::read(dir.join(format!("{i}.bin"))).unwrap(), [i; 3]);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2271,10 +2372,7 @@ mod tests {
                 &[0x77u8; 16 * 1024],
             )
             .unwrap();
-        let (sz_after, mt_after) = vfs
-            .release_write_handle_with_meta(slot_id, &file_path)
-            .unwrap();
-        vfs.update_slot_size(slot_id, sz_after, Some(mt_after), true);
+        vfs.close_direct_writer(slot_id, &file_path);
         vfs.release_open_handle(slot_id);
 
         // 3. 重新打开文件（甚至传入旧的陈旧时间戳模拟 250ms meta_cache 命中）：

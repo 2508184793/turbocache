@@ -103,6 +103,9 @@ pub struct TaskBenchmarkReport {
     pub notes: Vec<String>,
     pub l1_read_bytes: u64,
     pub l2_read_bytes: u64,
+    pub gather_read_bytes: u64,
+    pub first_read_gather_bytes: u64,
+    pub first_read_l1_bytes: u64,
     pub first_read_task_bytes: u64,
     pub first_read_origin_bytes: u64,
     pub first_read_readahead_bytes: u64,
@@ -286,6 +289,7 @@ pub fn run(
         let mut results = Vec::new();
         let before = engine.metrics_snapshot();
         let mut first_read_snapshot = before.clone();
+        let mut first_read_start = before.clone();
         let mut expected_first_read_bytes = 0u64;
 
         if suite.includes_single_file() {
@@ -320,7 +324,7 @@ pub fn run(
                 None
             };
             let direct_mixed_rw = if suite.includes_mixed_rw() {
-                Some(measure_mixed_rw(&direct_file, &offsets)?)
+                Some(measure_mixed_rw(&direct_file, &offsets, unbuffered_reads)?)
             } else {
                 None
             };
@@ -334,6 +338,7 @@ pub fn run(
             let (cached_reads, first) = {
                 let mut file = open_read(&cached_file, unbuffered_reads)?;
                 cached_file_opened = true;
+                first_read_start = engine.metrics_snapshot();
                 measure_reads(&mut file, effective_size_mb, &offsets, || {
                     engine.metrics_snapshot()
                 })?
@@ -351,7 +356,7 @@ pub fn run(
                 None
             };
             let cached_mixed_rw = if suite.includes_mixed_rw() {
-                Some(measure_mixed_rw(&cached_file, &offsets)?)
+                Some(measure_mixed_rw(&cached_file, &offsets, unbuffered_reads)?)
             } else {
                 None
             };
@@ -485,6 +490,9 @@ pub fn run(
             };
 
             cached_multi_r_opened = true;
+            if !suite.includes_single_file() {
+                first_read_start = engine.metrics_snapshot();
+            }
             let cached_first = measure_multi_file_reads(
                 &cached_multi_r_mount,
                 layout,
@@ -565,16 +573,16 @@ pub fn run(
         let after = engine.metrics_snapshot();
         let first_read_task_bytes = first_read_snapshot
             .total_read_bytes
-            .saturating_sub(before.total_read_bytes);
+            .saturating_sub(first_read_start.total_read_bytes);
         let first_read_origin_bytes = first_read_snapshot
             .origin_read_bytes
-            .saturating_sub(before.origin_read_bytes);
+            .saturating_sub(first_read_start.origin_read_bytes);
         let first_read_readahead_bytes = first_read_snapshot
             .readahead_origin_bytes
-            .saturating_sub(before.readahead_origin_bytes);
+            .saturating_sub(first_read_start.readahead_origin_bytes);
         let first_read_l2_bytes = first_read_snapshot
             .l2_read_bytes
-            .saturating_sub(before.l2_read_bytes);
+            .saturating_sub(first_read_start.l2_read_bytes);
 
         // 自动诊断提示：帮助用户一眼看懂环境因素（Defender 扫描、直写模式、硬件缓存、L1=0）
         let mut notes = Vec::new();
@@ -628,6 +636,11 @@ pub fn run(
             notes,
             l1_read_bytes: after.l1_read_bytes.saturating_sub(before.l1_read_bytes),
             l2_read_bytes: after.l2_read_bytes.saturating_sub(before.l2_read_bytes),
+            gather_read_bytes: after.l2_gather_hit_bytes.saturating_sub(before.l2_gather_hit_bytes),
+            first_read_gather_bytes: first_read_snapshot.l2_gather_hit_bytes
+                .saturating_sub(first_read_start.l2_gather_hit_bytes),
+            first_read_l1_bytes: first_read_snapshot.l1_read_bytes
+                .saturating_sub(first_read_start.l1_read_bytes),
             first_read_task_bytes,
             first_read_origin_bytes,
             first_read_readahead_bytes,
@@ -836,17 +849,20 @@ fn measure_concurrent_random_reads(
     Ok(offsets.len() as f64 / start.elapsed().as_secs_f64().max(1e-6))
 }
 
-fn measure_mixed_rw(path: &Path, offsets: &[u64]) -> io::Result<f64> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut rbuf = vec![0u8; 4096];
-    let wbuf = vec![0x4Du8; 4096];
+fn measure_mixed_rw(path: &Path, offsets: &[u64], unbuffered: bool) -> io::Result<f64> {
+    let mut file = OpenOptions::new().read(true).write(true)
+        .custom_flags(read_flags(unbuffered)).open(path)?;
+    let mut reads = vec![0u8; 4096 + IO_BUFFER_ALIGNMENT];
+    let mut writes = vec![0x4Du8; 4096 + IO_BUFFER_ALIGNMENT];
+    let rbuf = aligned_buffer(&mut reads, 4096);
+    let wbuf = aligned_buffer(&mut writes, 4096);
     let start = Instant::now();
     for (idx, &offset) in offsets.iter().enumerate() {
         file.seek(SeekFrom::Start(offset))?;
         if idx % 10 < 7 {
-            file.read_exact(&mut rbuf)?;
+            file.read_exact(rbuf)?;
         } else {
-            file.write_all(&wbuf)?;
+            file.write_all(wbuf)?;
         }
     }
     file.sync_all()?;

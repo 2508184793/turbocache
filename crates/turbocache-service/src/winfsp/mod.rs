@@ -529,15 +529,11 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
             let handle = Box::from_raw(ctx as *mut OpenHandle);
             let slot_id = handle.slot_id.load(Ordering::Relaxed) as u32;
             if handle.wrote_any.load(Ordering::Relaxed) {
+                let _slot_write = st.backend.slot_write_lock(slot_id);
                 let (cur_rel, cur_path) = handle.current_rel_and_path(st);
                 st.invalidate_meta(&cur_rel);
-                // 直写模式下文件关闭时先释放写句柄，再读取 post-close 最终 size/mtime，防止 NTFS 关闭更新时间戳导致下次打开误判外部修改！
                 if !handle.is_dir && !st.engine.is_defer_write_enabled() {
-                    if let Some((sz, mtime)) =
-                        st.backend.release_write_handle_with_meta(slot_id, &cur_path)
-                    {
-                        st.backend.update_slot_size(slot_id, sz, Some(mtime), true);
-                    }
+                    st.backend.close_direct_writer(slot_id, &cur_path);
                 }
             }
             if !handle.is_dir && slot_id != 0 {
@@ -744,12 +740,15 @@ unsafe extern "system" fn cb_flush(
         let handle = (ctx as *const OpenHandle).as_ref();
         if let Some(h) = handle.filter(|h| !h.is_dir) {
             let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
-            let result = st.engine.flush_file_from_client(|| {
-                st.backend.flush_file(
+            let _slot_write = st.backend.slot_write_lock(slot_id);
+            let result = st.engine.flush_file_range_from_client(
+                VirtualFileSpaceBackend::virtual_offset(slot_id, 0),
+                SLOT_OFFSET_MASK,
+                || st.backend.flush_file(
                     slot_id,
                     !st.read_only && (h.has_write_access || h.wrote_any.load(Ordering::Relaxed)),
-                )
-            });
+                ),
+            );
             if let Err(e) = result {
                 return io_err_to_ntstatus(e);
             }
@@ -761,11 +760,7 @@ unsafe extern "system" fn cb_flush(
             }
             return STATUS_SUCCESS;
         }
-        if !st.engine.is_defer_write_enabled() {
-            if let Err(e) = st.engine.flush_from_client() {
-                return io_err_to_ntstatus(e);
-            }
-        } else if let Err(e) = st.engine.sync_l2_wal() {
+        if let Err(e) = st.engine.flush_from_client() {
             return io_err_to_ntstatus(e);
         }
         if let Some(h) = handle {
@@ -795,6 +790,7 @@ unsafe fn set_file_size_inner(
         return STATUS_FILE_TOO_LARGE;
     }
     let slot_id = h.slot_id.load(Ordering::Relaxed) as u32;
+    let _slot_write = st.backend.slot_write_lock(slot_id);
     let cur_size = st
         .backend
         .logical_file_size(slot_id)

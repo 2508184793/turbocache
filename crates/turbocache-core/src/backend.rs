@@ -20,6 +20,10 @@ pub trait BlockBackend: Send + Sync {
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+    /// Backends with a handle pool must keep these writes addressable until sync.
+    fn write_back_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.write_at(offset, data)
+    }
     fn flush(&self) -> io::Result<()>;
     /// Persist local metadata needed to interpret cached blocks after reopening.
     fn sync_cache_metadata(&self) -> io::Result<()> {

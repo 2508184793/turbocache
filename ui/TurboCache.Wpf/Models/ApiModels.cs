@@ -365,6 +365,9 @@ namespace TurboCache.Wpf.Models
         public long first_read_task_bytes { get; set; }
         public long first_read_origin_bytes { get; set; }
         public long first_read_readahead_bytes { get; set; }
+        public long gather_read_bytes { get; set; }
+        public long first_read_gather_bytes { get; set; }
+        public long first_read_l1_bytes { get; set; }
         public long first_read_l2_bytes { get; set; }
         public long elapsed_total_ms { get; set; }
     }
