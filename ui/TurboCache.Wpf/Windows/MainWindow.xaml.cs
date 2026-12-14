@@ -19,6 +19,53 @@ using Forms = System.Windows.Forms;
 
 namespace TurboCache.Wpf.Windows
 {
+    // Keep list containers stable without mutating snapshots used by ongoing commands.
+    internal sealed class TaskListRow : INotifyPropertyChanged
+    {
+        public event PropertyChangedEventHandler PropertyChanged;
+        public string Id { get; }
+        public TaskListRow(TaskSummary task) { Id = task.config.id; Update(task); }
+
+        private void Set<T>(ref T field, T value, string name)
+        {
+            if (EqualityComparer<T>.Default.Equals(field, value)) return;
+            field = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        }
+
+        private string _StatusBadge;
+        public string StatusBadge => _StatusBadge;
+        private string _StatusBadgeBg;
+        public string StatusBadgeBg => _StatusBadgeBg;
+        private string _StatusBadgeFg;
+        public string StatusBadgeFg => _StatusBadgeFg;
+        private string _TitleText;
+        public string TitleText => _TitleText;
+        private bool _UsesL2;
+        public bool UsesL2 => _UsesL2;
+        private string _L2Mode;
+        public string L2Mode => _L2Mode;
+        private string _L2ListText;
+        public string L2ListText => _L2ListText;
+        private string _CacheAccessBadge;
+        public string CacheAccessBadge => _CacheAccessBadge;
+        private string _SubText;
+        public string SubText => _SubText;
+
+        public void Update(TaskSummary task)
+        {
+            Set(ref _StatusBadge, task.StatusBadge, nameof(StatusBadge));
+            Set(ref _StatusBadgeBg, task.StatusBadgeBg, nameof(StatusBadgeBg));
+            Set(ref _StatusBadgeFg, task.StatusBadgeFg, nameof(StatusBadgeFg));
+            Set(ref _TitleText, task.TitleText, nameof(TitleText));
+            Set(ref _UsesL2, task.UsesL2, nameof(UsesL2));
+            Set(ref _L2Mode, task.L2Mode, nameof(L2Mode));
+            Set(ref _L2ListText, task.L2ListText, nameof(L2ListText));
+            Set(ref _CacheAccessBadge, task.CacheAccessBadge, nameof(CacheAccessBadge));
+            Set(ref _SubText, task.SubText, nameof(SubText));
+        }
+    }
+
     public partial class MainWindow : Window
     {
         [DllImport("user32.dll", SetLastError = true)]
@@ -40,6 +87,7 @@ namespace TurboCache.Wpf.Windows
         private string _deviceActionTaskId;
         private string _deviceActionMessage;
         private bool _refreshing;
+        private bool ChartVisible => IsVisible && WindowState != WindowState.Minimized;
         private bool _exiting;
         private bool _actionBusy;
         private bool _trayFlushing;
@@ -64,6 +112,14 @@ namespace TurboCache.Wpf.Windows
             Closing += MainWindow_Closing;
             _timer.Interval = TimeSpan.FromSeconds(1);
             _timer.Tick += async (_, __) => await RefreshAllAsync();
+            IsVisibleChanged += async (_, __) =>
+            {
+                if (_timer.IsEnabled && ChartVisible) await RefreshAllAsync();
+            };
+            StateChanged += async (_, __) =>
+            {
+                if (_timer.IsEnabled && ChartVisible) await RefreshAllAsync();
+            };
             _deviceDebounce.Interval = TimeSpan.FromMilliseconds(250);
             _deviceDebounce.Tick += async (_, __) =>
             {
@@ -336,7 +392,8 @@ namespace TurboCache.Wpf.Windows
         private void SetTrayTooltipSafe(string text)
         {
             if (_trayIcon == null || string.IsNullOrEmpty(text)) return;
-            _trayIcon.Text = text.Length <= 63 ? text : text.Substring(0, 63);
+            var value = text.Length <= 63 ? text : text.Substring(0, 63);
+            if (_trayIcon.Text != value) _trayIcon.Text = value;
         }
 
         private async Task ExitApplicationSafelyAsync()
@@ -600,6 +657,21 @@ namespace TurboCache.Wpf.Windows
             _refreshing = true;
             try
             {
+                if (!ChartVisible)
+                {
+                    List<TaskSummary> trayTasks;
+                    try { trayTasks = await _api.GetTrayTasksAsync(); }
+                    catch (ApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    {
+                        trayTasks = (await _api.GetTasksAsync()).tasks;
+                    }
+                    if (!ChartVisible)
+                    {
+                        ProcessDeviceAlerts(trayTasks);
+                        UpdateTrayStatus(trayTasks);
+                        return;
+                    }
+                }
                 _sysInfo = await _api.GetSystemInfoAsync();
                 var response = await _api.GetTasksAsync();
                 if (ChartSeconds > 60)
@@ -610,7 +682,8 @@ namespace TurboCache.Wpf.Windows
                 }
                 _tasks = response.tasks;
                 _sharedL2Pools = response.shared_l2_pools;
-                ProcessDeviceAlerts();
+                ProcessDeviceAlerts(_tasks);
+                if (!ChartVisible) return;
                 UpdateSystemUi();
                 UpdateTaskListUi();
                 UpdateDetailUi();
@@ -625,9 +698,9 @@ namespace TurboCache.Wpf.Windows
             }
         }
 
-        private void ProcessDeviceAlerts()
+        private void ProcessDeviceAlerts(IEnumerable<TaskSummary> tasks)
         {
-            foreach (var task in _tasks)
+            foreach (var task in tasks)
             {
                 if (task?.config == null || task.device_event_seq <= 0 || string.IsNullOrWhiteSpace(task.device_alert))
                     continue;
@@ -691,17 +764,31 @@ namespace TurboCache.Wpf.Windows
                 TxtKernelBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
             }
 
-            PreserveVerticalScroll(LstVolumes, () => LstVolumes.ItemsSource = _sysInfo.volumes);
+            var volumes = LstVolumes.ItemsSource as List<VolumeInfo>;
+            if (volumes == null || volumes.Count != _sysInfo.volumes.Count ||
+                volumes.Where((v, i) => v.letter != _sysInfo.volumes[i].letter ||
+                    v.drive_type != _sysInfo.volumes[i].drive_type ||
+                    v.total_bytes != _sysInfo.volumes[i].total_bytes ||
+                    v.free_bytes / 1048576 != _sysInfo.volumes[i].free_bytes / 1048576).Any())
+                PreserveVerticalScroll(LstVolumes, () => LstVolumes.ItemsSource = _sysInfo.volumes);
         }
 
         private void UpdateTaskListUi()
         {
             var sel = _tasks.FirstOrDefault(t => t.config.id == _selectedTaskId) ?? _tasks.FirstOrDefault();
             _selectedTaskId = sel?.config.id;
+            var rows = LstTasks.ItemsSource as List<TaskListRow>;
+            if (rows != null && rows.Count == _tasks.Count &&
+                !rows.Where((row, i) => row.Id != _tasks[i].config.id).Any())
+            {
+                for (int i = 0; i < rows.Count; i++) rows[i].Update(_tasks[i]);
+                return;
+            }
             PreserveVerticalScroll(LstTasks, () =>
             {
-                LstTasks.ItemsSource = _tasks;
-                LstTasks.SelectedItem = sel;
+                var items = _tasks.Select(t => new TaskListRow(t)).ToList();
+                LstTasks.ItemsSource = items;
+                LstTasks.SelectedItem = items.FirstOrDefault(row => row.Id == sel?.config.id);
             });
         }
 
@@ -838,7 +925,15 @@ namespace TurboCache.Wpf.Windows
                 && previous.history[0].timestamp_sec < first
                 && previous.history.Last().timestamp_sec >= first)
             {
-                recent.InsertRange(0, previous.history.Where(s => s.timestamp_sec >= cutoff && s.timestamp_sec < first));
+                var buffer = previous.history;
+                int expired = 0;
+                while (expired < buffer.Count && buffer[expired].timestamp_sec < cutoff) expired++;
+                if (expired != 0) buffer.RemoveRange(0, expired);
+                int overlap = buffer.Count;
+                while (overlap > 0 && buffer[overlap - 1].timestamp_sec >= first) overlap--;
+                buffer.RemoveRange(overlap, buffer.Count - overlap);
+                buffer.AddRange(recent);
+                task.history = buffer;
                 return;
             }
             try
@@ -857,8 +952,39 @@ namespace TurboCache.Wpf.Windows
             var latest = samples?.LastOrDefault();
             TxtChartRead.Text = $"■ 读 {(latest == null ? "—" : latest.read_mb_s.ToString("F2"))} MB/s";
             TxtChartWrite.Text = $"■ 写 {(latest == null ? "—" : latest.write_mb_s.ToString("F2"))} MB/s";
-            TxtChartHitRate.Text = $"┄ 命中率 {(latest == null ? "—" : $"{latest.hit_rate_percent:F2}%")}";
+            var sum = ThroughputSample.WindowTotals(samples, ChartSeconds);
+            var rate = sum.read_bytes > 0 ? $"{sum.hit_rate_percent:F2}%" : "—";
+            KpiHitLabel.Text = $"近 {((ComboBoxItem)ChartRange.SelectedItem).Content}命中率";
+            KpiHitRate.Text = rate;
+            KpiHitSub.Text = sum.read_bytes > 0
+                ? $"命中 {HitSize(sum.l1_bytes + sum.l2_bytes + sum.gather_bytes)} / {HitSize(sum.read_bytes)}"
+                : "时段内暂无读取";
+            KpiHitSub.ToolTip = $"L1 {sum.l1_bytes:N0} 字节 · L2 {sum.l2_bytes:N0} 字节 · 收集队列 {sum.gather_bytes:N0} 字节 · 总读取 {sum.read_bytes:N0} 字节";
+            TxtChartHitRate.Text = $"┄ 命中率 {rate}";
             LiveChart.SetSamples(samples, ChartSeconds);
+        }
+
+        private void UpdateTrayStatus(List<TaskSummary> tasks)
+        {
+            long allDirtyBytes = tasks.Sum(x => (x.metrics?.l1_dirty_bytes ?? 0) + (x.metrics?.l2_dirty_bytes ?? 0));
+            var offlineTask = tasks.FirstOrDefault(x => x.device_offline);
+            var errTask = tasks.FirstOrDefault(x => x.metrics != null && x.metrics.flush_error_count > 0);
+            if (offlineTask != null)
+            {
+                SetTrayTooltipSafe($"TurboCache — {offlineTask.StatusBadge} ({offlineTask.config?.name})");
+            }
+            else if (errTask != null)
+            {
+                SetTrayTooltipSafe("TurboCache — 目标盘暂不可达 (脏数据待恢复)");
+            }
+            else if (allDirtyBytes > 0)
+            {
+                SetTrayTooltipSafe($"TurboCache — 刷盘中 (剩余 {allDirtyBytes / 1048576.0:F1} MB)");
+            }
+            else
+            {
+                SetTrayTooltipSafe("TurboCache — 硬盘缓存加速运行中 (已同步)");
+            }
         }
 
         private void UpdateDetailUi()
@@ -881,33 +1007,13 @@ namespace TurboCache.Wpf.Windows
                 : null;
             UpdateL2Card(t, pool);
 
-            long allDirtyBytes = _tasks.Sum(x => (x.metrics?.l1_dirty_bytes ?? 0) + (x.metrics?.l2_dirty_bytes ?? 0));
-            var offlineTask = _tasks.FirstOrDefault(x => x.device_offline);
-            var errTask = _tasks.FirstOrDefault(x => x.metrics != null && x.metrics.flush_error_count > 0);
-            if (offlineTask != null)
-            {
-                SetTrayTooltipSafe($"TurboCache — {offlineTask.StatusBadge} ({offlineTask.config?.name})");
-            }
-            else if (errTask != null)
-            {
-                SetTrayTooltipSafe("TurboCache — 目标盘暂不可达 (脏数据待恢复)");
-            }
-            else if (allDirtyBytes > 0)
-            {
-                SetTrayTooltipSafe($"TurboCache — 刷盘中 (剩余 {allDirtyBytes / 1048576.0:F1} MB)");
-            }
-            else
-            {
-                SetTrayTooltipSafe("TurboCache — 硬盘缓存加速运行中 (已同步)");
-            }
+            UpdateTrayStatus(_tasks);
 
             if (!hasTask)
             {
                 BtnOpenDrive.Visibility = Visibility.Collapsed;
                 BtnEject.Visibility = Visibility.Collapsed;
                 TxtSelectedTaskHeader.Text = "尚未创建缓存任务 — 点击左上角「+ 新建缓存任务」添加加速目标";
-                KpiHitRate.Text = "0.00%";
-                KpiHitSub.Text = "L1: 0.0 MB | L2: 0.0 MB";
                 KpiL1Usage.Text = "0.0 / 0.0 MB";
                 KpiDirtySub.Text = "延迟写脏数据: 0.00 MB";
                 KpiWriteReduce.Text = "0.00%";
@@ -937,8 +1043,6 @@ namespace TurboCache.Wpf.Windows
             BtnEject.Content = t.disconnect_failed ? "重试断开" : "刷盘并断开";
             TxtSelectedTaskHeader.Text = $"实时趋势 — {c.name} [{t.backend_mode}]";
 
-            KpiHitRate.Text = $"{m.cache_hit_rate_percent:F2}%";
-            KpiHitSub.Text = $"L1: {FmtMbNum(m.l1_read_bytes)} MB | L2: {FmtMbNum(m.l2_read_bytes)} MB";
 
             KpiL1Usage.Text = m.l1_capacity_bytes == 0 ? "已关闭" : $"{FmtMbNum(m.l1_used_bytes)} / {FmtMbNum(m.l1_capacity_bytes)} MB";
             long totalDirtyBytes = m.l1_dirty_bytes + m.l2_dirty_bytes;
@@ -956,7 +1060,7 @@ namespace TurboCache.Wpf.Windows
                     ? t.backend_mode : "文件夹任务通过加速盘访问" },
                 new StatRow { MetricName = "块大小 (Block Size)", MetricValue = c.block_size, Description = "4KB ~ 512KB 可配置缓存粒度" },
                 new StatRow { MetricName = "总读取 (Total Read)", MetricValue = $"{FmtMb(m.total_read_bytes)} ({m.read_ops} ops)", Description = "应用层发出的全部读取请求" },
-                new StatRow { MetricName = "缓存命中读取 (Cached Read)", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "包含 L1、L2 SSD 和收集队列命中" },
+                new StatRow { MetricName = "累计缓存命中读取", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "自任务启动或重置统计以来，包含 L1、L2 和收集队列命中" },
                 new StatRow { MetricName = "L1 内存读取 / L2 SSD 读取", MetricValue = $"{FmtMb(m.l1_read_bytes)} / {FmtMb(m.l2_read_bytes)}", Description = "一级物理内存与二级持久化 SSD 分层命中统计" },
                 new StatRow { MetricName = "总写入 (Total Write)", MetricValue = $"{FmtMb(m.total_write_bytes)} ({m.write_ops} ops)", Description = "应用层发出的全部写入请求" },
                 new StatRow { MetricName = "延迟写入量 (Deferred Write)", MetricValue = FmtMb(m.deferred_write_bytes), Description = $"模式: {c.defer_write?.mode} | 延迟: {c.defer_write?.latency_secs}s | 开启: {c.defer_write?.enabled}" },
@@ -996,24 +1100,26 @@ namespace TurboCache.Wpf.Windows
                     });
                 }
             }
-            PreserveVerticalScroll(GridStats, () =>
-            {
-                GridStats.ItemsSource = t.mounted_drives?.Count > 1 && t.volume_stats != null
-                    ? rows.Concat(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
+            if (t.mounted_drives?.Count > 1 && t.volume_stats != null)
+                rows.AddRange(t.volume_stats.OrderBy(entry => entry.Key).Select(entry => new StatRow
                     {
                         MetricName = $"{entry.Key} 分区读写",
                         MetricValue = $"读 {FmtMb(entry.Value.read_bytes)} / 写 {FmtMb(entry.Value.write_bytes)}",
                         Description = $"L1 命中 {FmtMb(entry.Value.l1_read_bytes)} / L2 命中 {FmtMb(entry.Value.l2_read_bytes)}"
-                    })).ToArray()
-                    : rows;
-            });
+                    }));
+            var current = GridStats.ItemsSource as List<StatRow>;
+            if (current == null || current.Count != rows.Count ||
+                current.Where((row, i) => row.MetricName != rows[i].MetricName).Any())
+                PreserveVerticalScroll(GridStats, () => GridStats.ItemsSource = rows);
+            else
+                for (int i = 0; i < rows.Count; i++) current[i].Update(rows[i]);
         }
 
         private void LstTasks_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
-            if (LstTasks.SelectedItem is TaskSummary ts && ts.config != null && ts.config.id != _selectedTaskId)
+            if (LstTasks.SelectedItem is TaskListRow ts && ts.Id != _selectedTaskId)
             {
-                _selectedTaskId = ts.config.id;
+                _selectedTaskId = ts.Id;
                 UpdateDetailUi();
             }
         }
@@ -1028,9 +1134,9 @@ namespace TurboCache.Wpf.Windows
             if (dep is System.Windows.Controls.ListBoxItem item)
             {
                 item.IsSelected = true;
-                if (item.DataContext is TaskSummary ts && ts.config != null)
+                if (item.DataContext is TaskListRow ts)
                 {
-                    _selectedTaskId = ts.config.id;
+                    _selectedTaskId = ts.Id;
                     UpdateDetailUi();
                 }
             }
@@ -1119,7 +1225,8 @@ namespace TurboCache.Wpf.Windows
             try
             {
                 var l2s = await _api.GetL2StoragesAsync();
-                var win = new TaskWizardWindow(_api, _sysInfo, l2s, editing, allowEditVolumes: task.takeover_active) { Owner = this };
+                var win = new TaskWizardWindow(_api, _sysInfo, l2s, editing, allowEditVolumes: task.takeover_active,
+                    mountedDrives: task.takeover_active ? task.mounted_drives : null) { Owner = this };
                 if (win.ShowDialog() == true && win.ResultConfig != null)
                 {
                     await _api.UpdateTaskAsync(editing.id, win.ResultConfig);
@@ -1394,6 +1501,10 @@ namespace TurboCache.Wpf.Windows
             var win = new BenchmarkWindow(_api, task) { Owner = this };
             win.ShowDialog();
         }
+
+        private static string HitSize(long bytes) =>
+            bytes < 1024 ? $"{bytes} B" : bytes < 1048576 ? $"{bytes / 1024.0:0.#} KiB"
+            : bytes < 1073741824 ? $"{bytes / 1048576.0:0.#} MiB" : $"{bytes / 1073741824.0:0.##} GiB";
 
         private static string FmtMb(long bytes) => $"{bytes / 1048576.0:F2} MB";
         private static string FmtMbNum(long bytes) => $"{bytes / 1048576.0:F1}";

@@ -1,6 +1,7 @@
 pub(crate) mod cross_session;
 pub(crate) mod ffi;
 pub(crate) mod slots;
+mod pacing;
 
 use cross_session::CrossSessionDriveLink;
 use ffi::*;
@@ -30,6 +31,7 @@ struct FsState {
     source_dir: PathBuf,
     slot_namespace: Option<String>,
     stats: Arc<VolumeCounters>,
+    pacing: Option<pacing::ReadPriority>,
     volume_label: String,
     read_only: bool,
     backend: Arc<VirtualFileSpaceBackend>,
@@ -603,6 +605,9 @@ unsafe extern "system" fn cb_read(
         let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, offset);
         match st.engine.read_with_breakdown(voff, slice) {
             Ok(read) => {
+                if let Some(pacing) = &st.pacing {
+                    pacing.observe(slot_id, read.max_origin_latency);
+                }
                 st.stats.read.fetch_add(to_read as u64, Ordering::Relaxed);
                 st.stats.l1.fetch_add(read.l1_bytes, Ordering::Relaxed);
                 st.stats.l2.fetch_add(read.l2_bytes, Ordering::Relaxed);
@@ -643,6 +648,12 @@ unsafe extern "system" fn cb_write(
         } else {
             std::slice::from_raw_parts(buffer as *const u8, length as usize)
         };
+        // 让路时不能占用文件槽位锁、引擎锁或源盘锁。
+        if let Some(pacing) = &st.pacing {
+            if length >= pacing::BULK && st.engine.should_pace_direct_writes() {
+                pacing.admit(slot_id, length);
+            }
+        }
         // 按槽位序列化并发写，彻底杜绝并发追加写丢偏移、未写完先扩容和失败回滚误截断并发写！
         let _slot_write = st.backend.slot_write_lock(slot_id);
         let mut range_err: Option<i32> = None;
@@ -1302,6 +1313,8 @@ impl WinFspMountHandle {
                 || source_dir.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\volume{"));
         let stats = Arc::new(VolumeCounters::default());
         let state_box = Box::new(FsState {
+            pacing: source_dir.to_string_lossy().to_ascii_lowercase()
+                .starts_with(r"\\?\volume{").then(pacing::ReadPriority::default),
             source_dir,
             slot_namespace,
             stats: Arc::clone(&stats),

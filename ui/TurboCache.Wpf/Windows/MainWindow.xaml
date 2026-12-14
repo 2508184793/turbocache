@@ -170,8 +170,8 @@
                 <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,12">
                     <Border Style="{StaticResource CardBorder}" Margin="0,0,8,0">
                         <StackPanel>
-                            <TextBlock Text="累计缓存命中率" ToolTip="当前任务累计命中读取量 ÷ 总读取量。切换趋势时间范围只改变图表显示时长。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
-                            <TextBlock x:Name="KpiHitRate" Text="0.00%" FontSize="24" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" Margin="0,4,0,2"/>
+                            <TextBlock x:Name="KpiHitLabel" Text="近 1 分钟命中率" ToolTip="所选时段内，L1、L2 和收集队列命中字节之和 ÷ 总读取字节。无读取时显示 —。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
+                            <TextBlock x:Name="KpiHitRate" Text="—" FontSize="24" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" Margin="0,4,0,2"/>
                             <TextBlock x:Name="KpiHitSub" Text="L1: 0 MB | L2: 0 MB" FontSize="11" Foreground="{StaticResource TextMutedBrush}"/>
                         </StackPanel>
                     </Border>
@@ -230,7 +230,7 @@
                                            FontSize="11" Foreground="#0F6CBD" FontWeight="SemiBold"/>
                                 <TextBlock x:Name="TxtChartWrite" Text="■ 写 — MB/s" Margin="0,0,10,0"
                                            FontSize="11" Foreground="#D97706" FontWeight="SemiBold"/>
-                                <TextBlock x:Name="TxtChartHitRate" Text="┄ 命中率 —" ToolTip="所选任务当前累计缓存命中率"
+                                <TextBlock x:Name="TxtChartHitRate" Text="┄ 命中率 —" ToolTip="数字为所选时段的命中率，绿线为各采样周期的命中率。无读取时留空。"
                                            FontSize="11" Foreground="#10893E" FontWeight="SemiBold"/>
                             </StackPanel>
                             <TextBlock x:Name="TxtSelectedTaskHeader" Text="实时趋势" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>

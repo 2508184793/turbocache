@@ -315,6 +315,24 @@ fn route(
         let events = state.check_device_health();
         return (200, json!({ "ok": true, "events": events }));
     }
+    // Tray mode needs alarms and flush status, not charts or system/volume details.
+    if method == "GET" && path == "/api/tray" {
+        let tasks = state.tasks.lock().unwrap();
+        let rows: Vec<_> = tasks.values().map(|task| {
+            let s = task.summary_with_history(0);
+            json!({
+                "config": { "id": s.config.id, "name": s.config.name, "target": s.config.target },
+                "metrics": { "l1_dirty_bytes": s.metrics.l1_dirty_bytes,
+                    "l2_dirty_bytes": s.metrics.l2_dirty_bytes, "flush_error_count": s.metrics.flush_error_count },
+                "device_event_seq": s.device_event_seq, "device_alert": s.device_alert,
+                "device_offline": s.device_offline, "safely_detached": s.safely_detached,
+                "disconnect_failed": s.disconnect_failed, "pending_offline_writes": s.pending_offline_writes,
+                "mounted_drive": s.mounted_drive, "takeover_active": s.takeover_active,
+                "native_volume_active": s.native_volume_active, "native_volume_paused": s.native_volume_paused
+            })
+        }).collect();
+        return (200, serde_json::Value::Array(rows));
+    }
     if method == "GET" && path == "/api/tasks" {
         let list = state.list_tasks();
         let shared_pools: Vec<_> = state.l2_storages.lock().unwrap().iter()
@@ -706,7 +724,7 @@ mod tests {
         let tok = Arc::clone(&token);
         let sf_bg = Arc::clone(&sf);
         let server = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let (stream, _) = listener.accept().unwrap();
                 handle_connection(stream, Arc::clone(&st), Arc::clone(&sf_bg), Arc::clone(&tok));
             }
@@ -764,6 +782,7 @@ mod tests {
         assert!(r_create.contains("\"l2_size_mb\":20"));
         assert!(r_create.contains("\"l2_auto_size\":true"));
 
+        assert!(r_create.contains(r#""adaptive_write_pacing":true"#));
         let history = send_json("GET", "/api/tasks/api-offline/history", "");
         assert!(history.starts_with("HTTP/1.1 200"), "unexpected: {history}");
         assert!(history.trim_end().ends_with("[]"));
@@ -780,6 +799,7 @@ mod tests {
 
         let mut edited_cfg = task_cfg.clone();
         edited_cfg["name"] = json!("修改后名称");
+        edited_cfg["adaptive_write_pacing"] = json!(false);
         let r_edit_deny = send_json("PUT", "/api/tasks/api-offline", &edited_cfg.to_string());
         assert!(r_edit_deny.starts_with("HTTP/1.1 400"), "unexpected: {r_edit_deny}");
 
@@ -791,6 +811,14 @@ mod tests {
         let r_edit_ok = send_json("PUT", "/api/tasks/api-offline", &edited_cfg.to_string());
         assert!(r_edit_ok.starts_with("HTTP/1.1 200"), "unexpected: {r_edit_ok}");
         assert!(r_edit_ok.contains("修改后名称"));
+        assert!(r_edit_ok.contains(r#""adaptive_write_pacing":false"#));
+
+        let events = send_json("GET", "/api/tray", "");
+        assert!(events.contains("flush_error_count") && !events.contains("history"));
+        assert!(events.contains("pending_offline_writes"));
+        state.tasks.lock().unwrap().get_mut("api-offline").unwrap().push_device_alert("test".into());
+        let events = send_json("GET", "/api/tray", "");
+        assert!(events.contains(r#""device_event_seq":1"#) && events.contains(r#""device_alert":"test""#));
 
         let r_del_ok = send_json("DELETE", "/api/tasks/api-offline", "");
         assert!(r_del_ok.starts_with("HTTP/1.1 200"), "unexpected: {r_del_ok}");

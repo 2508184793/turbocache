@@ -21,6 +21,10 @@ pub struct ThroughputSample {
     pub read_mb_s: f64,
     pub write_mb_s: f64,
     pub hit_rate_percent: f64,
+    pub read_bytes: u64,
+    pub l1_bytes: u64,
+    pub l2_bytes: u64,
+    pub gather_bytes: u64,
     pub dirty_mb: f64,
 }
 
@@ -90,6 +94,7 @@ pub struct ManagedTask {
     pub engine: Arc<CacheEngine>,
     pub history: VecDeque<ThroughputSample>,
     pub last_read_bytes: u64,
+    last_cached_bytes: u64,
     pub last_write_bytes: u64,
     last_sample_at: std::time::Instant,
     pub backend_mode: String,
@@ -114,15 +119,23 @@ fn throughput_mib_s(bytes: u64, elapsed: std::time::Duration) -> f64 {
     (rate * 100.0).round() / 100.0
 }
 
-fn record_sample(history: &mut VecDeque<ThroughputSample>, sample: ThroughputSample) {
+fn record_sample(history: &mut VecDeque<ThroughputSample>, mut sample: ThroughputSample) {
     let now = sample.timestamp_sec;
     // 时钟回拨后重新计时，避免未来的记录挤占当前窗口。
     if history.back().is_some_and(|last| last.timestamp_sec > now) {
         history.clear();
     }
     if history.back().is_some_and(|last| last.timestamp_sec == now) {
-        history.pop_back();
+        let previous = history.pop_back().unwrap();
+        sample.read_bytes += previous.read_bytes;
+        sample.l1_bytes += previous.l1_bytes;
+        sample.l2_bytes += previous.l2_bytes;
+        sample.gather_bytes += previous.gather_bytes;
     }
+    let hits = sample.l1_bytes + sample.l2_bytes + sample.gather_bytes;
+    sample.hit_rate_percent = if sample.read_bytes == 0 { 0.0 } else {
+        100.0 * hits as f64 / sample.read_bytes as f64
+    };
     let start = now.saturating_sub(HISTORY_SECONDS);
     while history.front().is_some_and(|first| first.timestamp_sec < start) {
         history.pop_front();
@@ -190,6 +203,10 @@ impl ManagedTask {
     }
 
     fn summary(&self) -> TaskSummary {
+        self.summary_with_history(SUMMARY_SAMPLES)
+    }
+
+    pub(crate) fn summary_with_history(&self, sample_count: usize) -> TaskSummary {
         #[cfg(windows)]
         let takeover_active = self.is_winfsp_takeover_active();
         #[cfg(not(windows))]
@@ -199,7 +216,7 @@ impl ManagedTask {
         let mut summary = TaskSummary {
             config: self.engine.config(),
             metrics: self.engine.metrics_snapshot(),
-            history: self.history.range(self.history.len().saturating_sub(SUMMARY_SAMPLES)..).cloned().collect(),
+            history: self.history.range(self.history.len().saturating_sub(sample_count)..).cloned().collect(),
             backend_mode: self.backend_mode.clone(),
             native_volume_active: false,
             native_volume_paused: false,
@@ -250,6 +267,8 @@ impl ManagedTask {
     fn reset_history(&mut self) {
         self.last_sample_at = std::time::Instant::now();
         self.last_read_bytes = 0;
+        self.last_cached_bytes = 0;
+        self.engine.take_interval_reads();
         self.last_write_bytes = 0;
         self.history.clear();
     }
@@ -591,6 +610,7 @@ impl AppState {
                             engine,
                             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
+                            last_cached_bytes: 0,
                             last_write_bytes: 0,
                             last_sample_at: std::time::Instant::now(),
                             backend_mode,
@@ -622,6 +642,7 @@ impl AppState {
                             engine,
                             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
                             last_read_bytes: 0,
+                            last_cached_bytes: 0,
                             last_write_bytes: 0,
                             last_sample_at: std::time::Instant::now(),
                             backend_mode: format!("{} 原盘待接管：{takeover_err}", letters.join("、")),
@@ -788,6 +809,7 @@ impl AppState {
             engine,
             history: VecDeque::with_capacity(SUMMARY_SAMPLES),
             last_read_bytes: 0,
+            last_cached_bytes: 0,
             last_write_bytes: 0,
             last_sample_at: std::time::Instant::now(),
             backend_mode,
@@ -2827,7 +2849,17 @@ impl AppState {
             let sampled_at = std::time::Instant::now();
             let elapsed = sampled_at.duration_since(task.last_sample_at);
             task.last_sample_at = sampled_at;
-            let d_read = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
+            let reads = task.engine.take_interval_reads();
+            #[cfg(windows)]
+            let reads = if task.is_kernel_native() {
+                let total = snap.total_read_bytes.saturating_sub(task.last_read_bytes);
+                let hits = snap.cached_read_bytes.saturating_sub(task.last_cached_bytes);
+                (total, 0, hits.min(total), 0)
+            } else {
+                reads
+            };
+            let (d_read, l1_bytes, l2_bytes, gather_bytes) = reads;
+            task.last_cached_bytes = snap.cached_read_bytes;
             let d_write = snap.total_write_bytes.saturating_sub(task.last_write_bytes);
             task.last_read_bytes = snap.total_read_bytes;
             task.last_write_bytes = snap.total_write_bytes;
@@ -2836,7 +2868,11 @@ impl AppState {
                 timestamp_sec: now_unix_secs(),
                 read_mb_s: throughput_mib_s(d_read, elapsed),
                 write_mb_s: throughput_mib_s(d_write, elapsed),
-                hit_rate_percent: snap.cache_hit_rate_percent,
+                hit_rate_percent: 0.0,
+                read_bytes: d_read,
+                l1_bytes,
+                l2_bytes,
+                gather_bytes,
                 dirty_mb: (((snap.l1_dirty_bytes + snap.l2_dirty_bytes) as f64 / 1_048_576.0)
                     * 100.0)
                     .round()
@@ -3485,6 +3521,7 @@ mod tests {
                 l2_size_mb: 16, l2_auto_size: false,
                 l2_read_ratio_percent: Some(100),
                 l2_gather_interval: GatherInterval::Fast,
+                adaptive_write_pacing: true,
                 l2_trim_enabled: true,
                 defer_write: DeferWriteConfig {
                     enabled: true,
@@ -3599,6 +3636,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -3638,6 +3676,21 @@ mod tests {
     }
 
     #[test]
+    fn interval_hits_include_all_tiers_and_merge_same_second() {
+        let mut history = VecDeque::new();
+        let sample = ThroughputSample {
+            timestamp_sec: 1, read_mb_s: 0.0, write_mb_s: 0.0, dirty_mb: 0.0,
+            read_bytes: 100, l1_bytes: 10, l2_bytes: 20, gather_bytes: 10, hit_rate_percent: 0.0,
+        };
+        record_sample(&mut history, sample.clone());
+        assert_eq!(history[0].hit_rate_percent, 40.0);
+        record_sample(&mut history, ThroughputSample { read_bytes: 300, ..sample.clone() });
+        assert_eq!(history[0].hit_rate_percent, 20.0);
+        record_sample(&mut history, ThroughputSample { timestamp_sec: 2, ..sample });
+        assert_eq!(history[1].hit_rate_percent, 40.0);
+    }
+
+    #[test]
     fn chart_speed_includes_time_spent_in_device_checks() {
         assert_eq!(throughput_mib_s(10 << 20, Duration::from_millis(2500)), 4.0);
         assert_eq!(throughput_mib_s(0, Duration::ZERO), 0.0);
@@ -3647,6 +3700,7 @@ mod tests {
     fn chart_retains_one_hour_by_timestamp() {
         let mut history = VecDeque::new();
         let sample = |timestamp_sec| ThroughputSample {
+            read_bytes: 0, l1_bytes: 0, l2_bytes: 0, gather_bytes: 0,
             timestamp_sec, read_mb_s: 1.0, write_mb_s: 0.0, hit_rate_percent: 0.0, dirty_mb: 0.0,
         };
         for second in 0..=4000 {
@@ -3679,6 +3733,7 @@ mod tests {
             l1_size_mb: 0, l1_read_ratio_percent: None,
             l2_enabled: true, l2_storage_path: Some(pool.clone()), l2_size_mb: size, l2_auto_size: false,
             l2_read_ratio_percent: Some(100), l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true, defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
         };
@@ -3740,6 +3795,7 @@ mod tests {
             l2_size_mb: 16, l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Fast,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -3804,6 +3860,7 @@ mod tests {
             l2_auto_size: true,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -3886,6 +3943,7 @@ mod tests {
             l2_auto_size: auto,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4100,6 +4158,7 @@ mod tests {
             l2_auto_size: auto,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4161,6 +4220,7 @@ mod tests {
             l2_auto_size: true,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4243,6 +4303,7 @@ mod tests {
             l2_auto_size: true,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4315,6 +4376,7 @@ mod tests {
             l2_auto_size: true,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4335,6 +4397,7 @@ mod tests {
             l2_auto_size: true,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -4499,6 +4562,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Fast,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig {

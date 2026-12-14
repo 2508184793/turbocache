@@ -1056,6 +1056,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),

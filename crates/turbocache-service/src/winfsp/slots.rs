@@ -30,9 +30,9 @@ pub(crate) fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedSlot {
+struct PersistedSlot<K = String> {
     slot_id: u32,
-    rel_key: String,
+    rel_key: K,
     file_size: u64,
     last_write_time: u64,
     #[serde(default)]
@@ -40,7 +40,7 @@ struct PersistedSlot {
     #[serde(default)]
     pending_truncate: Option<u64>,
     #[serde(default)]
-    pending_basic: Option<PendingBasicInfo>,
+    pending_basic: Option<Box<PendingBasicInfo>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -82,21 +82,20 @@ impl PendingBasicInfo {
 #[derive(Debug, Clone)]
 struct SlotEntry {
     full_path: PathBuf,
-    rel_key: String,
+    rel_key: Arc<str>,
     file_size: u64,
     persisted_size: u64,
     written_locally: bool,
     open_handles: usize,
     pending_truncate: Option<u64>,
-    pending_basic: Option<PendingBasicInfo>,
+    pending_basic: Option<Box<PendingBasicInfo>>,
     last_write_time: u64,
 }
 
 struct SlotRegistry {
     next_slot_id: u32,
     free_slot_ids: VecDeque<u32>,
-    by_fingerprint: HashMap<(String, u64, u64), u32>,
-    by_rel_key: HashMap<String, u32>,
+    by_rel_key: HashMap<Arc<str>, u32>,
     by_id: HashMap<u32, SlotEntry>,
 }
 
@@ -115,7 +114,13 @@ impl HandlePool {
 
     fn get_or_open(&mut self, slot_id: u32, path: &Path) -> io::Result<Arc<File>> {
         let now = std::time::Instant::now();
-        if let Some(idx) = self.entries.iter().position(|(id, _, _)| *id == slot_id) {
+        if let Some((id, file, touched)) = self.entries.last_mut() {
+            if *id == slot_id {
+                *touched = now;
+                return Ok(Arc::clone(file));
+            }
+        }
+        if let Some(idx) = self.entries.iter().rposition(|(id, _, _)| *id == slot_id) {
             let mut entry = self.entries.remove(idx);
             entry.2 = now;
             let arc = Arc::clone(&entry.1);
@@ -305,7 +310,6 @@ impl VirtualFileSpaceBackend {
         let mut reg = SlotRegistry {
             next_slot_id: 1,
             free_slot_ids: VecDeque::new(),
-            by_fingerprint: HashMap::new(),
             by_rel_key: HashMap::new(),
             by_id: HashMap::new(),
         };
@@ -323,6 +327,8 @@ impl VirtualFileSpaceBackend {
         }
         if let Some(table) = loaded {
             reg.next_slot_id = table.next_slot_id.clamp(1, MAX_SLOT_ID);
+            reg.by_id.reserve(table.slots.len());
+            reg.by_rel_key.reserve(table.slots.len());
             for s in table.slots {
                 if s.slot_id == 0 || s.slot_id > MAX_SLOT_ID {
                     continue;
@@ -334,14 +340,13 @@ impl VirtualFileSpaceBackend {
                 let has_pending = s.pending_truncate.is_some()
                     || s.pending_basic.as_ref().is_some_and(|b| !b.is_empty())
                     || persisted_size != s.file_size;
-                reg.by_fingerprint
-                    .insert((s.rel_key.clone(), s.file_size, s.last_write_time), s.slot_id);
-                reg.by_rel_key.insert(s.rel_key.clone(), s.slot_id);
+                let rel_key: Arc<str> = s.rel_key.into();
+                reg.by_rel_key.insert(rel_key.clone(), s.slot_id);
                 reg.by_id.insert(
                     s.slot_id,
                     SlotEntry {
                         full_path,
-                        rel_key: s.rel_key,
+                        rel_key,
                         file_size: s.file_size,
                         persisted_size,
                         written_locally: has_pending,
@@ -464,7 +469,7 @@ impl VirtualFileSpaceBackend {
                     last_write_time,
                     persisted_size: Some(persisted_size),
                     pending_truncate,
-                    pending_basic: (!basic.is_empty()).then_some(basic),
+                    pending_basic: (!basic.is_empty()).then(|| Box::new(basic)),
                 });
             }
             if off != payload.len() {
@@ -610,14 +615,8 @@ impl VirtualFileSpaceBackend {
 
                     // 外部设备或本机旁路改动了底层文件 -> 立即撤除旧槽位并准备 TRIM 旧干净缓存！
                     let old_size = entry.file_size;
-                    if let Some(removed) = reg.by_id.remove(&existing_id) {
-                        reg.by_rel_key.remove(rel_key_lower);
-                        reg.by_fingerprint.remove(&(
-                            removed.rel_key,
-                            removed.file_size,
-                            removed.last_write_time,
-                        ));
-                    }
+                    reg.by_id.remove(&existing_id);
+                    reg.by_rel_key.remove(rel_key_lower);
                     self.read_pool.lock().unwrap().evict_slot(existing_id);
                     self.write_pool.lock().unwrap().evict_slot(existing_id);
                     self.dirty_table.store(true, Ordering::Relaxed);
@@ -680,45 +679,33 @@ impl VirtualFileSpaceBackend {
         file_size: u64,
         last_write_time: u64,
     ) -> u32 {
-        let fp = (rel_key_lower.to_string(), file_size, last_write_time);
-        {
-            let reg = self.registry.read().unwrap();
-            if let Some(&id) = reg.by_fingerprint.get(&fp) {
-                if reg.by_id.contains_key(&id) {
-                    return id;
-                }
-            }
+        // File size and time already live in the slot. A second map would copy every
+        // key and require rebuilding its fingerprint on each write or timestamp change.
+        let matching = |reg: &SlotRegistry| {
+            let &id = reg.by_rel_key.get(rel_key_lower)?;
+            let e = reg.by_id.get(&id)?;
+            (e.file_size == file_size && e.last_write_time == last_write_time).then_some(id)
+        };
+        if let Some(id) = matching(&self.registry.read().unwrap()) {
+            return id;
         }
-
         let mut reg = self.registry.write().unwrap();
-        if let Some(&id) = reg.by_fingerprint.get(&fp) {
-            if reg.by_id.contains_key(&id) {
-                return id;
-            }
-            reg.by_fingerprint.remove(&fp);
+        if let Some(id) = matching(&reg) {
+            return id;
         }
-
         if let Some(old_id) = reg.by_rel_key.remove(rel_key_lower) {
             self.read_pool.lock().unwrap().evict_slot(old_id);
             self.write_pool.lock().unwrap().evict_slot(old_id);
-            if let Some(old_entry) = reg.by_id.remove(&old_id) {
-                reg.by_fingerprint.remove(&(
-                    old_entry.rel_key,
-                    old_entry.file_size,
-                    old_entry.last_write_time,
-                ));
-            }
+            reg.by_id.remove(&old_id);
         }
-
         let slot_id = Self::allocate_slot_id(&mut reg);
-
-        reg.by_fingerprint.insert(fp, slot_id);
-        reg.by_rel_key.insert(rel_key_lower.to_string(), slot_id);
+        let rel_key: Arc<str> = Arc::from(rel_key_lower);
+        reg.by_rel_key.insert(rel_key.clone(), slot_id);
         reg.by_id.insert(
             slot_id,
             SlotEntry {
                 full_path: full_path.to_path_buf(),
-                rel_key: rel_key_lower.to_string(),
+                rel_key,
                 file_size,
                 persisted_size: file_size,
                 written_locally: false,
@@ -753,7 +740,7 @@ impl VirtualFileSpaceBackend {
     pub fn slot_path_and_rel(&self, slot_id: u32) -> Option<(String, PathBuf)> {
         let reg = self.registry.read().unwrap();
         let entry = reg.by_id.get(&slot_id)?;
-        Some((entry.rel_key.clone(), entry.full_path.clone()))
+        Some((entry.rel_key.to_string(), entry.full_path.clone()))
     }
 
     pub fn slot_write_lock(&self, slot_id: u32) -> std::sync::MutexGuard<'_, ()> {
@@ -771,7 +758,7 @@ impl VirtualFileSpaceBackend {
             || e.pending_truncate.is_some()
             || e.persisted_size != e.file_size)
             .then_some(e.file_size);
-        let basic_override = e.pending_basic.clone().filter(|b| !b.is_empty());
+        let basic_override = e.pending_basic.as_deref().cloned().filter(|b| !b.is_empty());
         if size_override.is_none() && basic_override.is_none() {
             None
         } else {
@@ -796,12 +783,11 @@ impl VirtualFileSpaceBackend {
 
     pub fn update_slot_size(&self, slot_id: u32, new_size: u64, new_mtime: Option<u64>, update_persisted: bool) {
         let mut reg = self.registry.write().unwrap();
-        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             let mtime = new_mtime.unwrap_or(entry.last_write_time);
             if entry.file_size == new_size && entry.last_write_time == mtime && !update_persisted {
                 return;
             }
-            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
             entry.file_size = new_size;
             entry.written_locally = true;
             if update_persisted {
@@ -810,75 +796,40 @@ impl VirtualFileSpaceBackend {
                 entry.persisted_size = new_size;
             }
             entry.last_write_time = mtime;
-            let new_fp = (entry.rel_key.clone(), new_size, mtime);
-            Some((old_fp, new_fp))
-        } else {
-            None
-        };
-        if let Some((old_fp, new_fp)) = updated_fps {
-            reg.by_fingerprint.remove(&old_fp);
-            reg.by_fingerprint.insert(new_fp, slot_id);
             self.dirty_table.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn grow_slot_size(&self, slot_id: u32, min_size: u64) {
         let mut reg = self.registry.write().unwrap();
-        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             if min_size <= entry.file_size {
                 return;
             }
-            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
             entry.file_size = min_size;
             entry.written_locally = true;
-            let new_fp = (entry.rel_key.clone(), min_size, entry.last_write_time);
-            Some((old_fp, new_fp))
-        } else {
-            None
-        };
-        if let Some((old_fp, new_fp)) = updated_fps {
-            reg.by_fingerprint.remove(&old_fp);
-            reg.by_fingerprint.insert(new_fp, slot_id);
             self.dirty_table.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn rollback_grown_slot_size(&self, slot_id: u32, prev_size: u64, attempted_size: u64) {
         let mut reg = self.registry.write().unwrap();
-        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             if entry.file_size != attempted_size || entry.persisted_size > prev_size {
                 return;
             }
-            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
             entry.file_size = prev_size;
-            let new_fp = (entry.rel_key.clone(), prev_size, entry.last_write_time);
-            Some((old_fp, new_fp))
-        } else {
-            None
-        };
-        if let Some((old_fp, new_fp)) = updated_fps {
-            reg.by_fingerprint.remove(&old_fp);
-            reg.by_fingerprint.insert(new_fp, slot_id);
             self.dirty_table.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn mark_deferred_truncate(&self, slot_id: u32, new_size: u64) {
         let mut reg = self.registry.write().unwrap();
-        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
-            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
+        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             entry.file_size = new_size;
             entry.persisted_size = entry.persisted_size.min(new_size);
             entry.written_locally = true;
             entry.pending_truncate = Some(entry.pending_truncate.map_or(new_size, |size| size.min(new_size)));
-            let new_fp = (entry.rel_key.clone(), new_size, entry.last_write_time);
-            Some((old_fp, new_fp))
-        } else {
-            None
-        };
-        if let Some((old_fp, new_fp)) = updated_fps {
-            reg.by_fingerprint.remove(&old_fp);
-            reg.by_fingerprint.insert(new_fp, slot_id);
             self.dirty_table.store(true, Ordering::Relaxed);
         }
     }
@@ -896,26 +847,15 @@ impl VirtualFileSpaceBackend {
             return;
         }
         let mut reg = self.registry.write().unwrap();
-        let updated_fps = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+        if let Some(entry) = reg.by_id.get_mut(&slot_id) {
             entry
                 .pending_basic
-                .get_or_insert_with(PendingBasicInfo::default)
+                .get_or_insert_with(Box::default)
                 .merge(attrs, ctime, atime, wtime);
             entry.written_locally = true;
             if let Some(wt) = wtime {
-                let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                 entry.last_write_time = wt;
-                let new_fp = (entry.rel_key.clone(), entry.file_size, wt);
-                Some((old_fp, new_fp))
-            } else {
-                None
             }
-        } else {
-            None
-        };
-        if let Some((old_fp, new_fp)) = updated_fps {
-            reg.by_fingerprint.remove(&old_fp);
-            reg.by_fingerprint.insert(new_fp, slot_id);
         }
         self.dirty_table.store(true, Ordering::Relaxed);
     }
@@ -969,11 +909,6 @@ impl VirtualFileSpaceBackend {
             self.write_pool.lock().unwrap().evict_slot(old_id);
             self.pending_writebacks.lock().unwrap().remove(&old_id);
             if let Some(entry) = reg.by_id.remove(&old_id) {
-                reg.by_fingerprint.remove(&(
-                    entry.rel_key,
-                    entry.file_size,
-                    entry.last_write_time,
-                ));
                 self.dirty_table.store(true, Ordering::Relaxed);
                 return Some((old_id, entry.file_size));
             }
@@ -1084,7 +1019,7 @@ impl VirtualFileSpaceBackend {
                     }
                     (moving, replaced)
                 } else {
-                    let lookup = |key: &str| registry.by_rel_key.get(key).map(|&id| (key.to_owned(), id));
+                    let lookup = |key: &str| registry.by_rel_key.get(key).map(|&id| (Arc::<str>::from(key), id));
                     let moving = lookup(old_rel_lower).into_iter().collect();
                     let replaced = if case_only {
                         Vec::new()
@@ -1119,8 +1054,7 @@ impl VirtualFileSpaceBackend {
             let mut registry = self.registry.write().unwrap();
             for (key, id) in moving {
                 if let Some(entry) = registry.by_id.get_mut(&id) {
-                    let old_fingerprint = (key.clone(), entry.file_size, entry.last_write_time);
-                    let new_key = format!("{new_rel_lower}{}", &key[old_rel_lower.len()..]);
+                    let new_key: Arc<str> = format!("{new_rel_lower}{}", &key[old_rel_lower.len()..]).into();
                     let suffix: PathBuf = entry.full_path.components().skip(old_full.components().count()).collect();
                     entry.full_path = if suffix.as_os_str().is_empty() {
                         new_full.to_path_buf()
@@ -1128,9 +1062,6 @@ impl VirtualFileSpaceBackend {
                         new_full.join(suffix)
                     };
                     entry.rel_key = new_key.clone();
-                    let new_fingerprint = (new_key.clone(), entry.file_size, entry.last_write_time);
-                    registry.by_fingerprint.remove(&old_fingerprint);
-                    registry.by_fingerprint.insert(new_fingerprint, id);
                     registry.by_rel_key.remove(&key);
                     registry.by_rel_key.insert(new_key, id);
                     self.dirty_table.store(true, Ordering::Relaxed);
@@ -1171,11 +1102,7 @@ impl VirtualFileSpaceBackend {
         {
             return;
         }
-        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
         entry.last_write_time = meta.last_write_time();
-        let new_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
-        reg.by_fingerprint.remove(&old_fp);
-        reg.by_fingerprint.insert(new_fp, slot_id);
         self.dirty_table.store(true, Ordering::Relaxed);
     }
 
@@ -1215,7 +1142,7 @@ impl VirtualFileSpaceBackend {
     }
 
     fn write_slot_table(&self) -> io::Result<()> {
-        let (next_slot_id, slots): (u32, Vec<PersistedSlot>) = {
+        let (next_slot_id, slots): (u32, Vec<PersistedSlot<Arc<str>>>) = {
             let reg = self.registry.read().unwrap();
             let list = reg
                 .by_id
@@ -1233,7 +1160,16 @@ impl VirtualFileSpaceBackend {
             (reg.next_slot_id, list)
         };
 
-        let mut payload = Vec::with_capacity(slots.len() * 64);
+        // Build header and payload in one buffer, outside the registry lock.
+        let bytes: usize = slots.iter().map(|s| {
+            31 + s.rel_key.len() + 8 * usize::from(s.pending_truncate.is_some())
+                + 28 * usize::from(s.pending_basic.is_some())
+        }).sum();
+        let mut payload = Vec::with_capacity(20 + bytes);
+        payload.extend_from_slice(SLOT_BIN_MAGIC_V3);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&next_slot_id.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
         let mut written_count: u32 = 0;
         for s in &slots {
             let key_bytes = s.rel_key.as_bytes();
@@ -1285,20 +1221,14 @@ impl VirtualFileSpaceBackend {
             written_count = written_count.saturating_add(1);
         }
         // V3 头部: magic(8) + crc32(4) + [next_slot_id(4) + count(4) + payload]，CRC 覆盖头部全部字段与负载
-        let mut body = Vec::with_capacity(8 + payload.len());
-        body.extend_from_slice(&next_slot_id.to_le_bytes());
-        body.extend_from_slice(&written_count.to_le_bytes());
-        body.extend_from_slice(&payload);
-        let crc = crc32_ieee(&body);
-        let mut buf = Vec::with_capacity(12 + body.len());
-        buf.extend_from_slice(SLOT_BIN_MAGIC_V3);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&body);
+        payload[16..20].copy_from_slice(&written_count.to_le_bytes());
+        let crc = crc32_ieee(&payload[12..]);
+        payload[8..12].copy_from_slice(&crc.to_le_bytes());
 
         if let Some(parent) = self.slot_table_bin_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        replace_cache_metadata(&self.slot_table_bin_path, &buf)?;
+        replace_cache_metadata(&self.slot_table_bin_path, &payload)?;
         if self.legacy_slot_table_json_path.exists() {
             let _ = fs::remove_file(&self.legacy_slot_table_json_path);
         }
@@ -1333,27 +1263,15 @@ impl VirtualFileSpaceBackend {
             let f = self.apply_source_size_with_retry(slot_id, &path, Some(cutoff), size)?;
             let fresh_mtime = f.metadata().ok().map(|m| m.last_write_time());
             let mut reg = self.registry.write().unwrap();
-            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if entry.file_size == size && entry.pending_truncate == Some(cutoff) {
                     entry.pending_truncate = None;
                     entry.persisted_size = size;
                     if let Some(mt) = fresh_mtime.filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()) {
-                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                         entry.last_write_time = mt;
-                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                    } else {
-                        None
                     }
-                } else {
-                    None
+                    self.dirty_table.store(true, Ordering::Relaxed);
                 }
-            } else {
-                None
-            };
-            if let Some((old_fp, new_fp)) = updated_fp {
-                reg.by_fingerprint.remove(&old_fp);
-                reg.by_fingerprint.insert(new_fp, slot_id);
-                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         if let Some(info) = basic {
@@ -1365,26 +1283,14 @@ impl VirtualFileSpaceBackend {
                 .or_else(|| fs::metadata(&path).ok())
                 .map(|m| m.last_write_time());
             let mut reg = self.registry.write().unwrap();
-            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if entry.pending_basic.as_ref() == Some(&info) {
                     entry.pending_basic = None;
                     if let Some(mt) = disk_mtime {
-                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                         entry.last_write_time = mt;
-                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                    } else {
-                        None
                     }
-                } else {
-                    None
+                    self.dirty_table.store(true, Ordering::Relaxed);
                 }
-            } else {
-                None
-            };
-            if let Some((old_fp, new_fp)) = updated_fp {
-                reg.by_fingerprint.remove(&old_fp);
-                reg.by_fingerprint.insert(new_fp, slot_id);
-                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -1466,7 +1372,7 @@ impl VirtualFileSpaceBackend {
         let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
         {
             let mut reg = self.registry.write().unwrap();
-            let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+            if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                 if end_off > entry.persisted_size {
                     entry.persisted_size = end_off;
                 }
@@ -1474,22 +1380,10 @@ impl VirtualFileSpaceBackend {
                     .filter(|_| entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none())
                 {
                     if entry.last_write_time != mt {
-                        let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                         entry.last_write_time = mt;
-                        Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                    } else {
-                        None
+                        self.dirty_table.store(true, Ordering::Relaxed);
                     }
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-            if let Some((old_fp, new_fp)) = updated_fp {
-                reg.by_fingerprint.remove(&old_fp);
-                reg.by_fingerprint.insert(new_fp, slot_id);
-                self.dirty_table.store(true, Ordering::Relaxed);
             }
         }
         if full {
@@ -1656,23 +1550,13 @@ impl BlockBackend for VirtualFileSpaceBackend {
             if !refreshed.is_empty() {
                 let mut reg = self.registry.write().unwrap();
                 for (slot_id, mt) in refreshed {
-                    let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                    if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                         if entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()
                             && entry.last_write_time != mt
                         {
-                            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                             entry.last_write_time = mt;
-                            Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                        } else {
-                            None
+                            self.dirty_table.store(true, Ordering::Relaxed);
                         }
-                    } else {
-                        None
-                    };
-                    if let Some((old_fp, new_fp)) = updated_fp {
-                        reg.by_fingerprint.remove(&old_fp);
-                        reg.by_fingerprint.insert(new_fp, slot_id);
-                        self.dirty_table.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -1713,23 +1597,13 @@ impl BlockBackend for VirtualFileSpaceBackend {
             if !refreshed.is_empty() {
                 let mut reg = self.registry.write().unwrap();
                 for (slot_id, mt) in refreshed {
-                    let updated_fp = if let Some(entry) = reg.by_id.get_mut(&slot_id) {
+                    if let Some(entry) = reg.by_id.get_mut(&slot_id) {
                         if entry.pending_basic.as_ref().and_then(|b| b.wtime).is_none()
                             && entry.last_write_time != mt
                         {
-                            let old_fp = (entry.rel_key.clone(), entry.file_size, entry.last_write_time);
                             entry.last_write_time = mt;
-                            Some((old_fp, (entry.rel_key.clone(), entry.file_size, mt)))
-                        } else {
-                            None
+                            self.dirty_table.store(true, Ordering::Relaxed);
                         }
-                    } else {
-                        None
-                    };
-                    if let Some((old_fp, new_fp)) = updated_fp {
-                        reg.by_fingerprint.remove(&old_fp);
-                        reg.by_fingerprint.insert(new_fp, slot_id);
-                        self.dirty_table.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -1751,6 +1625,59 @@ impl Drop for VirtualFileSpaceBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run in isolation with TC_SLOT_FIXTURE pointing to an existing binary index.
+    // Only the temporary copy is opened by the backend.
+    #[test]
+    #[ignore]
+    fn measure_slot_table_memory() {
+        let dir = std::env::temp_dir().join(format!("tc-index-profile-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("slots.bin");
+        fs::copy(std::env::var_os("TC_SLOT_FIXTURE").unwrap(), &path).unwrap();
+        let vfs = VirtualFileSpaceBackend::new(dir.clone(), path.clone());
+        assert!(vfs.has_verified_slot_table());
+        let count = vfs.registry.read().unwrap().by_id.len();
+        println!("loaded {count} entries");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        vfs.write_slot_table().unwrap();
+        drop(vfs);
+        assert_eq!(VirtualFileSpaceBackend::load_binary_slots(&path).unwrap().slots.len(), count);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_key_tracks_changes_and_pending_metadata_across_restart() {
+        let dir = std::env::temp_dir().join(format!("tc-key-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let table = dir.join("slots.bin");
+        let path = dir.join("游戏.bin");
+        let key = "游戏.bin";
+        let vfs = VirtualFileSpaceBackend::new(dir.clone(), table.clone());
+        let id = vfs.resolve_slot(key, &path, 80, 123);
+        vfs.grow_slot_size(id, 120);
+        assert_eq!(vfs.resolve_slot(key, &path, 120, 123), id);
+        vfs.rollback_grown_slot_size(id, 80, 120);
+        vfs.mark_deferred_truncate(id, 60);
+        vfs.record_pending_basic_info(id, Some(32), Some(1), Some(2), Some(456));
+        vfs.save_slot_table().unwrap();
+        drop(vfs);
+        let restored = VirtualFileSpaceBackend::new(dir.clone(), table.clone());
+        assert_eq!(restored.resolve_slot(key, &path, 60, 456), id);
+        {
+            let reg = restored.registry.read().unwrap();
+            let entry = &reg.by_id[&id];
+            assert!(Arc::ptr_eq(&entry.rel_key, reg.by_rel_key.get_key_value(key).unwrap().0));
+            assert_eq!(entry.pending_truncate, Some(60));
+            let basic = entry.pending_basic.as_ref().unwrap();
+            assert_eq!((basic.attrs, basic.ctime, basic.atime, basic.wtime),
+                (Some(32), Some(1), Some(2), Some(456)));
+        }
+        drop(restored);
+        fs::remove_file(table).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn directory_rename_and_file_flush_leave_unrelated_metadata_alone() {
@@ -1776,6 +1703,7 @@ mod tests {
             block_size: BlockSize::Kb4, strategy: CacheStrategy::ReadWrite,
             l1_size_mb: 1, l1_read_ratio_percent: Some(100),
             l2_enabled: false, l2_storage_path: None, l2_size_mb: 0, l2_auto_size: false,
+            adaptive_write_pacing: true,
             l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant, l2_trim_enabled: true,
             defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
@@ -1834,6 +1762,7 @@ mod tests {
             l1_size_mb: 0, l1_read_ratio_percent: None,
             l2_enabled: true, l2_storage_path: Some(dir.join("test.tcl2")), l2_size_mb: 4, l2_auto_size: false,
             l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig { enabled: true, latency_secs: 120, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
@@ -1879,6 +1808,7 @@ mod tests {
             l1_size_mb: 1, l1_read_ratio_percent: Some(100),
             l2_enabled: true, l2_storage_path: Some(dir.join("shared.tcl2")), l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: Some(100), l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true, defer_write: DeferWriteConfig { enabled: false, ..DeferWriteConfig::default() },
             prefetch: PrefetchConfig::default(),
         };
@@ -2034,6 +1964,7 @@ mod tests {
             l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -2142,6 +2073,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -2246,6 +2178,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -2332,6 +2265,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: false,

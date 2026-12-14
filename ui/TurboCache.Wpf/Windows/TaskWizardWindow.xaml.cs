@@ -18,9 +18,11 @@ namespace TurboCache.Wpf.Windows
         private readonly CacheTaskConfig _editing;
         private readonly bool _initialized;
         private bool _syncingRatio;
+        private string[] _bindingKeys = Array.Empty<string>();
+        private string[] _displayLetters = Array.Empty<string>();
         public CacheTaskConfig ResultConfig { get; private set; }
 
-        public TaskWizardWindow(ApiClient api, SystemInfo sysInfo, List<L2StorageVolume> l2Volumes, CacheTaskConfig editing, bool allowEditVolumes = true)
+        public TaskWizardWindow(ApiClient api, SystemInfo sysInfo, List<L2StorageVolume> l2Volumes, CacheTaskConfig editing, bool allowEditVolumes = true, IList<string> mountedDrives = null)
         {
             InitializeComponent();
             _api = api;
@@ -82,6 +84,7 @@ namespace TurboCache.Wpf.Windows
                 ApplyL2RatioUi(_editing.l2_read_ratio_percent);
                 SelectByTag(CmbGather, _editing.l2_gather_interval);
                 ChkL2Trim.IsChecked = _editing.l2_trim_enabled;
+                ChkWritePacing.IsChecked = _editing.adaptive_write_pacing;
                 if (_editing.defer_write != null)
                 {
                     ChkDeferEnabled.IsChecked = _editing.defer_write.enabled;
@@ -120,9 +123,9 @@ namespace TurboCache.Wpf.Windows
                     if (target.Value is Dictionary<string, object> fields)
                     {
                         if (fields.TryGetValue("volume_letter", out var letter))
-                            SelectVolumes(new[] { letter });
+                            SelectVolumes(new[] { letter }, mountedDrives);
                         if (fields.TryGetValue("volume_letters", out var letters) && letters is IEnumerable values)
-                            SelectVolumes(values);
+                            SelectVolumes(values, mountedDrives);
                         if (fields.TryGetValue("path", out var image))
                             TxtTargetPath.Text = image?.ToString();
                         if (fields.TryGetValue("source_dir", out var folder))
@@ -759,6 +762,7 @@ namespace TurboCache.Wpf.Windows
         private void UpdateTargetUiByMode()
         {
             var btype = (CmbBackendType.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "WindowsVolume";
+            PanelWritePacing.Visibility = btype == "WindowsVolume" ? Visibility.Visible : Visibility.Collapsed;
             if (btype == "WindowsVolume")
             {
                 LblTarget.Text = "硬盘分区（可多选）";
@@ -818,17 +822,45 @@ namespace TurboCache.Wpf.Windows
             if (_initialized) UpdateCacheOptions();
         }
 
-        private void SelectVolumes(IEnumerable letters)
+        // 后台按配置顺序返回已验证的接管盘符。旧盘符是持久化设备绑定的键。
+        internal static string[] DisplayLetters(string[] keys, IList<string> mounted)
         {
-            var selected = new HashSet<string>(letters.Cast<object>().Select(value => value?.ToString()), StringComparer.OrdinalIgnoreCase);
+            if (mounted == null || mounted.Count != keys.Length ||
+                mounted.Any(s => string.IsNullOrWhiteSpace(s)) ||
+                mounted.Distinct(StringComparer.OrdinalIgnoreCase).Count() != keys.Length)
+                return keys;
+            return mounted.ToArray();
+        }
+
+        internal static string[] BindingLetters(string[] keys, string[] displayed, string[] selected)
+        {
+            var comparer = StringComparer.OrdinalIgnoreCase;
+            if (!displayed.All(letter => selected.Contains(letter, comparer))) return null;
+            var additions = selected.Except(displayed, comparer).ToArray();
+            if (additions.Intersect(keys, comparer).Any()) return null;
+            return keys.Concat(additions).ToArray();
+        }
+
+        private void SelectVolumes(IEnumerable letters, IList<string> mounted)
+        {
+            _bindingKeys = letters.Cast<object>().Select(value => value.ToString()).ToArray();
+            _displayLetters = DisplayLetters(_bindingKeys, mounted);
+            var selected = new HashSet<string>(_displayLetters, StringComparer.OrdinalIgnoreCase);
             CmbVolumePicker.SelectedItems.Clear();
             foreach (var item in CmbVolumePicker.Items.OfType<ListBoxItem>())
             {
                 item.IsSelected = selected.Contains(item.Tag?.ToString());
                 selected.Remove(item.Tag?.ToString());
+                if (!item.IsSelected && _bindingKeys.Contains(item.Tag?.ToString(), StringComparer.OrdinalIgnoreCase))
+                {
+                    item.IsEnabled = false;
+                    item.ToolTip = "此盘符仍用于识别原任务，其他硬盘请另建任务。";
+                }
             }
             foreach (var letter in selected)
                 CmbVolumePicker.Items.Add(new ListBoxItem { Content = letter, Tag = letter, IsSelected = true });
+            if (CmbVolumePicker.SelectedItem != null)
+                CmbVolumePicker.ScrollIntoView(CmbVolumePicker.SelectedItem);
         }
 
         private void BtnBrowseTarget_Click(object sender, RoutedEventArgs e)
@@ -989,6 +1021,12 @@ namespace TurboCache.Wpf.Windows
                     var letters = CmbVolumePicker.SelectedItems.OfType<ListBoxItem>()
                         .Where(item => item.IsEnabled)
                         .Select(item => item.Tag.ToString()).ToArray();
+                    letters = BindingLetters(_bindingKeys, _displayLetters, letters);
+                    if (letters == null)
+                    {
+                        MessageBox.Show("请保留原任务的所有分区。更换硬盘请另建缓存任务。", "无法更换绑定分区", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
                     if (letters.Length == 0)
                     {
                         MessageBox.Show("请选择一个非系统盘的本地硬盘分区（如机械硬盘数据/游戏盘）。", "无法接管该分区", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1037,6 +1075,7 @@ namespace TurboCache.Wpf.Windows
                 l2_read_ratio_percent = l2ReadRatio,
                 l2_gather_interval = (CmbGather.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Fast",
                 l2_trim_enabled = ChkL2Trim.IsChecked == true,
+                adaptive_write_pacing = ChkWritePacing.IsChecked == true,
                 defer_write = new DeferWriteConfig
                 {
                     enabled = !IsVolumeGroup && ChkDeferEnabled.IsEnabled && ChkDeferEnabled.IsChecked == true,

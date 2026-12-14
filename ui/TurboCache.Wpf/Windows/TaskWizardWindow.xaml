@@ -252,6 +252,24 @@
                     </StackPanel>
                 </Border>
 
+                <Border x:Name="PanelWritePacing" Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+                    <StackPanel>
+                        <CheckBox x:Name="ChkWritePacing" Content="自适应写入调度（直写时优先读取）" IsChecked="True" FontWeight="SemiBold">
+                            <CheckBox.Style>
+                                <Style TargetType="CheckBox">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ElementName=ChkDeferEnabled, Path=IsChecked}" Value="True">
+                                            <Setter Property="IsEnabled" Value="False"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </CheckBox.Style>
+                        </CheckBox>
+                        <TextBlock Margin="20,4,0,0" Foreground="#5A6B82" TextWrapping="Wrap"
+                                   Text="原盘读取连续变慢时，让其他文件的大块写入短暂等待。下载速度可能降低。启用延迟写入时不生效。"/>
+                    </StackPanel>
+                </Border>
+
                 <!-- 延迟写入（Defer-Write）设置 -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
                     <StackPanel>

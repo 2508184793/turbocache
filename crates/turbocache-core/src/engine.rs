@@ -82,6 +82,8 @@ pub struct ReadBreakdown {
     pub l1_bytes: u64,
     pub l2_bytes: u64,
     pub gather_bytes: u64,
+    /// Slowest individual source fetch, excluding cache hits and L2 admission.
+    pub max_origin_latency: std::time::Duration,
 }
 
 struct L2ReadPinGuard<'a> {
@@ -298,6 +300,8 @@ pub struct CacheEngine {
     // 干净直写共享源盘访问权，刷脏、同步元数据和回退写需要独占。
     source_write: Arc<RwLock<()>>,
     metrics: Arc<CacheMetrics>,
+    // Commit the denominator and all hit tiers together, even for reads spanning ticks.
+    interval_reads: Mutex<(u64, u64, u64, u64)>,
     paused: Arc<AtomicBool>,
     io_frozen: Arc<AtomicBool>,
     system_idle: Arc<AtomicBool>,
@@ -342,6 +346,7 @@ impl CacheEngine {
             block_write_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             source_write: Arc::new(RwLock::new(())),
             metrics: Arc::new(CacheMetrics::default()),
+            interval_reads: Mutex::default(),
             paused: Arc::new(AtomicBool::new(false)),
             io_frozen: Arc::new(AtomicBool::new(false)),
             system_idle: Arc::new(AtomicBool::new(true)),
@@ -376,6 +381,14 @@ impl CacheEngine {
 
     pub fn config(&self) -> CacheTaskConfig {
         self.inner.lock().unwrap().config.clone()
+    }
+
+    pub fn should_pace_direct_writes(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.config.adaptive_write_pacing && !self.paused.load(Ordering::Acquire)
+            && (matches!(g.config.strategy, CacheStrategy::ReadOnly)
+                || !g.config.defer_write.enabled
+                || !(g.config.l1_write_capable() || g.config.l2_write_capable()))
     }
 
     pub fn is_defer_write_enabled(&self) -> bool {
@@ -674,6 +687,21 @@ impl CacheEngine {
     pub fn read_with_breakdown(&self, offset: u64, buf: &mut [u8]) -> io::Result<ReadBreakdown> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
+        let breakdown = self.read_inner(offset, buf)?;
+        let mut counters = self.interval_reads.lock().unwrap();
+        counters.0 += buf.len() as u64;
+        counters.1 += breakdown.l1_bytes;
+        counters.2 += breakdown.l2_bytes;
+        counters.3 += breakdown.gather_bytes;
+        Ok(breakdown)
+    }
+
+    /// Bytes completed since the last sample: total, L1, L2 and gather queue.
+    pub fn take_interval_reads(&self) -> (u64, u64, u64, u64) {
+        std::mem::take(&mut *self.interval_reads.lock().unwrap())
+    }
+
+    fn read_inner(&self, offset: u64, buf: &mut [u8]) -> io::Result<ReadBreakdown> {
         let mut breakdown = ReadBreakdown::default();
         if buf.is_empty() {
             return Ok(breakdown);
@@ -918,6 +946,7 @@ impl CacheEngine {
                     let copy_len = (batch_len - in_block_off).min(buf.len() - pos);
                     let origin_offset = block_id * block_size as u64;
                     let target = &mut buf[pos..pos + copy_len];
+                    let started = Instant::now();
                     let full_blocks: &[u8] = if copy_len == batch_len {
                         self.backend.read_at(origin_offset, target)?;
                         target
@@ -927,6 +956,7 @@ impl CacheEngine {
                         target.copy_from_slice(&cold_scratch[in_block_off..in_block_off + copy_len]);
                         &cold_scratch
                     };
+                    breakdown.max_origin_latency = breakdown.max_origin_latency.max(started.elapsed());
                     self.metrics.origin_read_bytes.fetch_add(batch_len as u64, Ordering::Relaxed);
 
                     if allow_read_cache
@@ -1789,6 +1819,7 @@ impl CacheEngine {
     pub fn reset_metrics(&self) {
         let mut g = self.inner.lock().unwrap();
         self.metrics.reset();
+        self.take_interval_reads();
         if let Some(l2) = &mut g.l2 {
             l2.reset_gather_metrics();
         }
@@ -2721,6 +2752,7 @@ mod tests {
             l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -2805,6 +2837,7 @@ mod tests {
             l2_size_mb: 4, l2_auto_size: false,
             l2_read_ratio_percent: Some(50),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3025,6 +3058,7 @@ mod tests {
             l2_size_mb: 0, l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3101,6 +3135,7 @@ mod tests {
             l2_size_mb: 0, l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig {
@@ -3166,6 +3201,7 @@ mod tests {
             l2_size_mb: 1, l2_auto_size: false,
             l2_read_ratio_percent: None, // 自动动态共享！
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3278,6 +3314,7 @@ mod tests {
             l2_size_mb: 1, l2_auto_size: false, // 256 槽位 < 384 块，必然高频淘汰复用
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3425,6 +3462,7 @@ mod tests {
             l2_size_mb: 1, l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(), // Write-Through
             prefetch: PrefetchConfig {
@@ -3516,6 +3554,7 @@ mod tests {
             l2_size_mb: 2, l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3568,6 +3607,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Slow,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
@@ -3788,6 +3828,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig {
@@ -3905,6 +3946,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -3987,6 +4029,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4061,6 +4104,7 @@ mod tests {
                 l2_auto_size: false,
                 l2_read_ratio_percent: None,
                 l2_gather_interval: GatherInterval::Instant,
+                adaptive_write_pacing: true,
                 l2_trim_enabled: true,
                 defer_write: DeferWriteConfig {
                     enabled: true,
@@ -4163,6 +4207,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4263,6 +4308,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4376,6 +4422,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: Some(99),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4479,6 +4526,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4561,6 +4609,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: None,
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: false,
             defer_write: DeferWriteConfig {
                 enabled: true,
@@ -4630,6 +4679,7 @@ mod tests {
             l2_auto_size: false,
             l2_read_ratio_percent: Some(100),
             l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true,
             l2_trim_enabled: true,
             defer_write: DeferWriteConfig {
                 enabled: false,

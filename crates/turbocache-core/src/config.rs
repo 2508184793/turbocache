@@ -235,8 +235,16 @@ pub struct CacheTaskConfig {
     pub l2_gather_interval: GatherInterval,
     pub l2_trim_enabled: bool,
 
+    /// 本地卷直写与慢速读取争用时允许大块写入短暂让路。
+    #[serde(default = "default_adaptive_write_pacing")]
+    pub adaptive_write_pacing: bool,
+
     pub defer_write: DeferWriteConfig,
     pub prefetch: PrefetchConfig,
+}
+
+fn default_adaptive_write_pacing() -> bool {
+    true
 }
 
 impl CacheTaskConfig {

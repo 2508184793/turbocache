@@ -131,6 +131,7 @@ pub fn run_comparison_benchmark(req: BenchmarkRequest) -> Result<BenchmarkReport
         l2_size_mb: (data_size_mb * 2).max(32), l2_auto_size: false,
         l2_read_ratio_percent: Some(100),
         l2_gather_interval: GatherInterval::Instant,
+        adaptive_write_pacing: true,
         l2_trim_enabled: true,
         defer_write: DeferWriteConfig {
             enabled: true,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 
 namespace TurboCache.Wpf.Models
 {
@@ -82,6 +83,7 @@ namespace TurboCache.Wpf.Models
         public bool l2_auto_size { get; set; }
         public int? l2_read_ratio_percent { get; set; } = null;
         public string l2_gather_interval { get; set; } = "Fast";
+        public bool adaptive_write_pacing { get; set; } = true;
         public bool l2_trim_enabled { get; set; } = true;
         public DeferWriteConfig defer_write { get; set; } = new DeferWriteConfig();
         public PrefetchConfig prefetch { get; set; } = new PrefetchConfig();
@@ -137,6 +139,30 @@ namespace TurboCache.Wpf.Models
 
     public class ThroughputSample
     {
+        public long read_bytes { get; set; }
+        public long l1_bytes { get; set; }
+        public long l2_bytes { get; set; }
+        public long gather_bytes { get; set; }
+
+        // Samples represent completed intervals. Exclude the one ending at the left edge.
+        internal static ThroughputSample WindowTotals(List<ThroughputSample> samples, int seconds)
+        {
+            var sum = new ThroughputSample();
+            if (samples == null || samples.Count == 0) return sum;
+            long cutoff = samples[samples.Count - 1].timestamp_sec - seconds;
+            for (int i = samples.Count - 1; i >= 0 && samples[i].timestamp_sec > cutoff; i--)
+            {
+                var s = samples[i];
+                sum.read_bytes += s.read_bytes;
+                sum.l1_bytes += s.l1_bytes;
+                sum.l2_bytes += s.l2_bytes;
+                sum.gather_bytes += s.gather_bytes;
+            }
+            if (sum.read_bytes > 0)
+                sum.hit_rate_percent = 100.0 * (sum.l1_bytes + sum.l2_bytes + sum.gather_bytes) / sum.read_bytes;
+            return sum;
+        }
+
         public long timestamp_sec { get; set; }
         public double read_mb_s { get; set; }
         public double write_mb_s { get; set; }
@@ -372,8 +398,23 @@ namespace TurboCache.Wpf.Models
         public long elapsed_total_ms { get; set; }
     }
 
-    public class StatRow
+    public class StatRow : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler PropertyChanged;
+        internal void Update(StatRow next)
+        {
+            if (MetricValue != next.MetricValue)
+            {
+                MetricValue = next.MetricValue;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MetricValue)));
+            }
+            if (Description != next.Description)
+            {
+                Description = next.Description;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Description)));
+            }
+        }
+
         public string MetricName { get; set; }
         public string MetricValue { get; set; }
         public string Description { get; set; }
