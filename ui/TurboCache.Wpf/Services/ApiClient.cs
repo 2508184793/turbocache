@@ -388,7 +388,7 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Post, "/api/flush-all", new { sleep_only = sleepOnly }, client).ConfigureAwait(false);
         }
 
-        public async Task ShutdownServiceAsync()
+        public async Task ShutdownServiceAsync(bool requireReply = false)
         {
             try
             {
@@ -399,14 +399,14 @@ namespace TurboCache.Wpf.Services
                 // 服务端显式返回 HTTP 409 / 5xx 拒绝退出（如离线任务仍有脏数据）必须上抛，不能静默吞掉
                 throw;
             }
-            catch (HttpRequestException)
+            catch (HttpRequestException) when (!requireReply)
             {
                 // 服务可能已先退出关闭连接，视为已退出
             }
-            catch (IOException)
+            catch (IOException) when (!requireReply)
             {
             }
-            catch (TaskCanceledException)
+            catch (TaskCanceledException) when (!requireReply)
             {
             }
         }

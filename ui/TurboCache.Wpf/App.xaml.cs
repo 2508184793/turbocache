@@ -75,6 +75,15 @@ namespace TurboCache.Wpf
 
         protected override void OnStartup(StartupEventArgs e)
         {
+            if (e.Args.Length > 0 && e.Args[0] == "--apply-update")
+            {
+                StartupUri = null;
+                Services.GitHubUpdate.Apply(e.Args);
+                Shutdown();
+                return;
+            }
+            if (e.Args.Length == 2 && e.Args[0] == "--updated")
+                _ = Services.GitHubUpdate.CleanupAsync(e.Args[1]);
             StartMinimized = e.Args != null && Array.Exists(e.Args, a => a == "--minimized");
             bool createdNew = false;
             for (int attempt = 0; attempt < 25; attempt++)

@@ -252,9 +252,15 @@ namespace TurboCache.Wpf.Windows
             var itemExitWithoutFlush = new Forms.MenuItem("不刷盘退出…");
             itemExitWithoutFlush.Click += async (_, __) => await ExitApplicationWithoutSourceFlushAsync();
 
+            var itemUpdate = new Forms.MenuItem("检查更新…");
+            itemUpdate.Click += (_, __) => Dispatcher.InvokeAsync(() =>
+            {
+                RestoreFromTray();
+                CheckUpdate_Click(this, null);
+            });
             menu.MenuItems.AddRange(new[]
             {
-                itemOpen, itemFlush, _itemAutoStart, itemLogs, new Forms.MenuItem("-"),
+                itemOpen, itemFlush, _itemAutoStart, itemLogs, itemUpdate, new Forms.MenuItem("-"),
                 itemExit, itemExitWithoutFlush
             });
 
@@ -394,6 +400,93 @@ namespace TurboCache.Wpf.Windows
             if (_trayIcon == null || string.IsNullOrEmpty(text)) return;
             var value = text.Length <= 63 ? text : text.Substring(0, 63);
             if (_trayIcon.Text != value) _trayIcon.Text = value;
+        }
+
+        private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            if (!BtnUpdate.IsEnabled || _exiting || !IsEnabled) return;
+            BtnUpdate.IsEnabled = false;
+            BtnUpdate.Content = "检查中…";
+            try
+            {
+                using (var update = await GitHubUpdate.CheckAsync())
+                {
+                    if (_exiting) return;
+                    string versions = $"当前版本 v{GitHubUpdate.Current.ToString(3)} · GitHub 稳定版 v{update.Latest.ToString(3)}";
+                    if (update.Latest <= GitHubUpdate.Current)
+                    {
+                        MessageBox.Show(this, versions + "\n没有可用的新版本。", "检查更新");
+                        return;
+                    }
+                    if (MessageBox.Show(this, versions + "\n\n下载并验证新版？安装前会再次确认。", "发现新版本",
+                        MessageBoxButton.YesNo, MessageBoxImage.Information) != MessageBoxResult.Yes) return;
+                    BtnUpdate.Content = "下载中…";
+                    await update.DownloadAsync(new Progress<int>(p => BtnUpdate.Content = $"下载 {p}%"));
+                    if (_exiting) return;
+                    if (_actionBusy || _trayFlushing || _deviceActionTaskId != null || !IsEnabled)
+                        throw new InvalidOperationException("请等待当前操作完成并关闭其他对话框后重试。");
+                    if (!IsVisible) RestoreFromTray();
+                    if (MessageBox.Show(this, "新版已通过校验。请先关闭正在使用加速盘的游戏和文件。\n\n现在安全刷盘、卸载加速盘并重启 TurboCache？",
+                        "安装更新", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                    await InstallUpdateAsync(update);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_exiting && MessageBox.Show(this, ex.GetBaseException().Message + "\n\n打开 GitHub 发布页？", "未完成更新",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+                {
+                    try { System.Diagnostics.Process.Start(GitHubUpdate.Releases); }
+                    catch { MessageBox.Show(this, GitHubUpdate.Releases); }
+                }
+            }
+            finally
+            {
+                BtnUpdate.Content = "检查更新";
+                BtnUpdate.IsEnabled = true;
+            }
+        }
+
+        private async Task InstallUpdateAsync(GitHubUpdate update)
+        {
+            if (_exiting) return;
+            _exiting = true;
+            IsEnabled = false;
+            _timer.Stop();
+            _deviceDebounce.Stop();
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            try
+            {
+                BtnUpdate.Content = "正在刷盘…";
+                await _api.FlushAllAsync(sleepOnly: false);
+                if ((await _api.GetDirtySummaryAsync(throwOnError: true)).total_dirty_bytes != 0)
+                    throw new InvalidOperationException("仍有待写数据，已取消安装。");
+                BtnUpdate.Content = "等待引擎退出…";
+                await _api.ShutdownServiceAsync(requireReply: true);
+                for (int i = 0; ; i++)
+                {
+                    await Task.Delay(250);
+                    var processes = System.Diagnostics.Process.GetProcessesByName("turbocache-service");
+                    foreach (var process in processes) process.Dispose();
+                    if (processes.Length == 0 && !await _api.CheckHealthAsync()) break;
+                    if (i >= 239) throw new TimeoutException("引擎尚未退出，已取消安装。");
+                }
+                BtnUpdate.Content = "正在安装…";
+                try { await Task.Run(update.HandOff); }
+                catch
+                {
+                    await _api.EnsureServiceRunningAsync();
+                    throw;
+                }
+            }
+            catch
+            {
+                IsEnabled = true;
+                RestoreAfterExitFailure();
+                throw;
+            }
+            _forceExit = true;
+            CloseApplication();
         }
 
         private async Task ExitApplicationSafelyAsync()

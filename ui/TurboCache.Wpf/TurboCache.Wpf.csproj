@@ -63,6 +63,7 @@
     </Compile>
     <Compile Include="Models\ApiModels.cs" />
     <Compile Include="Services\ApiClient.cs" />
+    <Compile Include="Services\GitHubUpdate.cs" />
     <Compile Include="Services\AutoStartManager.cs" />
     <Compile Include="Services\ModernFolderPicker.cs" />
     <Compile Include="Controls\LiveChartControl.cs" />
