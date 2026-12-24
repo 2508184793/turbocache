@@ -2970,7 +2970,38 @@ impl AppState {
         })
     }
 
-    pub fn shutdown_all(&self) {
+    pub fn prepare_update(&self, deadline: std::time::Instant) -> Result<(), String> {
+        let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        let engines: Vec<_> = self.tasks.lock().unwrap().values()
+            .map(|task| Arc::clone(&task.engine)).collect();
+        let previously_frozen: Vec<_> = engines.iter().map(|e| e.freeze_io()).collect();
+        let result = self.flush_all_tasks(false).and_then(|_| {
+            if std::time::Instant::now() >= deadline {
+                return Err("更新刷盘超时，请稍后重试".into());
+            }
+            for engine in &engines {
+                let stats = engine.metrics_snapshot();
+                if stats.l1_dirty_blocks > 0 || stats.l2_dirty_blocks > 0 {
+                    return Err("仍有待写数据，已取消更新".into());
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            for (engine, frozen) in engines.iter().zip(previously_frozen) {
+                if !frozen {
+                    engine.thaw_io();
+                }
+            }
+            return Err(error);
+        }
+        self.shutting_down.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn shutdown_all(&self) -> bool {
+        let mut clean = true;
         let _change = self.config_change.lock().unwrap();
         self.shutting_down.store(true, Ordering::Release);
         let skip_source_flush = self.skip_source_flush_on_exit.load(Ordering::Acquire);
@@ -2985,6 +3016,7 @@ impl AppState {
             let save_local = if skip_source_flush {
                 true
             } else if let Err(error) = task.engine.shutdown() {
+                clean = false;
                 crate::log_util::log_info(&format!("[Shutdown] {id} 正常关闭失败，尝试保留本地 L2：{error}"));
                 true
             } else {
@@ -2992,18 +3024,21 @@ impl AppState {
             };
             if save_local {
                 if let Err(error) = task.engine.shutdown_without_source_flush() {
+                    clean = false;
                     crate::log_util::log_info(&format!("[Shutdown] {id} 保存本地 L2 失败：{error}"));
                 }
             }
             #[cfg(windows)]
             for guard in &mut task.volume_takeovers {
                 if let Err(err) = guard.restore_now() {
+                    clean = false;
                     eprintln!("[TurboCache] 退出时还原原盘符警告: {err}");
                 }
             }
         }
         drop(g);
         self.save_to_disk();
+        clean
     }
 
     pub fn prepare_exit_without_source_flush(&self) -> Result<(), String> {
@@ -4590,7 +4625,11 @@ mod tests {
         assert!(engine.metrics_snapshot().l1_dirty_blocks > 0);
         let err = state.prepare_exit_without_source_flush().unwrap_err();
         assert!(err.contains("L1"), "unexpected error: {err}");
-        // 解冻后仍可正常读写和刷盘
+        // A timed-out update must resume I/O and leave the service running.
+        assert!(state.prepare_update(std::time::Instant::now()).is_err());
+        assert!(!engine.io_is_frozen());
+        assert!(state.ensure_not_shutting_down().is_ok());
+        assert_eq!(engine.metrics_snapshot().l1_dirty_blocks, 0);
         engine.write(4096, &[0xDD; 4096]).unwrap();
         engine.flush_all().unwrap();
         assert_eq!(engine.metrics_snapshot().l1_dirty_blocks, 0);

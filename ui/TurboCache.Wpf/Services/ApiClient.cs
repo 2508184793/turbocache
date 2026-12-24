@@ -84,23 +84,29 @@ namespace TurboCache.Wpf.Services
             return health.ok;
         }
 
-        private async Task<(bool ok, string version)> GetHealthVersionAsync()
+        private async Task<(bool ok, string version, int pid)> GetHealthVersionAsync()
         {
             try
             {
                 using (var resp = await _http.GetAsync($"{BaseUrl}/api/health").ConfigureAwait(false))
                 {
-                    if (!resp.IsSuccessStatusCode) return (false, null);
+                    if (!resp.IsSuccessStatusCode) return (false, null, 0);
                     var raw = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     var dict = _json.Deserialize<Dictionary<string, object>>(raw);
                     string ver = dict != null && dict.TryGetValue("version", out var v) ? v?.ToString() : null;
-                    return (true, ver);
+                    int pid = dict != null && dict.TryGetValue("process_id", out var id) ? Convert.ToInt32(id) : 0;
+                    return (true, ver, pid);
                 }
             }
             catch
             {
-                return (false, null);
+                return (false, null, 0);
             }
+        }
+
+        public async Task<bool> HasMatchingEngineAsync()
+        {
+            return (await GetHealthVersionAsync().ConfigureAwait(false)).version == CurrentAppVersion();
         }
 
         private static string CurrentAppVersion()
@@ -127,20 +133,14 @@ namespace TurboCache.Wpf.Services
         /// <summary>
         /// 若后台 Rust 引擎服务未运行，优先从内嵌资源自动释放并静默启动 turbocache-service.exe（支持单文件双击运行）
         /// </summary>
-        public async Task<bool> EnsureServiceRunningAsync()
+        public async Task<bool> EnsureServiceRunningAsync(bool updating = false)
         {
             var health = await GetHealthVersionAsync().ConfigureAwait(false);
             if (health.ok)
             {
-                bool needRestart = false;
-                var expectedVer = CurrentAppVersion();
-                if (!string.IsNullOrWhiteSpace(expectedVer)
-                    && !string.IsNullOrWhiteSpace(health.version)
-                    && !string.Equals(expectedVer, health.version, StringComparison.OrdinalIgnoreCase))
-                {
-                    needRestart = true;
-                }
-                else if (IsCurrentProcessAdmin())
+                bool versionMatches = health.version == CurrentAppVersion();
+                bool needRestart = !versionMatches;
+                if (versionMatches && IsCurrentProcessAdmin())
                 {
                     try
                     {
@@ -170,14 +170,11 @@ namespace TurboCache.Wpf.Services
                         await Task.Delay(150).ConfigureAwait(false);
                         if (!await CheckHealthAsync().ConfigureAwait(false)) break;
                     }
-                    if (await CheckHealthAsync().ConfigureAwait(false))
-                    {
-                        return true;
-                    }
+                    if (await CheckHealthAsync().ConfigureAwait(false)) return versionMatches;
                 }
                 catch
                 {
-                    return true;
+                    return versionMatches;
                 }
             }
 
@@ -187,47 +184,32 @@ namespace TurboCache.Wpf.Services
                 "TurboCache", "bin");
             var extractedExe = Path.Combine(extractDir, "turbocache-service.exe");
 
-            // 1. 尝试从单文件 EXE 内嵌资源释放最新引擎
-            try
+            string[] candidates;
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("turbocache-service.exe"))
             {
-                var asm = Assembly.GetExecutingAssembly();
-                using (var stream = asm.GetManifestResourceStream("turbocache-service.exe"))
+                if (stream != null)
                 {
-                    if (stream != null)
+                    try
                     {
                         Directory.CreateDirectory(extractDir);
-                        bool needWrite = !File.Exists(extractedExe) || new FileInfo(extractedExe).Length != stream.Length;
-                        if (!needWrite)
-                        {
-                            using (var sha = SHA256.Create())
-                            using (var cached = File.OpenRead(extractedExe))
-                            {
-                                needWrite = !sha.ComputeHash(cached).SequenceEqual(sha.ComputeHash(stream));
-                                stream.Position = 0;
-                            }
-                        }
-                        if (needWrite)
-                        {
-                            using (var fs = File.Create(extractedExe))
-                            {
-                                stream.CopyTo(fs);
-                            }
-                        }
+                        ExtractEngine(stream, extractedExe);
                     }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        return false;
+                    }
+                    candidates = new[] { extractedExe };
+                }
+                else
+                {
+                    candidates = new[]
+                    {
+                        Path.Combine(exeDir, "turbocache-service.exe"),
+                        Path.GetFullPath(Path.Combine(exeDir, @"..\..\..\..\target\release\turbocache-service.exe")),
+                        Path.GetFullPath(Path.Combine(exeDir, @"..\..\..\..\target\debug\turbocache-service.exe")),
+                    };
                 }
             }
-            catch
-            {
-                // 如果文件正被占用或释放失败，继续尝试候选路径
-            }
-
-            var candidates = new[]
-            {
-                extractedExe,
-                Path.Combine(exeDir, "turbocache-service.exe"),
-                Path.GetFullPath(Path.Combine(exeDir, @"..\..\..\..\target\release\turbocache-service.exe")),
-                Path.GetFullPath(Path.Combine(exeDir, @"..\..\..\..\target\debug\turbocache-service.exe")),
-            };
 
             foreach (var path in candidates)
             {
@@ -244,15 +226,17 @@ namespace TurboCache.Wpf.Services
                         }))
                         {
                             // 若进程仍在运行（如正在恢复大型 L2 索引），等待其完成就绪，避免重复拉起多个服务实例
-                            for (int i = 0; i < 60; i++)
+                            int attempts = updating ? 400 : 60;
+                            for (int i = 0; i < attempts; i++)
                             {
                                 await Task.Delay(150).ConfigureAwait(false);
-                                if (await CheckHealthAsync().ConfigureAwait(false)) return true;
+                                var started = await GetHealthVersionAsync().ConfigureAwait(false);
+                                if (started.ok) return started.version == CurrentAppVersion();
                                 if (proc != null && proc.HasExited) break;
                             }
                             if (proc != null && !proc.HasExited)
                             {
-                                return await CheckHealthAsync().ConfigureAwait(false);
+                                return (await GetHealthVersionAsync().ConfigureAwait(false)).version == CurrentAppVersion();
                             }
                         }
                     }
@@ -263,6 +247,56 @@ namespace TurboCache.Wpf.Services
                 }
             }
             return false;
+        }
+
+        private static void ExtractEngine(Stream stream, string path)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] expected = sha.ComputeHash(stream);
+                if (File.Exists(path))
+                {
+                    using (var current = File.OpenRead(path))
+                        if (expected.SequenceEqual(sha.ComputeHash(current))) return;
+                }
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    stream.Position = 0;
+                    using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        stream.CopyTo(file);
+                        file.Flush(true);
+                        file.Position = 0;
+                        if (!expected.SequenceEqual(sha.ComputeHash(file)))
+                            throw new IOException("内嵌引擎校验失败。");
+                    }
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+        }
+
+        public async Task StopForUpdateAsync()
+        {
+            var health = await GetHealthVersionAsync().ConfigureAwait(false);
+            if (health.version != CurrentAppVersion() || health.pid <= 0)
+                throw new InvalidOperationException("无法确认运行中的引擎版本，请重启软件后再更新。");
+            using (var process = Process.GetProcessById(health.pid))
+            {
+                // Keep the original process handle even if Windows reuses its PID.
+                _ = process.Handle;
+                string response = await SendJsonAsync(HttpMethod.Post, "/api/shutdown-for-update", null, _longHttp)
+                    .ConfigureAwait(false);
+                var reply = _json.Deserialize<Dictionary<string, object>>(response);
+                if (reply == null || !reply.TryGetValue("process_id", out var id) || Convert.ToInt32(id) != health.pid)
+                    throw new IOException("引擎退出确认无效，已取消安装。");
+                if (!await Task.Run(() => process.WaitForExit(60000)).ConfigureAwait(false))
+                    throw new TimeoutException("引擎仍在关闭，已取消安装。");
+                if (process.ExitCode != 0)
+                    throw new IOException("引擎关闭异常，已取消安装。请查看服务日志并重新启动。");
+            }
         }
 
         public async Task<SystemInfo> GetSystemInfoAsync()
@@ -388,7 +422,7 @@ namespace TurboCache.Wpf.Services
             await SendJsonAsync(HttpMethod.Post, "/api/flush-all", new { sleep_only = sleepOnly }, client).ConfigureAwait(false);
         }
 
-        public async Task ShutdownServiceAsync(bool requireReply = false)
+        public async Task ShutdownServiceAsync()
         {
             try
             {
@@ -399,14 +433,14 @@ namespace TurboCache.Wpf.Services
                 // 服务端显式返回 HTTP 409 / 5xx 拒绝退出（如离线任务仍有脏数据）必须上抛，不能静默吞掉
                 throw;
             }
-            catch (HttpRequestException) when (!requireReply)
+            catch (HttpRequestException)
             {
                 // 服务可能已先退出关闭连接，视为已退出
             }
-            catch (IOException) when (!requireReply)
+            catch (IOException)
             {
             }
-            catch (TaskCanceledException) when (!requireReply)
+            catch (TaskCanceledException)
             {
             }
         }

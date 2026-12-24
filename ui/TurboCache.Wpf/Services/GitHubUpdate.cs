@@ -47,7 +47,7 @@ namespace TurboCache.Wpf.Services
 
         internal static async Task<GitHubUpdate> CheckAsync()
         {
-            string json = await Http.GetStringAsync("https://api.github.com/repos/" + Repo + "/releases/latest").ConfigureAwait(false);
+            string json = await Http.GetStringAsync("https://api.github.com/repos/" + Repo + "/releases/latest?check=" + Guid.NewGuid().ToString("N")).ConfigureAwait(false);
             return Parse(json);
         }
 
@@ -155,7 +155,21 @@ namespace TurboCache.Wpf.Services
                     {
                         if (!Digest(target).Equals(args[3], StringComparison.OrdinalIgnoreCase))
                             throw new IOException("替换后校验失败，已取消启动。");
-                        Process.Start(new ProcessStartInfo(target, "--updated " + args[2]) { UseShellExecute = false }).Dispose();
+                        using (var started = new EventWaitHandle(false, EventResetMode.ManualReset, StartupEvent(args[2])))
+                        using (var child = Process.Start(new ProcessStartInfo(target, "--updated " + args[2]) { UseShellExecute = false }))
+                        {
+                            var elapsed = Stopwatch.StartNew();
+                            while (!started.WaitOne(250))
+                            {
+                                if (child.HasExited)
+                                    throw new IOException("新版启动失败，已恢复旧版。");
+                                if (elapsed.Elapsed >= TimeSpan.FromMinutes(3))
+                                {
+                                    MessageBox.Show("新版仍在运行，启动确认超时。旧版保留在 " + backup, "TurboCache 更新");
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
                 catch
@@ -167,6 +181,15 @@ namespace TurboCache.Wpf.Services
                 Delete(backup);
             }
             catch (Exception ex) { MessageBox.Show(ex.Message, "TurboCache 更新失败"); }
+        }
+
+        private static string StartupEvent(string token) => @"Local\TurboCache_Started_" + token;
+
+        internal static EventWaitHandle OpenStartupEvent(string token)
+        {
+            if (!Guid.TryParseExact(token, "N", out _)) return null;
+            try { return EventWaitHandle.OpenExisting(StartupEvent(token)); }
+            catch (WaitHandleCannotBeOpenedException) { return null; } // v1.0.6 updater
         }
 
         internal static async Task CleanupAsync(string token)

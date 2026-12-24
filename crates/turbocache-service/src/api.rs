@@ -463,6 +463,16 @@ fn route(
             Err(error) => (409, json!({ "error": error })),
         };
     }
+    if method == "POST" && path == "/api/shutdown-for-update" {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+        return match state.prepare_update(deadline) {
+            Ok(()) => {
+                *trigger_shutdown = true;
+                (200, json!({ "process_id": std::process::id() }))
+            }
+            Err(error) => (409, json!({ "error": error })),
+        };
+    }
     if method == "POST" && path == "/api/shutdown" {
         let ending_session = serde_json::from_str::<serde_json::Value>(body).ok()
             .and_then(|v| v.get("ending_session").and_then(serde_json::Value::as_bool))
@@ -670,7 +680,7 @@ mod tests {
         let tok = Arc::clone(&token);
         let sf_bg = Arc::clone(&sf);
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (stream, _) = listener.accept().unwrap();
                 handle_connection(stream, Arc::clone(&st), Arc::clone(&sf_bg), Arc::clone(&tok));
             }
@@ -698,8 +708,14 @@ mod tests {
         );
         assert!(r4.starts_with("HTTP/1.1 200 OK"));
 
+        let reply = send_raw(addr, &format!(
+            "POST /api/shutdown-for-update HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TurboCache-Token: {token}\r\nContent-Length: 0\r\n\r\n"
+        ));
         server.join().unwrap();
-        state.shutdown_all();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        assert!(reply.contains(&std::process::id().to_string()));
+        assert!(sf.load(Ordering::Acquire));
+        assert!(state.shutdown_all());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

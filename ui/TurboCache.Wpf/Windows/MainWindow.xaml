@@ -270,7 +270,31 @@
             <DockPanel VerticalAlignment="Center" LastChildFill="True">
                 <Button x:Name="BtnUpdate" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate_Click"
                         Foreground="#91D5FF" Background="Transparent" BorderThickness="0" FontSize="11"
-                        Padding="6,1" Margin="6,0,0,0" Cursor="Hand" ToolTip="检查 GitHub 最新稳定版"/>
+                        Padding="8,2" Margin="8,0,0,0" Cursor="Hand" ToolTip="检查 GitHub 最新稳定版">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="UpdateSurface" CornerRadius="4" Background="{TemplateBinding Background}"
+                                    Padding="{TemplateBinding Padding}">
+                                <ContentPresenter x:Name="Caption" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  TextElement.Foreground="{TemplateBinding Foreground}"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="UpdateSurface" Property="Background" Value="#31547A"/>
+                                    <Setter TargetName="Caption" Property="TextElement.Foreground" Value="White"/>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="UpdateSurface" Property="Background" Value="#203F61"/>
+                                    <Setter TargetName="Caption" Property="TextElement.Foreground" Value="White"/>
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter TargetName="UpdateSurface" Property="Background" Value="Transparent"/>
+                                    <Setter TargetName="Caption" Property="TextElement.Foreground" Value="#B5C8DF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
                 <TextBlock x:Name="TxtVersionFooter" DockPanel.Dock="Right" Text="TurboCache v0.2.0 | 引擎 127.0.0.1:17890" Foreground="#9FB3CC" FontSize="11" VerticalAlignment="Center" Margin="12,0,0,0"/>
                 <TextBlock x:Name="TxtStatus" Text="正在连接 TurboCache 后台服务..." Foreground="#DCE5F2" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </DockPanel>

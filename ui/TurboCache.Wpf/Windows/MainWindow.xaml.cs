@@ -88,6 +88,7 @@ namespace TurboCache.Wpf.Windows
         private string _deviceActionMessage;
         private bool _refreshing;
         private bool ChartVisible => IsVisible && WindowState != WindowState.Minimized;
+        private bool _engineReady;
         private bool _exiting;
         private bool _actionBusy;
         private bool _trayFlushing;
@@ -458,18 +459,10 @@ namespace TurboCache.Wpf.Windows
             try
             {
                 BtnUpdate.Content = "正在刷盘…";
-                await _api.FlushAllAsync(sleepOnly: false);
-                if ((await _api.GetDirtySummaryAsync(throwOnError: true)).total_dirty_bytes != 0)
-                    throw new InvalidOperationException("仍有待写数据，已取消安装。");
-                BtnUpdate.Content = "等待引擎退出…";
-                await _api.ShutdownServiceAsync(requireReply: true);
-                for (int i = 0; ; i++)
+                try { await _api.StopForUpdateAsync(); }
+                catch (OperationCanceledException)
                 {
-                    await Task.Delay(250);
-                    var processes = System.Diagnostics.Process.GetProcessesByName("turbocache-service");
-                    foreach (var process in processes) process.Dispose();
-                    if (processes.Length == 0 && !await _api.CheckHealthAsync()) break;
-                    if (i >= 239) throw new TimeoutException("引擎尚未退出，已取消安装。");
+                    throw new TimeoutException("等待引擎刷盘超时，已取消安装。请检查原盘连接和待写数据。");
                 }
                 BtnUpdate.Content = "正在安装…";
                 try { await Task.Run(update.HandOff); }
@@ -726,10 +719,23 @@ namespace TurboCache.Wpf.Windows
             });
 
             TxtStatus.Text = "正在启动并连接 TurboCache Rust 核心服务...";
-            bool ok = await _api.EnsureServiceRunningAsync();
-            if (!ok)
+            try
             {
-                TxtStatus.Text = "未检测到后台服务，将在后台自动重试连接...";
+                _engineReady = await _api.EnsureServiceRunningAsync(updating: App.UpdateStartup != null);
+            }
+            catch (Exception) when (App.UpdateStartup != null)
+            {
+                _engineReady = false;
+            }
+            if (!_engineReady)
+            {
+                if (App.UpdateStartup != null)
+                {
+                    _forceExit = true;
+                    CloseApplication();
+                    return;
+                }
+                TxtStatus.Text = "等待相同版本的引擎连接…";
                 if (!App.StartMinimized)
                 {
                     MessageBox.Show(
@@ -742,6 +748,8 @@ namespace TurboCache.Wpf.Windows
             TxtStatus.Text = "已连接到 TurboCache 核心引擎，正在实时监控";
             await RefreshAllAsync();
             _timer.Start();
+            App.ConfirmStartup();
+            if (App.UpdateToken != null) _ = GitHubUpdate.CleanupAsync(App.UpdateToken);
         }
 
         private async Task RefreshAllAsync()
@@ -750,6 +758,11 @@ namespace TurboCache.Wpf.Windows
             _refreshing = true;
             try
             {
+                if (!_engineReady)
+                {
+                    _engineReady = await _api.HasMatchingEngineAsync();
+                    if (!_engineReady) return;
+                }
                 if (!ChartVisible)
                 {
                     List<TaskSummary> trayTasks;

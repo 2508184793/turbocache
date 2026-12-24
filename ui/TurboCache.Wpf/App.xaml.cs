@@ -11,6 +11,16 @@ namespace TurboCache.Wpf
         private static EventWaitHandle _showEvent;
         private bool _showingError;
 
+        internal static EventWaitHandle UpdateStartup { get; private set; }
+        internal static string UpdateToken { get; private set; }
+
+        internal static void ConfirmStartup()
+        {
+            UpdateStartup?.Set();
+            UpdateStartup?.Dispose();
+            UpdateStartup = null;
+        }
+
         public static bool StartMinimized { get; private set; }
 
         public static void ReleaseSingleInstanceMutex()
@@ -83,7 +93,10 @@ namespace TurboCache.Wpf
                 return;
             }
             if (e.Args.Length == 2 && e.Args[0] == "--updated")
-                _ = Services.GitHubUpdate.CleanupAsync(e.Args[1]);
+            {
+                UpdateToken = e.Args[1];
+                UpdateStartup = Services.GitHubUpdate.OpenStartupEvent(UpdateToken);
+            }
             StartMinimized = e.Args != null && Array.Exists(e.Args, a => a == "--minimized");
             bool createdNew = false;
             for (int attempt = 0; attempt < 25; attempt++)

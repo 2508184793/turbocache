@@ -154,10 +154,14 @@ fn main() {
     } else {
         thread::sleep(Duration::from_millis(120));
     }
-    state.shutdown_all();
+    let clean = state.shutdown_all();
     log_util::log_info("[Shutdown] 后台关闭流程已完成");
     #[cfg(windows)]
     windows_shutdown::mark_complete();
+    if !clean {
+        log_util::log_info("[Shutdown] 关闭期间出现错误，取消待执行的更新");
+        std::process::exit(2);
+    }
     if state.exits_without_source_flush() {
         println!("[TurboCache Service] 已按要求跳过源盘刷盘并退出。");
     } else {
