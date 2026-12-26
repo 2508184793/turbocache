@@ -162,15 +162,16 @@
             <Grid Grid.Column="2">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="2*" MaxHeight="200"/>
                     <RowDefinition Height="3*"/>
                 </Grid.RowDefinitions>
 
                 <!-- KPI 顶部卡片栏 -->
-                <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,12">
+                <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,10">
                     <Border Style="{StaticResource CardBorder}" Margin="0,0,8,0">
                         <StackPanel>
-                            <TextBlock x:Name="KpiHitLabel" Text="近 1 分钟命中率" ToolTip="所选时段内，L1、L2 和收集队列命中字节之和 ÷ 总读取字节。无读取时显示 —。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
+                            <TextBlock x:Name="KpiHitLabel" Text="近 5 分钟命中率" ToolTip="所选时段内，L1、L2 和收集队列命中字节之和 ÷ 总读取字节。无读取时显示 —。" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
                             <TextBlock x:Name="KpiHitRate" Text="—" FontSize="24" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" Margin="0,4,0,2"/>
                             <TextBlock x:Name="KpiHitSub" Text="L1: 0 MB | L2: 0 MB" FontSize="11" Foreground="{StaticResource TextMutedBrush}"/>
                         </StackPanel>
@@ -212,12 +213,127 @@
                     </Border>
                 </UniformGrid>
 
+                <!-- 可折叠写入信息组件 -->
+                <Border x:Name="WriteInfoCard" Grid.Row="1" Style="{StaticResource CardBorder}" Padding="10,7" Margin="0,0,0,10">
+                    <StackPanel>
+                        <Button x:Name="BtnToggleWriteInfo" Click="BtnToggleWriteInfo_Click" Cursor="Hand"
+                                Background="Transparent" BorderThickness="0" Padding="4,3" HorizontalContentAlignment="Stretch"
+                                ToolTip="点击展开或折叠写入状态、落盘进度与活跃写入文件">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="HeaderSurface" CornerRadius="5" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="HeaderSurface" Property="Background" Value="#F3F7FC"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="HeaderSurface" Property="Background" Value="#E8F0FA"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                            <DockPanel LastChildFill="True">
+                                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="TxtWriteToggleIcon" Text="▸" FontSize="12" FontWeight="Bold"
+                                               Foreground="{StaticResource TextMutedBrush}" Width="14" VerticalAlignment="Center"/>
+                                    <TextBlock Text="写入信息" FontWeight="Bold" FontSize="12.5"
+                                               Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                    <Border x:Name="BadgeWriteMode" CornerRadius="4" Padding="6,1" Margin="8,0,0,0"
+                                            Background="#EEF2F7" VerticalAlignment="Center">
+                                        <TextBlock x:Name="TxtWriteModeBadge" Text="—" FontSize="10.5" FontWeight="SemiBold"
+                                                   Foreground="#5A6B82"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock x:Name="TxtWriteToggleHint" DockPanel.Dock="Right" Text="展开详情"
+                                           FontSize="11" Foreground="{StaticResource PrimaryBrush}"
+                                           VerticalAlignment="Center" Margin="10,0,2,0"/>
+                                <TextBlock x:Name="TxtWriteSummaryBar" Text="等待任务数据..." FontSize="11.5"
+                                           Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"
+                                           Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
+                        </Button>
+
+                        <StackPanel x:Name="WriteInfoBody" Visibility="Collapsed" Margin="2,6,2,2">
+                            <Border Height="1" Background="#EDF2F7" Margin="0,0,0,8"/>
+                            <UniformGrid Columns="4">
+                                <Border Background="#F7FAFE" BorderBrush="#E5EEF8" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="0,0,6,0">
+                                    <StackPanel>
+                                        <TextBlock Text="写入模式与路径" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}"/>
+                                        <TextBlock x:Name="TxtWritePathValue" Text="—" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtWritePathSub" Text="—" FontSize="10.5"
+                                                   Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border Background="#F7FAFE" BorderBrush="#E5EEF8" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="3,0,3,0">
+                                    <StackPanel>
+                                        <TextBlock Text="实时与累计写入" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}"/>
+                                        <TextBlock x:Name="TxtWriteTotalValue" Text="—" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="#D97706" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtWriteTotalSub" Text="—" FontSize="10.5"
+                                                   Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border Background="#F7FAFE" BorderBrush="#E5EEF8" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="3,0,3,0">
+                                    <StackPanel>
+                                        <TextBlock Text="缓存缓冲与待刷" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}"/>
+                                        <TextBlock x:Name="TxtWriteBufferValue" Text="—" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PrimaryBrush}" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtWriteBufferSub" Text="—" FontSize="10.5"
+                                                   Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border Background="#F7FAFE" BorderBrush="#E5EEF8" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="6,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="落盘与 L2 写入" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}"/>
+                                        <TextBlock x:Name="TxtWriteFlushValue" Text="—" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="#10893E" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtWriteFlushSub" Text="—" FontSize="10.5"
+                                                   Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+
+                            <Border Background="#F8FAFC" BorderBrush="#E8EFF7" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="0,8,0,0">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,4">
+                                        <TextBlock x:Name="TxtActiveWritersCount" DockPanel.Dock="Right" Text="活跃可写句柄: 0"
+                                                   FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}"
+                                                   ToolTip="当前仍有写入权限打开的文件句柄数。存在活跃可写句柄时将阻止安全断开或退出。"/>
+                                        <TextBlock Text="活跃与最近写入文件" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    </DockPanel>
+                                    <TextBlock x:Name="TxtNoRecentWrites" Text="暂无文件写入记录" FontSize="11"
+                                               Foreground="{StaticResource TextMutedBrush}" Margin="0,1,0,1"/>
+                                    <ItemsControl x:Name="LstRecentWrites">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <DockPanel Margin="0,2,0,0" LastChildFill="True">
+                                                    <Border DockPanel.Dock="Left" CornerRadius="3" Padding="5,1" Margin="0,0,6,0"
+                                                            Background="{Binding StateBg}" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding StateText}" FontSize="10" FontWeight="SemiBold" Foreground="{Binding StateFg}"/>
+                                                    </Border>
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding MetaText}" FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="{Binding PathText}" ToolTip="{Binding PathText}" FontSize="11"
+                                                               Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <!-- 实时吞吐量与命中率曲线 -->
-                <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                <Border Grid.Row="2" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <DockPanel>
                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6" LastChildFill="True">
                             <ComboBox x:Name="ChartRange" DockPanel.Dock="Right" Width="88" Height="26"
-                                      Margin="12,0,0,0" VerticalContentAlignment="Center" SelectedIndex="0"
+                                      Margin="12,0,0,0" VerticalContentAlignment="Center" SelectedIndex="1"
                                       ToolTip="实时趋势时间范围" AutomationProperties.Name="实时趋势时间范围">
                                 <ComboBoxItem Content="1 分钟" Tag="60"/>
                                 <ComboBoxItem Content="5 分钟" Tag="300"/>
@@ -245,7 +361,7 @@
                 </Border>
 
                 <!-- 详细性能指标表 -->
-                <Border Grid.Row="2" Style="{StaticResource CardBorder}">
+                <Border Grid.Row="3" Style="{StaticResource CardBorder}">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="详细性能统计与策略配置" FontWeight="Bold" FontSize="13.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,8"/>
                         <DataGrid x:Name="GridStats" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"

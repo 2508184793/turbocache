@@ -181,6 +181,14 @@ namespace TurboCache.Wpf.Models
         DisconnectFailed
     }
 
+    public class WriteActivityItem
+    {
+        public string path { get; set; }
+        public long bytes_written { get; set; }
+        public bool active { get; set; }
+        public long last_write_sec { get; set; }
+    }
+
     public class TaskSummary
     {
         public CacheTaskConfig config { get; set; }
@@ -193,6 +201,8 @@ namespace TurboCache.Wpf.Models
         public string mounted_drive { get; set; }
         public List<string> mounted_drives { get; set; } = new List<string>();
         public Dictionary<string, VolumeStats> volume_stats { get; set; } = new Dictionary<string, VolumeStats>();
+        public long active_writers { get; set; }
+        public List<WriteActivityItem> recent_writes { get; set; } = new List<WriteActivityItem>();
         public bool device_offline { get; set; }
         public bool safely_detached { get; set; }
         public bool disconnect_failed { get; set; }

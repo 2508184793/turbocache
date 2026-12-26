@@ -69,6 +69,11 @@ pub struct TaskSummary {
     #[serde(default)]
     pub volume_stats: HashMap<String, crate::winfsp::VolumeStats>,
     #[serde(default)]
+    pub active_writers: u64,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub recent_writes: Vec<crate::winfsp::WriteActivityItem>,
+    #[serde(default)]
     pub device_offline: bool,
     #[serde(default)]
     pub safely_detached: bool,
@@ -219,6 +224,32 @@ impl ManagedTask {
         #[cfg(not(windows))]
         let takeover_active = false;
 
+        #[cfg(windows)]
+        let (active_writers, recent_writes) = {
+            let drives = self.mounted_drives();
+            let multi = self.winfsp_mounts.len() > 1;
+            let active_writers = self.winfsp_mounts.iter().map(|m| m.active_writers()).sum();
+            let mut items = Vec::new();
+            for (idx, mount) in self.winfsp_mounts.iter().enumerate() {
+                let prefix = if multi {
+                    drives.get(idx).map(String::as_str)
+                } else {
+                    None
+                };
+                items.extend(mount.recent_writes(prefix, 6));
+            }
+            items.sort_by(|a, b| {
+                b.active
+                    .cmp(&a.active)
+                    .then_with(|| b.last_write_sec.cmp(&a.last_write_sec))
+                    .then_with(|| b.bytes_written.cmp(&a.bytes_written))
+            });
+            items.truncate(6);
+            (active_writers, items)
+        };
+        #[cfg(not(windows))]
+        let active_writers = 0u64;
+
         #[allow(unused_mut)]
         let mut summary = TaskSummary {
             config: self.engine.config(),
@@ -232,6 +263,9 @@ impl ManagedTask {
             mounted_drives: self.mounted_drives(),
             #[cfg(windows)]
             volume_stats: self.mounted_drives().into_iter().zip(self.winfsp_mounts.iter().map(|mount| mount.stats())).collect(),
+            active_writers,
+            #[cfg(windows)]
+            recent_writes,
             device_offline: self.device_offline,
             safely_detached: self.safely_detached,
             disconnect_failed: self.disconnect_failed,

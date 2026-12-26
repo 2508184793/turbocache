@@ -92,6 +92,7 @@ namespace TurboCache.Wpf.Windows
         private bool _exiting;
         private bool _actionBusy;
         private bool _trayFlushing;
+        private bool _writeInfoExpanded;
 
         private Forms.NotifyIcon _trayIcon;
         private Forms.MenuItem _itemAutoStart;
@@ -101,6 +102,8 @@ namespace TurboCache.Wpf.Windows
         public MainWindow()
         {
             InitializeComponent();
+            LoadUiPrefs();
+            ApplyWriteInfoExpandedState();
             ChartRange.SelectionChanged += async (_, __) =>
             {
                 UpdateLiveChart(CurrentTask);
@@ -784,7 +787,8 @@ namespace TurboCache.Wpf.Windows
                 var response = await _api.GetTasksAsync();
                 if (ChartSeconds > 60)
                 {
-                    var selected = response.tasks.FirstOrDefault(t => t.config.id == _selectedTaskId);
+                    var selectedId = _selectedTaskId ?? response.tasks.FirstOrDefault()?.config?.id;
+                    var selected = response.tasks.FirstOrDefault(t => t.config.id == selectedId);
                     if (selected != null && !selected.NeedsConnection && selected.history.Count >= 60)
                         await ExtendChartHistoryAsync(selected);
                 }
@@ -1109,6 +1113,7 @@ namespace TurboCache.Wpf.Windows
             BtnDelete.IsEnabled = hasTask && !busy && t.CanDelete;
             BtnBenchmark.IsEnabled = hasTask && !busy && t.CanBenchmark;
             UpdateLiveChart(t);
+            UpdateWriteInfoPanel(t);
             UpdateTaskNotice(t);
             var pool = t?.UsesL2 == true
                 ? _sharedL2Pools.FirstOrDefault(p => string.Equals(p.path, t.config.l2_storage_path, StringComparison.OrdinalIgnoreCase))
@@ -1608,6 +1613,228 @@ namespace TurboCache.Wpf.Windows
             }
             var win = new BenchmarkWindow(_api, task) { Owner = this };
             win.ShowDialog();
+        }
+
+        private sealed class WriteActivityRow
+        {
+            public string StateText { get; set; }
+            public Brush StateBg { get; set; }
+            public Brush StateFg { get; set; }
+            public string PathText { get; set; }
+            public string MetaText { get; set; }
+        }
+
+        private static string UiPrefsPath => System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TurboCache", "ui-prefs.json");
+
+        private void LoadUiPrefs()
+        {
+            try
+            {
+                var path = UiPrefsPath;
+                if (!System.IO.File.Exists(path)) return;
+                var json = System.IO.File.ReadAllText(path);
+                var dict = new System.Web.Script.Serialization.JavaScriptSerializer()
+                    .Deserialize<Dictionary<string, object>>(json);
+                if (dict != null && dict.TryGetValue("write_info_expanded", out var val) && val is bool expanded)
+                    _writeInfoExpanded = expanded;
+            }
+            catch { }
+        }
+
+        private void SaveUiPrefs()
+        {
+            try
+            {
+                var path = UiPrefsPath;
+                var dir = System.IO.Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                var json = new System.Web.Script.Serialization.JavaScriptSerializer()
+                    .Serialize(new Dictionary<string, object> { ["write_info_expanded"] = _writeInfoExpanded });
+                System.IO.File.WriteAllText(path, json);
+            }
+            catch { }
+        }
+
+        private void ApplyWriteInfoExpandedState()
+        {
+            WriteInfoBody.Visibility = _writeInfoExpanded ? Visibility.Visible : Visibility.Collapsed;
+            TxtWriteToggleIcon.Text = _writeInfoExpanded ? "▾" : "▸";
+            TxtWriteToggleHint.Text = _writeInfoExpanded ? "收起" : "展开详情";
+        }
+
+        private void BtnToggleWriteInfo_Click(object sender, RoutedEventArgs e)
+        {
+            _writeInfoExpanded = !_writeInfoExpanded;
+            ApplyWriteInfoExpandedState();
+            SaveUiPrefs();
+            UpdateWriteInfoPanel(CurrentTask);
+        }
+
+        private static string FormatRelativeAge(long lastWriteSec)
+        {
+            if (lastWriteSec <= 0) return "";
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            long diff = Math.Max(0, now - lastWriteSec);
+            if (diff < 3) return "刚刚";
+            if (diff < 60) return $"{diff} 秒前";
+            if (diff < 3600) return $"{diff / 60} 分钟前";
+            return $"{diff / 3600} 小时前";
+        }
+
+        private static readonly Dictionary<string, SolidColorBrush> _brushCache = new Dictionary<string, SolidColorBrush>();
+        private static SolidColorBrush CachedBrush(string hex)
+        {
+            if (_brushCache.TryGetValue(hex, out var brush)) return brush;
+            brush = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
+            brush.Freeze();
+            _brushCache[hex] = brush;
+            return brush;
+        }
+
+        private void UpdateWriteInfoPanel(TaskSummary task)
+        {
+            if (task?.config == null || task.metrics == null)
+            {
+                BadgeWriteMode.Background = CachedBrush("#EEF2F7");
+                TxtWriteModeBadge.Foreground = CachedBrush("#5A6B82");
+                TxtWriteModeBadge.Text = "未选择任务";
+                TxtWriteSummaryBar.Text = "选择缓存任务后可查看写入模式、落盘状态与活跃写入文件";
+                if (_writeInfoExpanded)
+                {
+                    TxtWritePathValue.Text = "—";
+                    TxtWritePathSub.Text = "—";
+                    TxtWriteTotalValue.Text = "—";
+                    TxtWriteTotalSub.Text = "—";
+                    TxtWriteBufferValue.Text = "—";
+                    TxtWriteBufferSub.Text = "—";
+                    TxtWriteFlushValue.Text = "—";
+                    TxtWriteFlushSub.Text = "—";
+                    TxtActiveWritersCount.Text = "活跃可写句柄: 0";
+                    LstRecentWrites.ItemsSource = null;
+                    TxtNoRecentWrites.Visibility = Visibility.Visible;
+                    TxtNoRecentWrites.Text = "暂无文件写入记录";
+                }
+                return;
+            }
+
+            var c = task.config;
+            var m = task.metrics;
+            var latest = task.NeedsConnection ? null : task.history?.LastOrDefault();
+            double writeMbS = latest?.write_mb_s ?? 0.0;
+            long dirtyBytes = m.l1_dirty_bytes + m.l2_dirty_bytes;
+            bool isReadOnly = c.strategy == "ReadOnly" || task.native_volume_active;
+            bool deferActive = task.DeferWriteActive && !task.native_volume_active;
+
+            if (m.flush_error_count > 0)
+            {
+                BadgeWriteMode.Background = CachedBrush("#FDECEC");
+                TxtWriteModeBadge.Foreground = CachedBrush("#C42B1C");
+                TxtWriteModeBadge.Text = $"刷盘异常 ({m.flush_error_count})";
+            }
+            else if (isReadOnly)
+            {
+                BadgeWriteMode.Background = CachedBrush("#EEF2F7");
+                TxtWriteModeBadge.Foreground = CachedBrush("#5A6B82");
+                TxtWriteModeBadge.Text = "仅读缓存";
+            }
+            else if (deferActive)
+            {
+                BadgeWriteMode.Background = CachedBrush("#E6F4EA");
+                TxtWriteModeBadge.Foreground = CachedBrush("#10893E");
+                TxtWriteModeBadge.Text = $"延迟写入 · {c.defer_write?.mode} {c.defer_write?.latency_secs}s";
+            }
+            else
+            {
+                BadgeWriteMode.Background = CachedBrush("#FFF4E5");
+                TxtWriteModeBadge.Foreground = CachedBrush("#B45309");
+                TxtWriteModeBadge.Text = "直写 · 直通源盘";
+            }
+
+            var activeFile = task.recent_writes?.FirstOrDefault(w => w.active);
+            string activeHint = activeFile != null && !string.IsNullOrWhiteSpace(activeFile.path)
+                ? $" · 正在写: {System.IO.Path.GetFileName(activeFile.path)}"
+                : "";
+            string writersText = task.active_writers > 0 ? $" · 活跃写句柄 {task.active_writers}" : "";
+            TxtWriteSummaryBar.Text = task.NeedsConnection
+                ? $"{task.StatusBadge} · 待刷 {HitSize(dirtyBytes)} · 累计写入 {HitSize(m.total_write_bytes)}"
+                : $"实时写 {writeMbS:F2} MB/s · 总写 {HitSize(m.total_write_bytes)} · 待刷 {HitSize(dirtyBytes)}{writersText}{activeHint}";
+            TxtWriteSummaryBar.ToolTip = TxtWriteSummaryBar.Text;
+
+            if (!_writeInfoExpanded) return;
+
+            if (isReadOnly)
+            {
+                TxtWritePathValue.Text = "仅缓存读取";
+                TxtWritePathSub.Text = task.native_volume_active ? "原生卷只读缓存，写入直通系统" : "策略为 ReadOnly，写入不进缓存";
+            }
+            else if (deferActive)
+            {
+                bool l1Write = c.l1_size_mb > 0 && c.l1_read_ratio_percent != 100;
+                bool l2Write = c.l2_enabled && c.l2_read_ratio_percent != 100;
+                TxtWritePathValue.Text = l1Write && l2Write ? "L1 内存 + L2 SSD 缓写"
+                    : l1Write ? "L1 内存缓写" : l2Write ? "L2 SSD 缓写 (WAL 保护)" : "写配额为 0（直通源盘）";
+                TxtWritePathSub.Text = $"模式 {c.defer_write?.mode} · 延迟 {c.defer_write?.latency_secs}s · 休眠刷盘 {(c.defer_write?.flush_on_sleep == true ? "开" : "关")}";
+            }
+            else
+            {
+                TxtWritePathValue.Text = "直通源盘（未缓写）";
+                TxtWritePathSub.Text = $"写让路: {(c.adaptive_write_pacing ? "开" : "关")} · 编辑任务勾选「延迟写入」可加速";
+            }
+            TxtWritePathSub.ToolTip = TxtWritePathSub.Text;
+
+            TxtWriteTotalValue.Text = $"{writeMbS:F2} MB/s  ({HitSize(m.total_write_bytes)})";
+            TxtWriteTotalSub.Text = $"请求 {m.write_ops:N0} ops · 合并修剪 {HitSize(m.trimmed_write_bytes)} ({m.write_reduction_percent:F1}%)";
+            TxtWriteTotalSub.ToolTip = TxtWriteTotalSub.Text;
+
+            TxtWriteBufferValue.Text = $"待刷 {HitSize(dirtyBytes)}";
+            TxtWriteBufferValue.Foreground = dirtyBytes > 0 ? CachedBrush("#D97706") : CachedBrush("#0F6CBD");
+            TxtWriteBufferSub.Text = $"延迟写 {HitSize(m.deferred_write_bytes)} · L1 {HitSize(m.l1_dirty_bytes)} / L2 {HitSize(m.l2_dirty_bytes)}";
+            TxtWriteBufferSub.ToolTip = TxtWriteBufferSub.Text;
+
+            if (m.flush_error_count > 0)
+            {
+                TxtWriteFlushValue.Text = $"刷盘失败 {m.flush_error_count} 次";
+                TxtWriteFlushValue.Foreground = CachedBrush("#C42B1C");
+                TxtWriteFlushSub.Text = string.IsNullOrWhiteSpace(m.last_flush_error) ? "请检查原盘连接" : m.last_flush_error;
+            }
+            else
+            {
+                TxtWriteFlushValue.Text = $"落盘 {HitSize(m.normal_flushed_bytes + m.urgent_flushed_bytes)}";
+                TxtWriteFlushValue.Foreground = CachedBrush("#10893E");
+                TxtWriteFlushSub.Text = $"正常 {HitSize(m.normal_flushed_bytes)} · 紧急 {HitSize(m.urgent_flushed_bytes)} · L2 写 {HitSize(m.l2_written_bytes)}";
+            }
+            TxtWriteFlushSub.ToolTip = TxtWriteFlushSub.Text;
+
+            TxtActiveWritersCount.Text = $"活跃可写句柄: {task.active_writers}";
+            TxtActiveWritersCount.Foreground = task.active_writers > 0 ? CachedBrush("#B45309") : CachedBrush("#5A6B82");
+
+            var recent = task.recent_writes ?? new List<WriteActivityItem>();
+            if (recent.Count == 0)
+            {
+                LstRecentWrites.ItemsSource = null;
+                TxtNoRecentWrites.Visibility = Visibility.Visible;
+                TxtNoRecentWrites.Text = task.IsImageTask
+                    ? "块镜像任务不按文件粒度统计"
+                    : "暂无文件写入记录";
+            }
+            else
+            {
+                TxtNoRecentWrites.Visibility = Visibility.Collapsed;
+                var activeBg = CachedBrush("#FFF4E5");
+                var activeFg = CachedBrush("#B45309");
+                var closedBg = CachedBrush("#EEF2F7");
+                var closedFg = CachedBrush("#5A6B82");
+                LstRecentWrites.ItemsSource = recent.Take(5).Select(item => new WriteActivityRow
+                {
+                    StateText = item.active ? "写入中" : "已关闭",
+                    StateBg = item.active ? activeBg : closedBg,
+                    StateFg = item.active ? activeFg : closedFg,
+                    PathText = string.IsNullOrWhiteSpace(item.path) ? "(根目录文件)" : item.path,
+                    MetaText = $"{HitSize(item.bytes_written)} · {FormatRelativeAge(item.last_write_sec)}"
+                }).ToList();
+            }
         }
 
         private static string HitSize(long bytes) =>

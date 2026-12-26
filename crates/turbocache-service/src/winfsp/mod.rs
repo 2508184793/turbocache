@@ -9,7 +9,7 @@ pub use ffi::try_init_winfsp;
 pub use slots::VirtualFileSpaceBackend;
 use slots::join_rel_path;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -20,7 +20,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use turbocache_core::CacheEngine;
 
 // -------------------------------------------------------------------------
@@ -40,6 +41,21 @@ struct FsState {
     meta_cache: Mutex<HashMap<String, (std::time::Instant, fs::Metadata)>>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteActivityItem {
+    pub path: String,
+    pub bytes_written: u64,
+    pub active: bool,
+    pub last_write_sec: u64,
+}
+
+struct WriteActivityRecord {
+    path: RwLock<String>,
+    bytes_written: AtomicU64,
+    last_write_sec: AtomicU64,
+    active: AtomicBool,
+}
+
 #[derive(Default)]
 struct VolumeCounters {
     writers: AtomicU64,
@@ -47,6 +63,7 @@ struct VolumeCounters {
     write: AtomicU64,
     l1: AtomicU64,
     l2: AtomicU64,
+    recent_writes: Mutex<VecDeque<Arc<WriteActivityRecord>>>,
 }
 
 // Only open and close touch this counter. A sealed mount rejects new writable
@@ -91,6 +108,83 @@ impl VolumeCounters {
             } else {
                 format!("仍有 {n} 个可写文件句柄，请先关闭正在使用这些文件的程序，再重试。")
             })
+    }
+
+    fn active_writers(&self) -> u64 {
+        let n = self.writers.load(Ordering::Acquire);
+        if n == SEALED { 0 } else { n }
+    }
+
+    fn register_write_activity(&self, path: String, now_sec: u64) -> Arc<WriteActivityRecord> {
+        let rec = Arc::new(WriteActivityRecord {
+            path: RwLock::new(path),
+            bytes_written: AtomicU64::new(0),
+            last_write_sec: AtomicU64::new(now_sec),
+            active: AtomicBool::new(true),
+        });
+        let mut recent = self.recent_writes.lock().unwrap();
+        while recent.len() >= 24 {
+            if let Some(idx) = recent.iter().position(|r| !r.active.load(Ordering::Acquire)) {
+                recent.remove(idx);
+            } else {
+                recent.pop_front();
+            }
+        }
+        recent.push_back(Arc::clone(&rec));
+        rec
+    }
+
+    fn recent_writes_snapshot(&self, drive_prefix: Option<&str>, limit: usize) -> Vec<WriteActivityItem> {
+        let records: Vec<Arc<WriteActivityRecord>> = self.recent_writes.lock().unwrap().iter().cloned().collect();
+        let mut by_key: HashMap<String, WriteActivityItem> = HashMap::new();
+        for rec in records {
+            let bytes = rec.bytes_written.load(Ordering::Relaxed);
+            if bytes == 0 {
+                continue;
+            }
+            let raw_path = rec.path.read().unwrap().clone();
+            let display_path = match drive_prefix {
+                Some(prefix) if !raw_path.is_empty() => format!("{prefix}\\{raw_path}"),
+                Some(prefix) => prefix.to_string(),
+                None => raw_path,
+            };
+            let key = display_path.to_ascii_lowercase();
+            let active = rec.active.load(Ordering::Acquire);
+            let last_sec = rec.last_write_sec.load(Ordering::Relaxed);
+            by_key
+                .entry(key)
+                .and_modify(|item| {
+                    item.bytes_written = item.bytes_written.saturating_add(bytes);
+                    item.active |= active;
+                    if last_sec >= item.last_write_sec {
+                        item.last_write_sec = last_sec;
+                        item.path = display_path.clone();
+                    }
+                })
+                .or_insert(WriteActivityItem {
+                    path: display_path,
+                    bytes_written: bytes,
+                    active,
+                    last_write_sec: last_sec,
+                });
+        }
+        let mut items: Vec<_> = by_key.into_values().collect();
+        items.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.last_write_sec.cmp(&a.last_write_sec))
+                .then_with(|| b.bytes_written.cmp(&a.bytes_written))
+        });
+        items.truncate(limit);
+        items
+    }
+
+    fn clear_inactive_writes(&self) {
+        let mut recent = self.recent_writes.lock().unwrap();
+        recent.retain(|r| r.active.load(Ordering::Acquire));
+        for r in recent.iter() {
+            r.bytes_written.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -168,6 +262,7 @@ fn ffi_guard_void(name: &'static str, f: impl FnOnce()) {
 
 struct OpenHandle {
     _writer: Option<WriterLease>,
+    write_record: OnceLock<Arc<WriteActivityRecord>>,
     path_state: RwLock<(String, PathBuf)>,
     is_dir: bool,
     slot_id: AtomicU64,
@@ -199,7 +294,17 @@ impl OpenHandle {
         self.path_state.read().unwrap().clone()
     }
 
-    fn update_path(&self, rel_lower: String, full_path: PathBuf) {
+    fn display_rel_path(source_dir: &Path, full_path: &Path) -> String {
+        full_path
+            .strip_prefix(source_dir)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| full_path.to_string_lossy().into_owned())
+    }
+
+    fn update_path(&self, st: &FsState, rel_lower: String, full_path: PathBuf) {
+        if let Some(rec) = self.write_record.get() {
+            *rec.path.write().unwrap() = Self::display_rel_path(&st.source_dir, &full_path);
+        }
         *self.path_state.write().unwrap() = (rel_lower, full_path);
     }
 
@@ -219,6 +324,9 @@ unsafe impl Sync for OpenHandle {}
 
 impl Drop for OpenHandle {
     fn drop(&mut self) {
+        if let Some(rec) = self.write_record.get() {
+            rec.active.store(false, Ordering::Release);
+        }
         if let Ok(ptr) = self.dir_buf.get_mut() {
             if !ptr.is_null() {
                 if let Some(api) = load_winfsp_api() {
@@ -464,6 +572,7 @@ unsafe extern "system" fn cb_open(
         }
         let handle = Box::new(OpenHandle {
             _writer: writer,
+            write_record: OnceLock::new(),
             path_state: RwLock::new((rel_lower, full_path)),
             is_dir,
             slot_id: AtomicU64::new(slot_id),
@@ -570,6 +679,7 @@ unsafe extern "system" fn cb_create(
         };
         let handle = Box::new(OpenHandle {
             _writer: writer,
+            write_record: OnceLock::new(),
             path_state: RwLock::new((rel_lower, full_path)),
             is_dir,
             slot_id: AtomicU64::new(slot_id),
@@ -774,6 +884,19 @@ unsafe extern "system" fn cb_write(
         match write_res {
             Ok(Some((_, _, write_len))) => {
                 st.stats.write.fetch_add(write_len as u64, Ordering::Relaxed);
+                let now_sec = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let rec = h.write_record.get_or_init(|| {
+                    let (_, full) = h.current_rel_and_path(st);
+                    st.stats.register_write_activity(
+                        OpenHandle::display_rel_path(&st.source_dir, &full),
+                        now_sec,
+                    )
+                });
+                rec.bytes_written.fetch_add(write_len as u64, Ordering::Relaxed);
+                rec.last_write_sec.store(now_sec, Ordering::Relaxed);
                 *p_bytes = write_len as u32;
                 if !file_info.is_null() {
                     h.snapshot_file_info(&mut *file_info);
@@ -1107,7 +1230,7 @@ unsafe extern "system" fn cb_rename(
             &st.engine,
         ) {
             Ok(()) => {
-                h.update_path(new_rel.clone(), new_full);
+                h.update_path(st, new_rel.clone(), new_full);
                 if h.is_dir {
                     st.invalidate_meta_subtree(&old_rel);
                     st.invalidate_meta_subtree(&new_rel);
@@ -1311,6 +1434,34 @@ fn detach_waits_for_all_writers_and_rolls_back_on_failure() {
     assert!(counters.open_writer().is_none());
 }
 
+#[test]
+fn write_activity_merges_paths_and_prioritizes_active_writers() {
+    let counters = Arc::new(VolumeCounters::default());
+    let first = counters.register_write_activity("VMware\\Ubuntu.vmdk".into(), 100);
+    first.bytes_written.fetch_add(4096, Ordering::Relaxed);
+    first.active.store(false, Ordering::Release);
+
+    let second = counters.register_write_activity("vmware\\ubuntu.vmdk".into(), 120);
+    second.bytes_written.fetch_add(8192, Ordering::Relaxed);
+    second.active.store(false, Ordering::Release);
+
+    let active = counters.register_write_activity("kali.7z".into(), 110);
+    active.bytes_written.fetch_add(1024, Ordering::Relaxed);
+
+    let list = counters.recent_writes_snapshot(Some("W:"), 5);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].path, "W:\\kali.7z");
+    assert!(list[0].active);
+    assert_eq!(list[0].bytes_written, 1024);
+    assert_eq!(list[1].path, "W:\\vmware\\ubuntu.vmdk");
+    assert!(!list[1].active);
+    assert_eq!(list[1].bytes_written, 12288);
+
+    counters.clear_inactive_writes();
+    let after_reset = counters.recent_writes_snapshot(None, 5);
+    assert!(after_reset.is_empty());
+}
+
 impl WinFspMountHandle {
     pub(crate) fn begin_detach(&self) -> Result<DetachGuard, String> {
         self.stats.begin_detach()
@@ -1472,10 +1623,19 @@ impl WinFspMountHandle {
         }
     }
 
+    pub fn active_writers(&self) -> u64 {
+        self.stats.active_writers()
+    }
+
+    pub fn recent_writes(&self, drive_prefix: Option<&str>, limit: usize) -> Vec<WriteActivityItem> {
+        self.stats.recent_writes_snapshot(drive_prefix, limit)
+    }
+
     pub fn reset_stats(&self) {
         for counter in [&self.stats.read, &self.stats.write, &self.stats.l1, &self.stats.l2] {
             counter.store(0, Ordering::Relaxed);
         }
+        self.stats.clear_inactive_writes();
     }
 
     pub fn unmount_now(&mut self) {
