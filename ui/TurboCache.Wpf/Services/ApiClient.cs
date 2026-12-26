@@ -19,10 +19,12 @@ namespace TurboCache.Wpf.Services
     public class ApiException : Exception
     {
         public HttpStatusCode StatusCode { get; }
+        public bool AllowSkipFlush { get; }
 
-        public ApiException(HttpStatusCode statusCode, string message) : base(message)
+        public ApiException(HttpStatusCode statusCode, string message, bool allowSkipFlush = false) : base(message)
         {
             StatusCode = statusCode;
+            AllowSkipFlush = allowSkipFlush;
         }
     }
 
@@ -501,7 +503,7 @@ namespace TurboCache.Wpf.Services
                 var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {
-                    throw new ApiException(resp.StatusCode, ExtractError(text));
+                    throw CreateApiException(resp.StatusCode, text);
                 }
                 return text;
             }
@@ -536,7 +538,7 @@ namespace TurboCache.Wpf.Services
                 {
                     if (resp.StatusCode == HttpStatusCode.NotFound && notFoundMessage != null)
                         throw new InvalidOperationException(notFoundMessage);
-                    throw new ApiException(resp.StatusCode, ExtractError(text));
+                    throw CreateApiException(resp.StatusCode, text);
                 }
                 return text;
             }
@@ -546,16 +548,21 @@ namespace TurboCache.Wpf.Services
             }
         }
 
-        private string ExtractError(string raw)
+        private ApiException CreateApiException(HttpStatusCode statusCode, string raw)
         {
             try
             {
                 var dict = _json.Deserialize<Dictionary<string, object>>(raw);
-                if (dict != null && dict.ContainsKey("error"))
-                    return dict["error"]?.ToString() ?? raw;
+                if (dict != null)
+                {
+                    string message = dict.ContainsKey("error") ? (dict["error"]?.ToString() ?? raw) : raw;
+                    bool allowSkipFlush = dict.TryGetValue("allow_skip_flush", out var flag)
+                        && flag is bool b && b;
+                    return new ApiException(statusCode, message, allowSkipFlush);
+                }
             }
             catch { }
-            return raw;
+            return new ApiException(statusCode, raw);
         }
     }
 }

@@ -685,9 +685,13 @@ impl CacheEngine {
     }
 
     pub fn read_with_breakdown(&self, offset: u64, buf: &mut [u8]) -> io::Result<ReadBreakdown> {
+        self.read_file_with_breakdown(offset, buf, false)
+    }
+
+    pub fn read_file_with_breakdown(&self, offset: u64, buf: &mut [u8], writable: bool) -> io::Result<ReadBreakdown> {
         let _op = self.operation.read().unwrap();
         self.check_running()?;
-        let breakdown = self.read_inner(offset, buf)?;
+        let breakdown = self.read_inner(offset, buf, writable)?;
         let mut counters = self.interval_reads.lock().unwrap();
         counters.0 += buf.len() as u64;
         counters.1 += breakdown.l1_bytes;
@@ -701,7 +705,7 @@ impl CacheEngine {
         std::mem::take(&mut *self.interval_reads.lock().unwrap())
     }
 
-    fn read_inner(&self, offset: u64, buf: &mut [u8]) -> io::Result<ReadBreakdown> {
+    fn read_inner(&self, offset: u64, buf: &mut [u8], writable: bool) -> io::Result<ReadBreakdown> {
         let mut breakdown = ReadBreakdown::default();
         if buf.is_empty() {
             return Ok(breakdown);
@@ -717,11 +721,12 @@ impl CacheEngine {
             return Ok(breakdown);
         }
 
-        let (block_size, allow_read_cache) = {
+        let (block_size, allow_read_cache, compact_zeros) = {
             let g = self.inner.lock().unwrap();
             (
                 g.config.block_size.bytes(),
                 !matches!(g.config.strategy, CacheStrategy::WriteOnly),
+                writable && !g.l1.is_enabled() && g.l2.is_some(),
             )
         };
         let max_io_blocks = (1024 * 1024 / block_size).clamp(1, 256);
@@ -738,6 +743,7 @@ impl CacheEngine {
             enum Step {
                 L1Copied { bytes: usize, hits: u64 },
                 GatherCopied,
+                ZeroRun { bytes: usize, blocks: usize },
                 L2Run { run: crate::l2::L2ReadRun, l1_enabled: bool },
                 ColdMiss { batch_blocks: usize },
             }
@@ -776,7 +782,15 @@ impl CacheEngine {
                         || g.l2.as_ref().is_some_and(|l2| l2.is_dirty(block_id));
                     if l2_can_serve {
                         if let Some(ref mut l2) = g.l2 {
-                            if let Some(data) = l2.gather_data(block_id).filter(|_| allow_read_cache) {
+                            if allow_read_cache && l2.is_zero(block_id) {
+                                let mut blocks = 1;
+                                while blocks < remaining_blocks && l2.is_zero(block_id + blocks as u64) {
+                                    blocks += 1;
+                                }
+                                let bytes = (blocks * block_size - in_block_off).min(buf.len() - pos);
+                                l2.zero_hit_bytes += bytes as u64;
+                                Step::ZeroRun { bytes, blocks }
+                            } else if let Some(data) = l2.gather_data(block_id).filter(|_| allow_read_cache) {
                                 buf[pos..pos + chunk_len]
                                     .copy_from_slice(&data[in_block_off..in_block_off + chunk_len]);
                                 l2.gather_hit_bytes += chunk_len as u64;
@@ -850,7 +864,7 @@ impl CacheEngine {
                     }
                 };
                 let epoch_before = match &s {
-                    Step::L1Copied { .. } | Step::GatherCopied => None,
+                    Step::L1Copied { .. } | Step::GatherCopied | Step::ZeroRun { .. } => None,
                     Step::L2Run { run, l1_enabled } if *l1_enabled && allow_read_cache => self
                         .write_epochs
                         .snapshot_clean(block_id, block_id + run.block_count as u64 - 1),
@@ -864,6 +878,14 @@ impl CacheEngine {
             };
 
             match step {
+                Step::ZeroRun { bytes, blocks } => {
+                    buf[pos..pos + bytes].fill(0);
+                    breakdown.l2_bytes += bytes as u64;
+                    self.metrics.cached_read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    self.metrics.l2_read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    self.metrics.read_hits.fetch_add(blocks as u64, Ordering::Relaxed);
+                    pos += bytes;
+                }
                 Step::GatherCopied => {
                     breakdown.gather_bytes += chunk_len as u64;
                     self.metrics.cached_read_bytes.fetch_add(chunk_len as u64, Ordering::Relaxed);
@@ -965,12 +987,23 @@ impl CacheEngine {
                             .is_some_and(|ep| self.write_epochs.is_unchanged(ep))
                     {
                         // 持锁二次校验对应分片写纪元：仅阻断同区间并发写污染，不误杀其他文件冷读缓存！
+                        // Compare the complete source blocks outside the lock.
+                        static ZERO: [u8; 65536] = [0; 65536];
+                        let all_zero = compact_zeros && copy_len >= ZERO.len()
+                            && full_blocks.chunks(ZERO.len()).all(|part| part == &ZERO[..part.len()]);
                         let mut g = self.inner.lock().unwrap();
                         if epoch_before
                             .as_ref()
                             .is_some_and(|ep| self.write_epochs.is_unchanged(ep))
                         {
                             let l1_enabled = g.l1.is_enabled();
+                            if all_zero {
+                                if let Some(l2) = &mut g.l2 {
+                                    l2.remember_zeros(block_id, batch_blocks);
+                                    pos += copy_len;
+                                    continue;
+                                }
+                            }
                             for bi in 0..batch_blocks {
                                 let cur_bid = block_id + bi as u64;
                                 if (l1_enabled && g.l1.contains(cur_bid))
@@ -1864,6 +1897,8 @@ impl CacheEngine {
             snapshot.l2_gather_dropped_bytes = l2.gather_dropped_bytes;
             snapshot.l2_gather_failed_bytes = l2.gather_failed_bytes;
             snapshot.l2_gather_hit_bytes = l2.gather_hit_bytes;
+            snapshot.l2_zero_fill_bytes = l2.zero_fill_bytes;
+            snapshot.l2_zero_hit_bytes = l2.zero_hit_bytes;
             snapshot.l2_gather_mib_s = l2.gather_mib_s;
         }
         snapshot
@@ -2240,6 +2275,8 @@ impl CacheEngine {
             let mut last_meta_sync = Instant::now();
             let mut last_wal_sync = Instant::now();
             let mut more_metadata_ready = false;
+            let mut last_checkpoint = Instant::now();
+            let mut metadata_retry: Option<String> = None;
 
             while !shutdown.load(Ordering::Acquire) {
                 if !rapid_gather {
@@ -2564,9 +2601,26 @@ impl CacheEngine {
                     && !flush_backoff_until.is_some_and(|u| Instant::now() < u)
                 {
                     last_meta_sync = Instant::now();
-                    more_metadata_ready = backend.sync_pending_metadata().unwrap_or(false);
+                    match backend.sync_pending_metadata() {
+                        Ok(more) => {
+                            more_metadata_ready = more;
+                            if let Some(previous) = metadata_retry.take() {
+                                metrics.clear_matching_flush_error(&previous);
+                            }
+                        }
+                        Err(err) => {
+                            more_metadata_ready = false;
+                            let message = format!("同步源文件元数据失败：{err}");
+                            metrics.record_flush_error(message.clone());
+                            metadata_retry = Some(message);
+                        }
+                    }
                 }
                 drop(source_writer);
+                if last_checkpoint.elapsed() >= Duration::from_secs(1) {
+                    last_checkpoint = Instant::now();
+                    backend.checkpoint_if_due();
+                }
 
                 // 1D. 顺序冷读后台预读（Read-Ahead）：带 write_epoch 校验，杜绝预读旧数据覆盖新写入！
                 let ra_job = {
@@ -3612,6 +3666,40 @@ mod tests {
             defer_write: DeferWriteConfig::default(),
             prefetch: PrefetchConfig::default(),
         }
+    }
+
+    #[test]
+    fn large_zero_reads_skip_ssd_and_follow_overwrites_and_trim() {
+        let dir = std::env::temp_dir().join(format!("tc-zero-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = Arc::new(FileBlockBackend::open_or_create(dir.join("disk.img"), 4, 0).unwrap());
+        let engine = CacheEngine::new(read_cache_config(&dir), source.clone()).unwrap();
+        let mut buf = vec![0x7f; 128 * 1024];
+        engine.read_file_with_breakdown(0, &mut buf, true).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        let snapshot = engine.metrics_snapshot();
+        assert_eq!(snapshot.l2_zero_fill_bytes, buf.len() as u64);
+        assert_eq!(snapshot.l2_pending_gather_blocks, 0);
+        assert_eq!(snapshot.l2_written_bytes, 0);
+        buf.fill(1);
+        engine.read(1, &mut buf[..65536]).unwrap();
+        assert!(buf[..65536].iter().all(|&b| b == 0));
+        assert_eq!(engine.metrics_snapshot().l2_zero_hit_bytes, 65536);
+        engine.write(4095, &[7, 9]).unwrap();
+        engine.read(0, &mut buf).unwrap();
+        assert_eq!(&buf[4094..4098], &[0, 7, 9, 0]);
+        engine.trim(8192, 4096).unwrap();
+        source.write_at(8192, &[11]).unwrap();
+        engine.read(8192, &mut buf[..1]).unwrap();
+        assert_eq!(buf[0], 11);
+        engine.clear_cache().unwrap();
+        source.write_at(65536, &[42]).unwrap();
+        engine.read_file_with_breakdown(0, &mut buf, true).unwrap();
+        assert_eq!(buf[65536], 42);
+        assert_eq!(engine.metrics_snapshot().l2_zero_fill_bytes, buf.len() as u64);
+        drop(engine);
+        drop(source);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

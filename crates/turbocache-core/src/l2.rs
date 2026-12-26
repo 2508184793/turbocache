@@ -110,6 +110,23 @@ mod recovery_tests {
     }
 
     #[test]
+    fn zero_groups_never_alias_and_respect_new_data() {
+        let mut zeros = ZeroBlocks::default();
+        zeros.insert(7);
+        let other = (8193 * 64) + 7;
+        assert!(!zeros.contains(other));
+        zeros.insert(other);
+        assert!(!zeros.contains(7));
+        zeros.remove(7);
+        assert!(zeros.contains(other));
+        zeros.discard_range(other, other + 1);
+        assert!(!zeros.contains(other));
+        zeros.insert(1 << 40);
+        zeros.discard_range(1 << 40, 2 << 40);
+        assert!(!zeros.contains(1 << 40));
+    }
+
+    #[test]
     fn busy_gather_drains_backlog_and_cancels_stale_reads() {
         let root = std::env::temp_dir().join(format!("tc-gather-busy-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -650,6 +667,69 @@ struct L2IndexFile {
     mapping: Vec<(u64, usize)>,
 }
 
+// Only clean, verified all-zero reads are represented here. Each entry covers
+// 64 consecutive blocks. Collisions evict a group, never alias another file.
+// Allocate at the first zero run, at most 128 KiB per active L2 cache.
+#[derive(Default)]
+struct ZeroBlocks(Vec<(u64, u64)>);
+
+impl ZeroBlocks {
+    const GROUPS: usize = 8192;
+
+    fn index(group: u64) -> usize {
+        ((group ^ (group >> 13) ^ (group >> 26)) as usize) % Self::GROUPS
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        let group = id / 64;
+        self.0.get(Self::index(group))
+            .is_some_and(|&(tag, bits)| tag == group && bits & (1 << (id % 64)) != 0)
+    }
+
+    fn insert(&mut self, id: u64) {
+        if self.0.is_empty() {
+            self.0.resize(Self::GROUPS, (0, 0));
+        }
+        let group = id / 64;
+        let entry = &mut self.0[Self::index(group)];
+        if entry.0 != group {
+            *entry = (group, 0);
+        }
+        entry.1 |= 1 << (id % 64);
+    }
+
+    fn remove(&mut self, id: u64) {
+        let group = id / 64;
+        if let Some((tag, bits)) = self.0.get_mut(Self::index(group)) {
+            if *tag == group {
+                *bits &= !(1 << (id % 64));
+            }
+        }
+    }
+
+    fn discard_range(&mut self, start: u64, end: u64) {
+        // Evict at group granularity for large file deletes.
+        if self.0.is_empty() || start >= end {
+            return;
+        }
+        let groups = start / 64..=(end - 1) / 64;
+        if end - start < 64 * Self::GROUPS as u64 {
+            for group in groups {
+                let entry = &mut self.0[Self::index(group)];
+                if entry.0 == group {
+                    entry.1 = 0;
+                }
+            }
+        } else {
+            for (tag, bits) in &mut self.0 {
+                if groups.contains(tag) {
+                    *bits = 0;
+                }
+            }
+        }
+    }
+}
+
 /// 二级 SSD 持久化缓存（L2 SSD Cache）
 ///
 /// 核心保障：
@@ -696,6 +776,9 @@ pub struct L2SsdCache {
     // 按序号出队，按块号读取或撤销。锁外写 SSD 时共享同一份只读数据。
     gather_queue: BTreeMap<u64, u64>,
     queued: HashMap<u64, (u64, Arc<Vec<u8>>)>,
+    zeros: ZeroBlocks,
+    pub(crate) zero_fill_bytes: u64,
+    pub(crate) zero_hit_bytes: u64,
     next_sequence: u64,
     gather_budget: usize,
     draining: bool,
@@ -909,6 +992,9 @@ impl L2SsdCache {
             wal_entries_since_compact: 0,
             gather_queue: BTreeMap::new(),
             queued: HashMap::new(),
+            zeros: ZeroBlocks::default(),
+            zero_fill_bytes: 0,
+            zero_hit_bytes: 0,
             next_sequence: 0,
             gather_budget: 128 << 20,
             draining: false,
@@ -1126,7 +1212,23 @@ impl L2SsdCache {
     }
 
     pub fn contains(&self, block_id: u64) -> bool {
-        self.contains_block(block_id) || self.gather_data(block_id).is_some()
+        self.contains_block(block_id) || self.gather_data(block_id).is_some() || self.is_zero(block_id)
+    }
+
+    pub(crate) fn is_zero(&self, id: u64) -> bool {
+        self.zeros.contains(id)
+    }
+
+    pub(crate) fn remember_zeros(&mut self, first: u64, count: usize) {
+        if self.read_ratio_percent == Some(0) {
+            return;
+        }
+        for id in first..first + count as u64 {
+            if !self.contains(id) {
+                self.zeros.insert(id);
+                self.zero_fill_bytes += self.block_size as u64;
+            }
+        }
     }
 
     pub fn is_dirty(&self, block_id: u64) -> bool {
@@ -1174,6 +1276,7 @@ impl L2SsdCache {
         if self.read_ratio_percent == Some(0) {
             self.gather_queue.clear();
             self.queued.clear();
+            self.zeros = ZeroBlocks::default();
             self.draining = false;
             if let Some(batch) = &mut self.gather_in_flight {
                 batch.clear();
@@ -1205,6 +1308,8 @@ impl L2SsdCache {
         self.gather_dropped_bytes = 0;
         self.gather_failed_bytes = 0;
         self.gather_hit_bytes = 0;
+        self.zero_fill_bytes = 0;
+        self.zero_hit_bytes = 0;
         self.gather_written_bytes = 0;
         self.gather_sample = Instant::now();
         self.gather_mib_s = 0.0;
@@ -1226,6 +1331,7 @@ impl L2SsdCache {
     }
 
     fn cancel_gather(&mut self, id: u64) {
+        self.zeros.remove(id);
         if let Some((seq, _)) = self.queued.remove(&id) {
             self.gather_queue.remove(&seq);
         }
@@ -1316,6 +1422,9 @@ impl L2SsdCache {
 
     /// 从 L2 读取缓存块（持有 EngineInner 锁期间调用，用于 RMW 或测试）
     pub fn read_block(&mut self, block_id: u64) -> io::Result<Option<Vec<u8>>> {
+        if self.is_zero(block_id) {
+            return Ok(Some(vec![0; self.block_size]));
+        }
         let Some(&slot) = self.block_to_slot.get(&block_id) else {
             return Ok(None);
         };
@@ -1328,6 +1437,10 @@ impl L2SsdCache {
 
     /// 零分配从 L2 直读指定块区间（供原盘 broker 与单测调用）
     pub fn read_block_slice(&mut self, block_id: u64, in_block_off: usize, dst: &mut [u8]) -> io::Result<bool> {
+        if self.is_zero(block_id) {
+            dst.fill(0);
+            return Ok(true);
+        }
         let Some(&slot) = self.block_to_slot.get(&block_id) else {
             return Ok(false);
         };
@@ -1342,7 +1455,7 @@ impl L2SsdCache {
         if self.read_ratio_percent == Some(0) {
             return;
         }
-        if self.block_to_slot.contains_key(&block_id) || self.gather_data(block_id).is_some() {
+        if self.contains(block_id) {
             return;
         }
         let pending = self.pending_gather_count();
@@ -1365,7 +1478,7 @@ impl L2SsdCache {
 
     pub(crate) fn invalidate_clean_range(&mut self, start: u64, end: u64) {
         debug_assert!(self.dirty_blocks.is_empty());
-        if self.block_to_slot.is_empty() && self.pending_gather_count() == 0 {
+        if self.zeros.0.is_empty() && self.block_to_slot.is_empty() && self.pending_gather_count() == 0 {
             return;
         }
         for id in start..=end {
@@ -1855,6 +1968,7 @@ impl L2SsdCache {
     }
 
     pub(crate) fn discard_file_blocks(&mut self, start: u64, end: u64) -> io::Result<u64> {
+        self.zeros.discard_range(start, end);
         let dirty_ids: Vec<_> = self
             .dirty_blocks
             .keys()
@@ -1992,6 +2106,7 @@ impl L2SsdCache {
         self.evictor.clear();
         self.gather_queue.clear();
         self.queued.clear();
+        self.zeros = ZeroBlocks::default();
         self.draining = false;
         self.persist_index(false)?;
         Ok(())

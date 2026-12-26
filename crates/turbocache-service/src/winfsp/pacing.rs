@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const BULK: u32 = 64 * 1024;
+const BULK: u32 = 64 * 1024;
 const SLOW: Duration = Duration::from_millis(12);
 const STALLED: Duration = Duration::from_millis(40);
 const RECENT: Duration = Duration::from_millis(200);
@@ -16,6 +16,7 @@ pub(super) struct ReadPriority(Mutex<Pressure>);
 #[derive(Default)]
 struct Pressure {
     last_write: Option<(Instant, u32)>,
+    small_batch: Option<(Instant, u32, u32)>,
     last_slow: Option<(Instant, u32)>,
     level: u8,
     next: Option<Instant>,
@@ -53,9 +54,23 @@ impl Pressure {
     }
 
     fn reserve(&mut self, now: Instant, slot: u32, bytes: u32) -> Duration {
+        // Charge a burst of small writes once per 64 KiB. Isolated writes
+        // and writes to a different file do not inherit another file's debt.
+        let mut bytes = bytes;
         if bytes < BULK {
-            return Duration::ZERO;
+            let mut start = now;
+            if let Some((since, writer, pending)) = self.small_batch {
+                if writer == slot && now.duration_since(since) < RECENT {
+                    start = since;
+                    bytes += pending;
+                }
+            }
+            if bytes < BULK {
+                self.small_batch = Some((start, slot, bytes));
+                return Duration::ZERO;
+            }
         }
+        self.small_batch = None;
         self.last_write = Some((now, slot));
         let Some((at, reader)) = self.last_slow else {
             return Duration::ZERO;
@@ -91,6 +106,24 @@ mod tests {
         p.record(t, 2, SLOW);
         assert_eq!(p.reserve(t, 1, BULK), Duration::ZERO);
         assert_eq!(p.reserve(t, 1, BULK), Duration::ZERO);
+    }
+
+    #[test]
+    fn only_sustained_small_writes_yield_to_repeated_slow_reads() {
+        let t = Instant::now();
+        let mut p = Pressure::default();
+        for _ in 0..16 {
+            assert!(p.reserve(t, 1, 4096).is_zero());
+        }
+        p.record(t, 2, STALLED);
+        p.record(t, 2, STALLED);
+        for _ in 0..31 {
+            assert!(p.reserve(t, 1, 4096).is_zero());
+        }
+        assert_eq!(p.reserve(t, 1, 4096), Duration::from_millis(2));
+        for _ in 0..32 {
+            assert!(p.reserve(t + RECENT, 1, 4096).is_zero());
+        }
     }
 
     #[test]

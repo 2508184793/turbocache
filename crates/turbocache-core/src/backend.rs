@@ -33,6 +33,8 @@ pub trait BlockBackend: Send + Sync {
     fn sync_pending_metadata(&self) -> io::Result<bool> {
         Ok(false)
     }
+    /// Best-effort local checkpoints must not hold the source write gate.
+    fn checkpoint_if_due(&self) {}
     fn trim(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }

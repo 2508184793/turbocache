@@ -542,9 +542,11 @@ namespace TurboCache.Wpf.Windows
                 }
                 catch (ApiException apiEx)
                 {
-                    // 后台服务返回 409/5xx 明确拒绝退出（例如离线原盘仍有脏数据），恢复主界面并提示用户
                     RestoreAfterExitFailure();
-                    await ExitApplicationWithoutSourceFlushAsync(apiEx.Message);
+                    if (apiEx.AllowSkipFlush)
+                        await ExitApplicationWithoutSourceFlushAsync(apiEx.Message);
+                    else
+                        MessageBox.Show(this, apiEx.Message, "暂不能安全退出", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
                 for (int i = 0; i < 40; i++)
@@ -1162,12 +1164,12 @@ namespace TurboCache.Wpf.Windows
 
             var rows = new List<StatRow>
             {
-                new StatRow { MetricName = "任务状态 / 策略", MetricValue = $"{t.StatusBadge} | {c.strategy}", Description = t.IsWholeVolume
+                new StatRow { MetricName = "任务状态 / 策略", MetricValue = $"{t.StatusBadge} | {c.strategy} ({(t.DeferWriteActive ? "延迟写入" : "直写")})", Description = t.IsWholeVolume
                     ? t.backend_mode : "文件夹任务通过加速盘访问" },
                 new StatRow { MetricName = "块大小 (Block Size)", MetricValue = c.block_size, Description = "4KB ~ 512KB 可配置缓存粒度" },
                 new StatRow { MetricName = "总读取 (Total Read)", MetricValue = $"{FmtMb(m.total_read_bytes)} ({m.read_ops} ops)", Description = "应用层发出的全部读取请求" },
                 new StatRow { MetricName = "累计缓存命中读取", MetricValue = $"{FmtMb(m.cached_read_bytes)} ({m.cache_hit_rate_percent:F2}%)", Description = "自任务启动或重置统计以来，包含 L1、L2 和收集队列命中" },
-                new StatRow { MetricName = "L1 内存读取 / L2 SSD 读取", MetricValue = $"{FmtMb(m.l1_read_bytes)} / {FmtMb(m.l2_read_bytes)}", Description = "一级物理内存与二级持久化 SSD 分层命中统计" },
+                new StatRow { MetricName = "L1 内存读取 / L2 读取", MetricValue = $"{FmtMb(m.l1_read_bytes)} / {FmtMb(m.l2_read_bytes)}", Description = $"L2 含零块索引命中 {FmtMb(m.l2_zero_hit_bytes)} · 零块免写 SSD {FmtMb(m.l2_zero_fill_bytes)}" },
                 new StatRow { MetricName = "总写入 (Total Write)", MetricValue = $"{FmtMb(m.total_write_bytes)} ({m.write_ops} ops)", Description = "应用层发出的全部写入请求" },
                 new StatRow { MetricName = "延迟写入量 (Deferred Write)", MetricValue = FmtMb(m.deferred_write_bytes), Description = $"模式: {c.defer_write?.mode} | 延迟: {c.defer_write?.latency_secs}s | 开启: {c.defer_write?.enabled}" },
                 new StatRow { MetricName = "实际落盘写入 (Normal / Urgent)", MetricValue = $"{FmtMb(m.normal_flushed_bytes)} / {FmtMb(m.urgent_flushed_bytes)}", Description = "正常异步顺序聚合刷盘 vs 缓存满紧急刷盘" },
@@ -1194,7 +1196,7 @@ namespace TurboCache.Wpf.Windows
                 {
                     MetricName = "L2 读 / 写空间",
                     MetricValue = t.native_volume_active ? "只缓存读取" : ratio,
-                    Description = $"待刷 {FmtMb(m.l2_dirty_bytes)} · 待收集 {m.l2_pending_gather_blocks} 块"
+                    Description = $"{(!t.native_volume_active && !t.DeferWriteActive && c.strategy != "ReadOnly" ? "未开延迟写入，当前写入直通源盘 · " : "")}待刷 {FmtMb(m.l2_dirty_bytes)} · 待收集 {m.l2_pending_gather_blocks} 块"
                 });
                 if (!t.native_volume_active)
                 {

@@ -248,7 +248,7 @@
                             </StackPanel>
                         </Border>
                         <TextBlock x:Name="TxtMetaRamHint" Margin="0,6,0,0" FontSize="11.5" TextWrapping="Wrap" Foreground="#5A6B82"/>
-                        <TextBlock Text="提示：选择「自动动态共享」时，读与写按需共享全部缓存空间（写突发自动腾挪、刷盘后读缓存自然回收）；也可取消勾选后拖动滑块或手动输入任意读/写百分比。" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
+                        <TextBlock Text="提示：选择「自动动态共享」时，读与写按需共享全部缓存空间（写突发自动腾挪、刷盘后读缓存自然回收）；注意：写缓存加速仅在下方勾选「启用延迟写入」后生效，未勾选时所有写入均直通源盘。" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="#5A6B82"/>
                     </StackPanel>
                 </Border>
 

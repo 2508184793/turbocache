@@ -477,8 +477,10 @@ fn route(
         let ending_session = serde_json::from_str::<serde_json::Value>(body).ok()
             .and_then(|v| v.get("ending_session").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
-        if !ending_session && !state.can_shutdown_with_offline_devices() {
-            return (409, json!({ "error": "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务" }));
+        if !ending_session {
+            if let Err((allow_skip_flush, error)) = state.prepare_manual_shutdown() {
+                return (409, json!({ "error": error, "allow_skip_flush": allow_skip_flush }));
+            }
         }
         *trigger_shutdown = true;
         return (200, json!({ "ok": true, "message": "已收到退出指令，正在安全刷盘并卸载加速盘" }));

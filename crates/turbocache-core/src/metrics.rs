@@ -89,6 +89,10 @@ pub struct MetricsSnapshot {
     #[serde(default)]
     pub l2_gather_hit_bytes: u64,
     #[serde(default)]
+    pub l2_zero_fill_bytes: u64,
+    #[serde(default)]
+    pub l2_zero_hit_bytes: u64,
+    #[serde(default)]
     pub l2_gather_mib_s: f64,
 
     pub paused: bool,
@@ -120,13 +124,24 @@ impl CacheMetrics {
     }
 
     pub fn record_flush_error(&self, err: String) {
+        let mut last = self.last_flush_error.lock().unwrap();
         self.flush_error_count.fetch_add(1, Ordering::Relaxed);
-        *self.last_flush_error.lock().unwrap() = Some(err);
+        *last = Some(err);
+    }
+
+    pub(crate) fn clear_matching_flush_error(&self, expected: &str) {
+        let mut last = self.last_flush_error.lock().unwrap();
+        if last.as_deref() == Some(expected) {
+            self.flush_error_count.store(0, Ordering::Relaxed);
+            *last = None;
+        }
     }
 
     pub fn clear_flush_error(&self) {
-        if self.flush_error_count.swap(0, Ordering::Relaxed) > 0 {
-            *self.last_flush_error.lock().unwrap() = None;
+        if self.flush_error_count.load(Ordering::Relaxed) > 0 {
+            let mut last = self.last_flush_error.lock().unwrap();
+            self.flush_error_count.store(0, Ordering::Relaxed);
+            *last = None;
         }
     }
 

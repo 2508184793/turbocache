@@ -42,10 +42,56 @@ struct FsState {
 
 #[derive(Default)]
 struct VolumeCounters {
+    writers: AtomicU64,
     read: AtomicU64,
     write: AtomicU64,
     l1: AtomicU64,
     l2: AtomicU64,
+}
+
+// Only open and close touch this counter. A sealed mount rejects new writable
+// handles while a user-initiated detach is in progress.
+const SEALED: u64 = u64::MAX;
+
+struct WriterLease(Arc<VolumeCounters>);
+
+impl Drop for WriterLease {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) struct DetachGuard(Option<Arc<VolumeCounters>>);
+
+impl DetachGuard {
+    pub(crate) fn commit(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        if let Some(volume) = &self.0 {
+            volume.writers.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl VolumeCounters {
+    fn open_writer(self: &Arc<Self>) -> Option<WriterLease> {
+        self.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .ok().map(|_| WriterLease(Arc::clone(self)))
+    }
+
+    fn begin_detach(self: &Arc<Self>) -> Result<DetachGuard, String> {
+        self.writers.compare_exchange(0, SEALED, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| DetachGuard(Some(Arc::clone(self))))
+            .map_err(|n| if n == SEALED {
+                "正在断开加速盘".into()
+            } else {
+                format!("仍有 {n} 个可写文件句柄，请先关闭正在使用这些文件的程序，再重试。")
+            })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -121,6 +167,7 @@ fn ffi_guard_void(name: &'static str, f: impl FnOnce()) {
 }
 
 struct OpenHandle {
+    _writer: Option<WriterLease>,
     path_state: RwLock<(String, PathBuf)>,
     is_dir: bool,
     slot_id: AtomicU64,
@@ -389,6 +436,12 @@ unsafe extern "system" fn cb_open(
             Err(e) => return io_err_to_ntstatus(e),
         };
         let is_dir = meta.is_dir();
+        let writer = if !is_dir && granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0 {
+            let Some(lease) = st.stats.open_writer() else { return STATUS_MEDIA_WRITE_PROTECTED; };
+            Some(lease)
+        } else {
+            None
+        };
         let mut info = FspFileInfo::default();
         fill_file_info(&meta, &mut info);
         let (slot_id, logical_size) = if !is_dir {
@@ -410,6 +463,7 @@ unsafe extern "system" fn cb_open(
             *file_info = info;
         }
         let handle = Box::new(OpenHandle {
+            _writer: writer,
             path_state: RwLock::new((rel_lower, full_path)),
             is_dir,
             slot_id: AtomicU64::new(slot_id),
@@ -445,6 +499,12 @@ unsafe extern "system" fn cb_create(
         let name = wide_to_string(file_name);
         let (rel_lower, full_path) = resolve_paths(st, &name);
         let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
+        let writer = if !is_dir {
+            let Some(lease) = st.stats.open_writer() else { return STATUS_MEDIA_WRITE_PROTECTED; };
+            Some(lease)
+        } else {
+            None
+        };
         let sanitized_attrs = file_attributes & (0x01 | 0x02 | 0x04 | 0x20 | 0x80);
         let immediate_attrs = sanitized_attrs & !0x01; // READONLY 延迟到关闭/刷盘后再应用，避免新建写入受阻
         let defer_readonly = (sanitized_attrs & 0x01) != 0;
@@ -509,6 +569,7 @@ unsafe extern "system" fn cb_create(
             0
         };
         let handle = Box::new(OpenHandle {
+            _writer: writer,
             path_state: RwLock::new((rel_lower, full_path)),
             is_dir,
             slot_id: AtomicU64::new(slot_id),
@@ -543,7 +604,6 @@ unsafe extern "system" fn cb_close(fs: *mut FspFileSystemHead, ctx: *mut c_void)
             }
             drop(handle);
         }
-        st.backend.save_slot_table_throttled();
     });
 }
 
@@ -603,7 +663,7 @@ unsafe extern "system" fn cb_read(
         let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
         h.new_write_only.store(false, Ordering::Relaxed);
         let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, offset);
-        match st.engine.read_with_breakdown(voff, slice) {
+        match st.engine.read_file_with_breakdown(voff, slice, h.has_write_access) {
             Ok(read) => {
                 if let Some(pacing) = &st.pacing {
                     pacing.observe(slot_id, read.max_origin_latency);
@@ -650,7 +710,7 @@ unsafe extern "system" fn cb_write(
         };
         // 让路时不能占用文件槽位锁、引擎锁或源盘锁。
         if let Some(pacing) = &st.pacing {
-            if length >= pacing::BULK && st.engine.should_pace_direct_writes() {
+            if length > 0 && st.engine.should_pace_direct_writes() {
                 pacing.admit(slot_id, length);
             }
         }
@@ -687,7 +747,7 @@ unsafe extern "system" fn cb_write(
                 }
                 let new_size = cur_size.max(end_off);
                 if new_size > cur_size {
-                    st.backend.grow_slot_size(slot_id, new_size);
+                    st.backend.grow_slot_size(slot_id, new_size, st.engine.is_defer_write_enabled());
                 }
                 let voff = VirtualFileSpaceBackend::virtual_offset(slot_id, actual_off);
                 Some((voff, write_len, (cur_size, new_size, write_len)))
@@ -1235,7 +1295,27 @@ pub struct WinFspMountHandle {
 
 unsafe impl Send for WinFspMountHandle {}
 
+#[test]
+fn detach_waits_for_all_writers_and_rolls_back_on_failure() {
+    let counters = Arc::new(VolumeCounters::default());
+    let first = counters.open_writer().unwrap();
+    let second = counters.open_writer().unwrap();
+    drop(first);
+    assert!(counters.begin_detach().is_err());
+    drop(second);
+    let guard = counters.begin_detach().unwrap();
+    assert!(counters.open_writer().is_none());
+    drop(guard);
+    assert!(counters.open_writer().is_some());
+    counters.begin_detach().unwrap().commit();
+    assert!(counters.open_writer().is_none());
+}
+
 impl WinFspMountHandle {
+    pub(crate) fn begin_detach(&self) -> Result<DetachGuard, String> {
+        self.stats.begin_detach()
+    }
+
     pub fn mount(
         source_dir: PathBuf,
         mount_point: String,
@@ -1313,8 +1393,9 @@ impl WinFspMountHandle {
                 || source_dir.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\volume{"));
         let stats = Arc::new(VolumeCounters::default());
         let state_box = Box::new(FsState {
-            pacing: source_dir.to_string_lossy().to_ascii_lowercase()
-                .starts_with(r"\\?\volume{").then(pacing::ReadPriority::default),
+            pacing: (engine.config().adaptive_write_pacing
+                && source_dir.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\volume{"))
+                .then(pacing::ReadPriority::default),
             source_dir,
             slot_namespace,
             stats: Arc::clone(&stats),

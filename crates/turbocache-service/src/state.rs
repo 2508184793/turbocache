@@ -144,6 +144,13 @@ fn record_sample(history: &mut VecDeque<ThroughputSample>, mut sample: Throughpu
 }
 
 impl ManagedTask {
+    #[cfg(windows)]
+    fn guard_detach(&self) -> Result<Vec<crate::winfsp::DetachGuard>, String> {
+        self.winfsp_mounts.iter().map(|mount| {
+            mount.begin_detach().map_err(|err| format!("任务「{}」{err}", self.engine.config().name))
+        }).collect()
+    }
+
     pub fn push_device_alert(&mut self, msg: String) {
         self.device_alert = Some(msg);
         self.device_event_seq = self.device_event_seq.saturating_add(1);
@@ -691,6 +698,15 @@ impl AppState {
                     .map_err(|e| format!("打开块镜像失败: {}", e))?;
                 (Arc::new(b), "FileImage (用户态块加速引擎)".into())
             }
+            // On startup a disconnected SMB share can block canonicalize for
+            // tens of seconds. Let the bounded device monitor reconnect it.
+            #[cfg(windows)]
+            TargetBackendConfig::DirectoryProxy { source_dir, .. }
+                if !persist && (is_unc_path(source_dir) || crate::volume_takeover::is_remote_drive_path(source_dir)) =>
+            {
+                device_offline = true;
+                (Arc::new(InactiveVolume), "等待后台连接网络共享".into())
+            }
             TargetBackendConfig::DirectoryProxy {
                 source_dir,
                 mount_point,
@@ -1115,6 +1131,7 @@ impl AppState {
     pub fn eject_task(&self, id: &str) -> Result<TaskSummary, String> {
         let _change = self.config_change.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        let _guards = self.guard_writers(Some(id))?;
         let (cfg, engine, drives_label, is_whole_vol, mut volume_guids) = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
@@ -1251,6 +1268,9 @@ impl AppState {
         let Ok(_change) = self.config_change.try_lock() else {
             return 0;
         };
+        if self.shutting_down.load(Ordering::Acquire) {
+            return 0;
+        }
 
         enum ActiveProbe {
             Takeover {
@@ -1628,6 +1648,8 @@ impl AppState {
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        #[cfg(windows)]
+        let _guards = self.guard_writers(Some(id))?;
         // 删除前先刷盘校验：若仍有脏数据或未挂载/离线待写日志，中止删除以保留重试机会，避免数据丢失！
         let (pre_engine, cfg) = {
             let tasks = self.tasks.lock().unwrap();
@@ -1883,6 +1905,7 @@ impl AppState {
         }
         cfg.validate()?;
         self.validate_volume_targets(&cfg, Some(id))?;
+        let _guards = self.guard_writers(Some(id))?;
         let current_engine = {
             let tasks = self.tasks.lock().unwrap();
             let task = tasks.get(id).ok_or("任务不存在")?;
@@ -2958,8 +2981,24 @@ impl AppState {
         }
     }
 
-    pub fn can_shutdown_with_offline_devices(&self) -> bool {
-        !self.tasks.lock().unwrap().values().any(|task| {
+    #[cfg(windows)]
+    fn guard_writers(&self, only: Option<&str>) -> Result<Vec<crate::winfsp::DetachGuard>, String> {
+        let tasks = self.tasks.lock().unwrap();
+        let mut guards = Vec::new();
+        for (id, task) in tasks.iter() {
+            if only.is_none_or(|selected| selected == id) {
+                guards.extend(task.guard_detach()?);
+            }
+        }
+        Ok(guards)
+    }
+
+    pub fn prepare_manual_shutdown(&self) -> Result<(), (bool, String)> {
+        let _change = self.config_change.lock().unwrap();
+        self.ensure_not_shutting_down().map_err(|e| (false, e))?;
+        #[cfg(windows)]
+        let guards = self.guard_writers(None).map_err(|e| (false, e))?;
+        if self.tasks.lock().unwrap().values().any(|task| {
             if !Self::task_is_unmounted(task) {
                 return false;
             }
@@ -2967,12 +3006,22 @@ impl AppState {
             pending.l1_dirty_blocks > 0
                 || pending.l2_dirty_blocks > 0
                 || l2_has_pending_log(&task.engine.config()).unwrap_or(true)
-        })
+        }) {
+            return Err((true, "有离线任务仍包含待写数据，请插回原盘并恢复后再退出服务".into()));
+        }
+        #[cfg(windows)]
+        for guard in guards {
+            guard.commit();
+        }
+        self.shutting_down.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn prepare_update(&self, deadline: std::time::Instant) -> Result<(), String> {
         let _change = self.config_change.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        #[cfg(windows)]
+        let guards = self.guard_writers(None)?;
         let engines: Vec<_> = self.tasks.lock().unwrap().values()
             .map(|task| Arc::clone(&task.engine)).collect();
         let previously_frozen: Vec<_> = engines.iter().map(|e| e.freeze_io()).collect();
@@ -2995,6 +3044,10 @@ impl AppState {
                 }
             }
             return Err(error);
+        }
+        #[cfg(windows)]
+        for guard in guards {
+            guard.commit();
         }
         self.shutting_down.store(true, Ordering::Release);
         Ok(())
