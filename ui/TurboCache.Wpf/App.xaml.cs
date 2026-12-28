@@ -87,7 +87,6 @@ namespace TurboCache.Wpf
         {
             if (e.Args.Length > 0 && e.Args[0] == "--apply-update")
             {
-                StartupUri = null;
                 Services.GitHubUpdate.Apply(e.Args);
                 Shutdown();
                 return;
@@ -147,6 +146,9 @@ namespace TurboCache.Wpf
                 }
             };
             base.OnStartup(e);
+            var mainWindow = new Windows.MainWindow();
+            MainWindow = mainWindow;
+            mainWindow.Show();
         }
 
         protected override void OnExit(ExitEventArgs e)

@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -15,10 +16,6 @@ namespace TurboCache.Wpf.Services
     {
         private const string Repo = "2508184793/turbocache";
         internal const string Releases = "https://github.com/" + Repo + "/releases";
-        private static readonly HttpClient Http = new HttpClient(new HttpClientHandler
-        {
-            SslProtocols = System.Security.Authentication.SslProtocols.Tls12
-        }) { Timeout = TimeSpan.FromSeconds(25) };
         internal static readonly Version Current = typeof(GitHubUpdate).Assembly.GetName().Version;
         public sealed class Asset
         {
@@ -40,15 +37,35 @@ namespace TurboCache.Wpf.Services
         private readonly string target = typeof(GitHubUpdate).Assembly.Location;
         private readonly string token = Guid.NewGuid().ToString("N");
 
-        static GitHubUpdate()
+        private static HttpClient CreateHttpClient()
         {
-            Http.DefaultRequestHeaders.UserAgent.ParseAdd("TurboCache/" + Current.ToString(3));
+            // Read the current Windows system proxy dynamically on each check/download
+            // so proxies enabled or switched after TurboCache starts take effect immediately.
+            var proxy = WebRequest.GetSystemWebProxy();
+            if (proxy != null) proxy.Credentials = CredentialCache.DefaultCredentials;
+            var handler = new HttpClientHandler
+            {
+                UseProxy = true,
+                Proxy = proxy,
+                SslProtocols = System.Security.Authentication.SslProtocols.Tls12
+            };
+            var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("TurboCache/" + Current.ToString(3));
+            return client;
         }
 
         internal static async Task<GitHubUpdate> CheckAsync()
         {
-            string json = await Http.GetStringAsync("https://api.github.com/repos/" + Repo + "/releases/latest?check=" + Guid.NewGuid().ToString("N")).ConfigureAwait(false);
-            return Parse(json);
+            using (var http = CreateHttpClient())
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
+            using (var response = await http.GetAsync(
+                "https://api.github.com/repos/" + Repo + "/releases/latest?check=" + Guid.NewGuid().ToString("N"),
+                timeout.Token).ConfigureAwait(false))
+            {
+                response.EnsureSuccessStatusCode();
+                string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                return Parse(json);
+            }
         }
 
         internal static GitHubUpdate Parse(string json)
@@ -80,8 +97,9 @@ namespace TurboCache.Wpf.Services
 
         internal async Task DownloadAsync(IProgress<int> progress)
         {
+            using (var http = CreateHttpClient())
             using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5)))
-            using (var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
+            using (var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
             {
                 response.EnsureSuccessStatusCode();
                 using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
@@ -122,7 +140,14 @@ namespace TurboCache.Wpf.Services
                 using (var child = Process.Start(new ProcessStartInfo(helper, "--apply-update " + parent.Id + " " + token + " " + hash)
                     { UseShellExecute = false }))
                 {
-                    if (!ready.WaitOne(10000)) throw new IOException("更新程序启动超时。");
+                    var elapsed = Stopwatch.StartNew();
+                    while (!ready.WaitOne(100))
+                    {
+                        if (child.HasExited)
+                            throw new IOException($"更新程序意外退出 (代码 {child.ExitCode})。");
+                        if (elapsed.Elapsed >= TimeSpan.FromSeconds(15))
+                            throw new IOException("更新程序启动超时。");
+                    }
                     staged = null;
                 }
             }

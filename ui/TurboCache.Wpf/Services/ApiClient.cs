@@ -37,12 +37,15 @@ namespace TurboCache.Wpf.Services
         private string _cachedToken;
         public string BaseUrl { get; }
 
+        private static HttpClient CreateLocalHttpClient(TimeSpan timeout) =>
+            new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = timeout };
+
         public ApiClient(string baseUrl = "http://127.0.0.1:17890")
         {
             BaseUrl = baseUrl.TrimEnd('/');
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-            _longHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(180) };
-            _infiniteHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            _http = CreateLocalHttpClient(TimeSpan.FromSeconds(45));
+            _longHttp = CreateLocalHttpClient(TimeSpan.FromSeconds(180));
+            _infiniteHttp = CreateLocalHttpClient(Timeout.InfiniteTimeSpan);
             _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         }
 
