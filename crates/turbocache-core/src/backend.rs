@@ -25,6 +25,15 @@ pub trait BlockBackend: Send + Sync {
         self.write_at(offset, data)
     }
     fn flush(&self) -> io::Result<()>;
+    /// Make data durable before clearing dirty generations. Other files may
+    /// still be waiting for data, so don't finalize their attributes here.
+    fn sync_writebacks(&self) -> io::Result<()> {
+        self.flush()
+    }
+    /// Complete an explicit flush after all dirty batches have been committed.
+    fn finish_flush(&self, data_synced: bool) -> io::Result<()> {
+        if data_synced { Ok(()) } else { self.flush() }
+    }
     /// Persist local metadata needed to interpret cached blocks after reopening.
     fn sync_cache_metadata(&self) -> io::Result<()> {
         Ok(())

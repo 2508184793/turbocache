@@ -11,6 +11,8 @@ use turbocache_core::{
 };
 
 mod l2_auto;
+#[cfg(windows)]
+mod share_health;
 
 const HISTORY_SECONDS: u64 = 3600;
 const SUMMARY_SAMPLES: usize = 60;
@@ -107,6 +109,8 @@ pub struct ManagedTask {
     pub device_offline: bool,
     pub safely_detached: bool,
     disconnect_failed: bool,
+    #[cfg(windows)]
+    share_health: share_health::Monitor,
     pub device_alert: Option<String>,
     pub device_event_seq: u64,
     #[cfg(windows)]
@@ -659,6 +663,7 @@ impl AppState {
                             device_offline: false,
                             safely_detached: false,
                             disconnect_failed: false,
+                            share_health: Default::default(),
                             device_alert,
                             device_event_seq,
                             native: None,
@@ -693,6 +698,7 @@ impl AppState {
                             }),
                             safely_detached: false,
                             disconnect_failed: false,
+                            share_health: Default::default(),
                             device_alert: None,
                             device_event_seq: 0,
                             native: None,
@@ -867,6 +873,8 @@ impl AppState {
             device_offline,
             safely_detached,
             disconnect_failed: false,
+            #[cfg(windows)]
+            share_health: Default::default(),
             device_alert,
             device_event_seq,
             #[cfg(windows)]
@@ -1113,9 +1121,10 @@ impl AppState {
                 });
             match mount_res {
                 Ok(handle) => {
-                    clear_unc_probe_cache(source_dir);
+                    let is_share = is_unc_path(source_dir) || crate::volume_takeover::is_remote_drive_path(source_dir);
                     let mut tasks = self.tasks.lock().unwrap();
                     let task = tasks.get_mut(id).ok_or_else(|| format!("任务 {id} 不存在"))?;
+                    task.share_health = Default::default();
                     task.engine = new_engine;
                     task.winfsp_mounts = vec![handle];
                     task.volume_takeovers.clear();
@@ -1128,7 +1137,14 @@ impl AppState {
                     if let Some(alert) = recovery_alert {
                         task.push_device_alert(alert);
                     } else if auto_recovered {
-                        let msg = if had_dirty_bytes > 0 {
+                        let msg = if is_share && had_dirty_bytes > 0 {
+                            format!(
+                                "网络共享 {} 已重新挂载，已刷回 {:.1} MiB 暂存数据。请核对中断的文件传输，未提交的文件需要重新复制。",
+                                mp, had_dirty_bytes as f64 / 1_048_576.0
+                            )
+                        } else if is_share {
+                            format!("网络共享 {} 已重新挂载。", mp)
+                        } else if had_dirty_bytes > 0 {
                             format!(
                                 "目标盘已重新接入，暂存的 {:.1} MB 未落盘数据已全部安全写入并重新挂载 {}！",
                                 had_dirty_bytes as f64 / 1_048_576.0,
@@ -1419,8 +1435,20 @@ impl AppState {
                     source_dir,
                     mount_drive,
                 } => {
-                    if is_online_unc_dir_reachable(source_dir) {
+                    let mut tasks = self.tasks.lock().unwrap();
+                    let Some(task) = tasks.get_mut(id) else { continue };
+                    let busy = task.winfsp_mounts.iter().any(|m| m.active_writers() > 0);
+                    if !task.share_health.should_detach(id, source_dir, busy, task.last_write_bytes) {
                         continue;
+                    }
+                    // Close the race with a new writable open between the last
+                    // sample and freeze_io. A failed seal leaves the drive live.
+                    let Ok(guards) = task.guard_detach() else {
+                        task.share_health.reset_failures();
+                        continue;
+                    };
+                    for guard in guards {
+                        guard.commit();
                     }
                     (id.clone(), mount_drive.clone(), true)
                 }
@@ -1535,7 +1563,15 @@ impl AppState {
                         })
                 }
                 TargetBackendConfig::DirectoryProxy { source_dir, .. } => {
-                    is_directory_proxy_ready(&self.data_dir, &task_id, source_dir)
+                    if crate::volume_takeover::directory_volume_guid(&self.data_dir, &task_id).is_some() {
+                        crate::volume_takeover::is_directory_volume_online(&self.data_dir, &task_id)
+                    } else if is_unc_path(source_dir) || crate::volume_takeover::is_remote_drive_path(source_dir) {
+                        self.tasks.lock().unwrap().get_mut(&task_id).is_some_and(|task| {
+                            task.share_health.ready_for_reconnect(&task_id, source_dir)
+                        })
+                    } else {
+                        crate::volume_takeover::local_drive_of_path(source_dir).is_some() && source_dir.is_dir()
+                    }
                 }
                 TargetBackendConfig::FileImage { .. } => false,
             };
@@ -3413,7 +3449,7 @@ fn remove_empty_pool(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn is_unc_path(path: &Path) -> bool {
+pub(crate) fn is_unc_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\unc\") {
@@ -3423,156 +3459,6 @@ fn is_unc_path(path: &Path) -> bool {
         return false;
     }
     raw.starts_with(r"\\") || raw.starts_with("//")
-}
-
-#[cfg(windows)]
-fn unc_in_flight_map() -> &'static Mutex<HashMap<PathBuf, (std::sync::mpsc::Receiver<bool>, std::time::Instant)>> {
-    use std::sync::OnceLock;
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, (std::sync::mpsc::Receiver<bool>, std::time::Instant)>>> =
-        OnceLock::new();
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(windows)]
-fn clear_unc_probe_cache(path: &Path) {
-    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
-    unc_in_flight_map().lock().unwrap().remove(&key);
-}
-
-#[cfg(windows)]
-fn probe_with_timeout<F>(
-    key: PathBuf,
-    timeout: std::time::Duration,
-    wait_in_flight: bool,
-    probe_fn: F,
-) -> bool
-where
-    F: FnOnce() -> bool + Send + 'static,
-{
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    const MAX_STALE_RESULT: Duration = Duration::from_secs(5);
-    let map = unc_in_flight_map();
-
-    // 先检查上一次超时的探测是否已完成，避免离线 SMB 每次巡检堆积后台线程；丢弃过期旧结果
-    let existing_rx = {
-        let mut guard = map.lock().unwrap();
-        if let Some((rx, started_at)) = guard.get(&key) {
-            let stale = started_at.elapsed() > MAX_STALE_RESULT;
-            match rx.try_recv() {
-                Ok(ready) => {
-                    guard.remove(&key);
-                    if !stale {
-                        return ready;
-                    }
-                    None
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if wait_in_flight {
-                        guard.remove(&key)
-                    } else {
-                        return false;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    guard.remove(&key);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
-
-    if let Some((rx, started_at)) = existing_rx {
-        return match rx.recv_timeout(timeout) {
-            Ok(ready) => ready,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                map.lock().unwrap().insert(key, (rx, started_at));
-                false
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => false,
-        };
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let started_at = Instant::now();
-    if std::thread::Builder::new()
-        .name("turbocache-unc-probe".into())
-        .spawn(move || {
-            let ready = probe_fn();
-            let _ = tx.send(ready);
-        })
-        .is_err()
-    {
-        return false;
-    }
-
-    match rx.recv_timeout(timeout) {
-        Ok(ready) => ready,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            map.lock().unwrap().insert(key, (rx, started_at));
-            false
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => false,
-    }
-}
-
-#[cfg(windows)]
-fn probe_dir_with_timeout(path: &Path, timeout: std::time::Duration) -> bool {
-    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
-    let probe_path = path.to_path_buf();
-    probe_with_timeout(key, timeout, false, move || probe_path.is_dir())
-}
-
-#[cfg(windows)]
-fn confirm_unc_online_with<F>(
-    key: PathBuf,
-    first_timeout: std::time::Duration,
-    recheck_delay: std::time::Duration,
-    recheck_timeout: std::time::Duration,
-    mut make_probe: F,
-) -> bool
-where
-    F: FnMut() -> Box<dyn FnOnce() -> bool + Send>,
-{
-    let p1 = make_probe();
-    if probe_with_timeout(key.clone(), first_timeout, false, move || p1()) {
-        return true;
-    }
-    std::thread::sleep(recheck_delay);
-    let p2 = make_probe();
-    probe_with_timeout(key, recheck_timeout, true, move || p2())
-}
-
-#[cfg(windows)]
-fn is_online_unc_dir_reachable(path: &Path) -> bool {
-    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
-    confirm_unc_online_with(
-        key,
-        std::time::Duration::from_millis(800),
-        std::time::Duration::from_millis(250),
-        std::time::Duration::from_millis(800),
-        || {
-            let probe_path = path.to_path_buf();
-            Box::new(move || probe_path.is_dir())
-        },
-    )
-}
-
-#[cfg(windows)]
-fn is_directory_proxy_ready(data_dir: &Path, task_id: &str, source_dir: &Path) -> bool {
-    if crate::volume_takeover::is_directory_volume_online(data_dir, task_id) {
-        return true;
-    }
-    if crate::volume_takeover::directory_volume_guid(data_dir, task_id).is_some() {
-        return false;
-    }
-    if is_unc_path(source_dir) || crate::volume_takeover::is_remote_drive_path(source_dir) {
-        return probe_dir_with_timeout(source_dir, std::time::Duration::from_millis(800));
-    }
-    crate::volume_takeover::local_drive_of_path(source_dir).is_some() && source_dir.is_dir()
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -4555,9 +4441,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unc_path_detection_and_bounded_timeout_probe() {
-        use std::sync::atomic::AtomicUsize;
-
+    fn unc_path_detection() {
         assert!(is_unc_path(Path::new(r"\\192.168.1.10\media")));
         assert!(is_unc_path(Path::new(r"\\nas\share\movies")));
         assert!(is_unc_path(Path::new("//nas/share")));
@@ -4565,93 +4449,6 @@ mod tests {
         assert!(!is_unc_path(Path::new(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\")));
         assert!(!is_unc_path(Path::new(r"\\?\C:\data")));
         assert!(!is_unc_path(Path::new(r"D:\data")));
-
-        // 慢速探测超时后立刻返回 false，二次调用不堆积新线程，探测完成后下一次调用立刻收获 true
-        let key = PathBuf::from(format!("__test_unc_probe_{}__", std::process::id()));
-        let spawn_count = Arc::new(AtomicUsize::new(0));
-
-        let c1 = Arc::clone(&spawn_count);
-        let t0 = Instant::now();
-        let r1 = probe_with_timeout(key.clone(), Duration::from_millis(40), false, move || {
-            c1.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(120));
-            true
-        });
-        assert!(!r1, "超过超时阈值时必须尽快返回 false");
-        assert!(t0.elapsed() < Duration::from_millis(110));
-
-        // 仍在探测中时再次调用：不得启动第二个探测线程
-        let c2 = Arc::clone(&spawn_count);
-        let r2 = probe_with_timeout(key.clone(), Duration::from_millis(40), false, move || {
-            c2.fetch_add(1, Ordering::SeqCst);
-            false
-        });
-        assert!(!r2);
-        assert_eq!(spawn_count.load(Ordering::SeqCst), 1, "未完成前不得重复拉起探测线程");
-
-        // 等待首次探测完成后，下一次轮询应直接收获 true
-        std::thread::sleep(Duration::from_millis(140));
-        let c3 = Arc::clone(&spawn_count);
-        let r3 = probe_with_timeout(key, Duration::from_millis(40), false, move || {
-            c3.fetch_add(1, Ordering::SeqCst);
-            false
-        });
-        assert!(r3, "后台探测返回 true 后应立刻识别为恢复在线");
-        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn online_unc_probe_handles_transient_jitter_and_confirms_disconnect() {
-        use std::sync::atomic::AtomicUsize;
-
-        // 1. 瞬时抖动（首次 false，复核 true）不应误判掉线
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_ref = Arc::clone(&calls);
-        let online = confirm_unc_online_with(
-            PathBuf::from(format!("__test_online_jitter_{}__", std::process::id())),
-            Duration::from_millis(40),
-            Duration::from_millis(20),
-            Duration::from_millis(40),
-            move || {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-                Box::new(move || n >= 1)
-            },
-        );
-        assert!(online, "复核恢复时应维持在线状态");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // 2. 慢响应 NAS 在复核窗口内返回 true：复用在途探测不重复开线程，且维持在线
-        let slow_spawns = Arc::new(AtomicUsize::new(0));
-        let slow_ref = Arc::clone(&slow_spawns);
-        let slow_ok = confirm_unc_online_with(
-            PathBuf::from(format!("__test_online_slow_{}__", std::process::id())),
-            Duration::from_millis(35),
-            Duration::from_millis(20),
-            Duration::from_millis(120),
-            move || {
-                let r = Arc::clone(&slow_ref);
-                Box::new(move || {
-                    r.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(80));
-                    true
-                })
-            },
-        );
-        assert!(slow_ok, "慢响应在复核窗口内恢复应维持在线");
-        assert_eq!(slow_spawns.load(Ordering::SeqCst), 1, "复核应等待在途探测，不重复拉起线程");
-
-        // 3. 连续失败/断网：在有界时间内确认掉线，触发后续卸载与自动重连流程
-        let t0 = Instant::now();
-        let offline = confirm_unc_online_with(
-            PathBuf::from(format!("__test_online_down_{}__", std::process::id())),
-            Duration::from_millis(35),
-            Duration::from_millis(20),
-            Duration::from_millis(35),
-            || Box::new(|| false),
-        );
-        assert!(!offline, "两次探测均失败时应确认 NAS 已断线");
-        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

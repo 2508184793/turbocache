@@ -280,6 +280,7 @@ fn apply_basic_info_to_disk(path: &Path, info: &PendingBasicInfo, rw_file: Optio
 
 /// 多文件虚拟块空间后端（将目录/NAS/原盘中所有文件映射到 CacheEngine 64 位块空间）
 pub struct VirtualFileSpaceBackend {
+    network_share: bool,
     verified_slot_table: bool,
     slot_table_bin_path: PathBuf,
     legacy_slot_table_json_path: PathBuf,
@@ -300,8 +301,11 @@ pub struct VirtualFileSpaceBackend {
 
 impl VirtualFileSpaceBackend {
     pub fn new(source_dir: PathBuf, slot_table_path: PathBuf) -> Self {
-        Self::open_slots(slot_table_path, false, |key| Some(join_rel_path(&source_dir, key)))
-            .expect("single-root slot loading is infallible")
+        let mut backend = Self::open_slots(slot_table_path, false, |key| Some(join_rel_path(&source_dir, key)))
+            .expect("single-root slot loading is infallible");
+        backend.network_share = crate::state::is_unc_path(&source_dir)
+            || crate::volume_takeover::is_remote_drive_path(&source_dir);
+        backend
     }
 
     pub fn new_group(
@@ -387,6 +391,7 @@ impl VirtualFileSpaceBackend {
         }
 
         Ok(Self {
+            network_share: false,
             verified_slot_table,
             slot_table_bin_path: bin_path,
             legacy_slot_table_json_path: legacy_json_path,
@@ -1287,7 +1292,9 @@ impl VirtualFileSpaceBackend {
             let reg = self.registry.read().unwrap();
             let Some(entry) = reg.by_id.get(&slot_id) else { return Ok(()); };
             let data_caught_up = flush_all_truncates || entry.persisted_size >= entry.file_size;
-            let basic_ready = flush_all_truncates
+            let readonly_on_close = entry.open_handles > 0 && entry.pending_basic.as_ref()
+                .and_then(|b| b.attrs).is_some_and(|attrs| attrs & 1 != 0);
+            let basic_ready = (flush_all_truncates && !readonly_on_close)
                 || (entry.persisted_size >= entry.file_size
                     && entry.pending_truncate.is_none()
                     && entry.open_handles == 0);
@@ -1318,8 +1325,14 @@ impl VirtualFileSpaceBackend {
             }
         }
         if let Some(info) = basic {
-            let rw = self.write_pool.lock().unwrap().get_or_open_rw(slot_id, &path).ok();
-            apply_basic_info_to_disk(&path, &info, rw.as_deref())?;
+            // Never hold the pool lock across an SMB open for a timestamp.
+            // Use short-lived handles for files that have already been evicted.
+            let rw = self.write_pool.lock().unwrap().entries.iter()
+                .find(|(id, _, _)| *id == slot_id)
+                .map(|(_, file, _)| Arc::clone(file));
+            let rw = rw.or_else(|| OpenOptions::new().read(true).write(true).open(&path).ok().map(Arc::new));
+            apply_basic_info_to_disk(&path, &info, rw.as_deref())
+                .map_err(|e| self.slot_error(slot_id, "设置时间及属性", e))?;
             let disk_mtime = rw
                 .as_ref()
                 .and_then(|f| f.metadata().ok())
@@ -1340,6 +1353,39 @@ impl VirtualFileSpaceBackend {
         Ok(())
     }
 
+    // Only independent files may overlap. Join every worker even on failure;
+    // the caller cannot acknowledge any dirty data until all syncs succeed.
+    fn for_each_file<T: Sync>(
+        &self, files: &[T], action: impl Fn(&T) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        let run = |items: &[T]| {
+            let mut first_error = None;
+            for item in items {
+                if let Err(error) = action(item) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        };
+        if !self.network_share || files.len() < 8 {
+            return run(files);
+        }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            let mut result = Ok(());
+            for group in files.chunks(files.len().div_ceil(4)) {
+                match std::thread::Builder::new().spawn_scoped(scope, move || run(group)) {
+                    Ok(job) => jobs.push(job),
+                    Err(_) => result = result.and(run(group)),
+                }
+            }
+            for job in jobs {
+                result = result.and(job.join().unwrap_or_else(|_| Err(io::Error::other("共享文件同步线程异常"))));
+            }
+            result
+        })
+    }
+
     fn sync_pending_items(&self, flush_all_truncates: bool, max_files: usize) -> io::Result<bool> {
         let files: Vec<_> = {
             let reg = self.registry.read().unwrap();
@@ -1350,27 +1396,25 @@ impl VirtualFileSpaceBackend {
             }).take(max_files).collect()
         };
         let more_ready = files.len() == max_files;
-        let mut first_error = None;
-        for slot_id in files {
+        self.for_each_file(&files, |&slot_id| {
             let _gate = self.io_gate.read().unwrap();
-            if let Err(error) = self.sync_file_metadata(slot_id, flush_all_truncates) {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(more_ready), Err)
+            self.sync_file_metadata(slot_id, flush_all_truncates)
+        })?;
+        Ok(more_ready)
     }
 
     fn write_source(&self, offset: u64, data: &[u8], write_back: bool) -> io::Result<()> {
         let _gate = self.io_gate.read().unwrap();
         let slot_id = (offset >> SLOT_SHIFT) as u32;
         let file_off = offset & SLOT_OFFSET_MASK;
-        let (path, max_len, pending_truncate, direct_overwrite) = {
+        let (path, max_len, pending_truncate, direct_overwrite, pending_time) = {
             let reg = self.registry.read().unwrap();
             match reg.by_id.get(&slot_id) {
                 Some(e) => (
                     e.full_path.clone(), e.file_size, e.pending_truncate,
                     !write_back && e.open_handles > 0 && e.pending_truncate.is_none()
                         && data.len() as u64 <= e.persisted_size.saturating_sub(file_off),
+                    e.pending_basic.as_ref().is_some_and(|info| info.wtime.is_some()),
                 ),
                 None => return Err(io::Error::new(io::ErrorKind::NotFound, "无法定位待写数据的源文件槽位")),
             }
@@ -1422,7 +1466,11 @@ impl VirtualFileSpaceBackend {
         };
 
         let end_off = file_off + write_len as u64;
-        let fresh_mtime = file.metadata().ok().map(|m| m.last_write_time());
+        let fresh_mtime = if pending_time {
+            None
+        } else {
+            file.metadata().ok().map(|m| m.last_write_time())
+        };
         {
             let mut reg = self.registry.write().unwrap();
             if let Some(entry) = reg.by_id.get_mut(&slot_id) {
@@ -1450,7 +1498,7 @@ impl VirtualFileSpaceBackend {
         if full {
             // 大批多文件回写期间分批提交，限制额外打开的文件数。
             drop(file);
-            self.sync_source_handles()?;
+            self.sync_writeback_handles()?;
         }
         Ok(())
     }
@@ -1484,7 +1532,31 @@ impl VirtualFileSpaceBackend {
         Ok(())
     }
 
-    // 引擎已经串行化回写。先快照再同步，任何失败都不能提前释放待重试的句柄。
+    // A data batch owns only its writeback handles. Keep the pool available
+    // to foreground creates, and retain all pending handles on sync failure.
+    fn sync_writeback_handles(&self) -> io::Result<()> {
+        let pending = self.pending_writebacks.lock().unwrap().clone();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<_> = pending.iter().collect();
+        self.for_each_file(&files, |&(id, file)| {
+            file.sync_data().map_err(|e| self.slot_error(*id, "同步文件数据", e))
+        })?;
+        self.pending_writebacks.lock().unwrap().retain(|id, file| {
+            !pending.get(id).is_some_and(|f| Arc::ptr_eq(f, file))
+        });
+        Ok(())
+    }
+
+    fn slot_error(&self, slot_id: u32, action: &str, error: io::Error) -> io::Error {
+        let reg = self.registry.read().unwrap();
+        match reg.by_id.get(&slot_id) {
+            Some(entry) => io::Error::new(error.kind(), format!("{action}失败（{}）：{error}", entry.full_path.display())),
+            None => error,
+        }
+    }
+
     fn sync_source_handles(&self) -> io::Result<Vec<u32>> {
         let pending = self.pending_writebacks.lock().unwrap().clone();
         let cached: HashMap<_, _> = self.write_pool.lock().unwrap().entries.iter()
@@ -1570,12 +1642,23 @@ impl BlockBackend for VirtualFileSpaceBackend {
 
     fn write_back_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.write_source(offset, data, true)
+            .map_err(|e| self.slot_error((offset >> SLOT_SHIFT) as u32, "回写文件", e))
+    }
+
+    fn sync_writebacks(&self) -> io::Result<()> {
+        self.sync_writeback_handles()?;
+        self.save_slot_table()
+    }
+
+    fn finish_flush(&self, _data_synced: bool) -> io::Result<()> {
+        self.flush()
     }
 
     fn sync_pending_metadata(&self) -> io::Result<bool> {
         // The engine holds its source-write lock for this idle pass.
         // Limit the work so a mass copy cannot leave foreground writes queued
         // behind metadata updates for the entire file registry.
+        self.sync_writeback_handles()?;
         let more_ready = self.sync_pending_items(false, 32)?;
         // 回收空闲超过 2 秒的写句柄与超过 5 秒的读句柄，防止其他设备/程序访问 NAS 或本地文件时发生句柄占用冲突！
         // 关闭写句柄后刷新对应槽位的 post-close NTFS last_write_time，杜绝下次打开误判外部修改！
@@ -1635,6 +1718,7 @@ impl BlockBackend for VirtualFileSpaceBackend {
     }
 
     fn flush(&self) -> io::Result<()> {
+        self.sync_writeback_handles()?;
         self.sync_pending_items(true, usize::MAX)?;
         let flushed_slots = self.sync_source_handles()?;
         if !flushed_slots.is_empty() {
@@ -1864,6 +1948,85 @@ mod tests {
         drop(engine);
         drop(backend);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preallocated_readonly_files_wait_for_all_data_batches() {
+        use turbocache_core::{BlockSize, CacheStrategy, CacheTaskConfig, DeferWriteConfig,
+            GatherInterval, PrefetchConfig, TargetBackendConfig};
+        let name = format!("tc-copy-{}-{}", std::process::id(), crate::state::now_unix_secs());
+        let dir = std::env::temp_dir().join(&name);
+        fs::create_dir(&dir).unwrap();
+        let source = std::env::var_os("TURBOCACHE_TEST_SHARE")
+            .map(PathBuf::from).unwrap_or_else(|| dir.clone()).join(&name);
+        fs::create_dir(&source).unwrap();
+        let mut backend = VirtualFileSpaceBackend::new(source.clone(), dir.join("slots.bin"));
+        backend.network_share = true;
+        let vfs = Arc::new(backend);
+        let cfg = CacheTaskConfig {
+            id: "copy".into(), name: "copy".into(),
+            target: TargetBackendConfig::DirectoryProxy { source_dir: source.clone(), mount_point: None },
+            block_size: BlockSize::Kb64, strategy: CacheStrategy::ReadWrite,
+            l1_size_mb: 0, l1_read_ratio_percent: None,
+            l2_enabled: true, l2_storage_path: Some(dir.join("test.tcl2")), l2_size_mb: 64, l2_auto_size: false,
+            l2_read_ratio_percent: None, l2_gather_interval: GatherInterval::Instant,
+            adaptive_write_pacing: true, l2_trim_enabled: true,
+            defer_write: DeferWriteConfig { enabled: true, latency_secs: 120, ..DeferWriteConfig::default() },
+            prefetch: PrefetchConfig::default(),
+        };
+        let engine = CacheEngine::new(cfg, Arc::clone(&vfs) as Arc<dyn BlockBackend>).unwrap();
+        let time = 133_000_000_000_000_000;
+        let mut cases = Vec::new();
+        let started = std::time::Instant::now();
+        // More than 256 blocks and more than the handle pool can retain.
+        for i in 0..270 {
+            let name = format!("{i}.bin");
+            let path = source.join(&name);
+            let data = vec![(i % 251 + 1) as u8; 64 + i * 3];
+            let len = data.len() as u64;
+            let file = File::create_new(&path).unwrap();
+            file.set_len(len).unwrap();
+            let id = vfs.resolve_slot(&name, &path, len, 0);
+            vfs.register_write_handle(id, Arc::new(file));
+            let off = VirtualFileSpaceBackend::virtual_offset(id, 0);
+            engine.write(off, &data).unwrap();
+            vfs.record_pending_basic_info(id, Some(0x21), None, None, Some(time));
+            cases.push((path, data));
+        }
+        assert!(vfs.read_pool.lock().unwrap().entries.is_empty(), "full-file writes must not read the source");
+        let last = &cases.last().unwrap().0;
+        let last_id = vfs.resolve_slot("269.bin", last, cases.last().unwrap().1.len() as u64, time);
+        vfs.acquire_open_handle(last_id);
+        let copied = started.elapsed();
+        engine.flush_all().unwrap();
+        assert!(!fs::metadata(last).unwrap().permissions().readonly());
+        // A writer can continue after a flush. Preserve the existing tail.
+        engine.write(VirtualFileSpaceBackend::virtual_offset(last_id, 0), b"ok").unwrap();
+        cases.last_mut().unwrap().1[..2].copy_from_slice(b"ok");
+        vfs.release_open_handle(last_id);
+        engine.flush_all().unwrap();
+        eprintln!("270 files: copy {copied:?}, incl. flush {:?}", started.elapsed());
+        assert_eq!(engine.metrics_snapshot().l2_dirty_blocks, 0);
+        assert!(vfs.registry.read().unwrap().pending_metadata.is_empty());
+        engine.shutdown().unwrap();
+        drop(engine);
+        drop(vfs);
+        let mut failures = Vec::new();
+        for (path, data) in cases {
+            let meta = fs::metadata(&path).unwrap();
+            if fs::read(&path).unwrap() != data || !meta.permissions().readonly()
+                || meta.last_write_time().abs_diff(time) >= 20_000_000
+            {
+                failures.push(path.clone());
+            }
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&path, perms).unwrap();
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(source).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(failures.is_empty(), "incorrect data, permissions or time: {:?}", failures.first());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -636,15 +636,12 @@ unsafe extern "system" fn cb_create(
                 .read(true)
                 .write(true)
                 .create_new(true)
+                .attributes(immediate_attrs)
                 .open(&full_path)
             {
                 Ok(f) => f,
                 Err(e) => return io_err_to_ntstatus(e),
             };
-            if immediate_attrs != 0 && immediate_attrs != FILE_ATTRIBUTE_NORMAL {
-                let wide: Vec<u16> = full_path.as_os_str().encode_wide().chain(Some(0)).collect();
-                let _ = SetFileAttributesW(wide.as_ptr(), immediate_attrs);
-            }
             let m = match f.metadata() {
                 Ok(m) => m,
                 Err(e) => return io_err_to_ntstatus(e),

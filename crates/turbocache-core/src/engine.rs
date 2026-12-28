@@ -1197,7 +1197,7 @@ impl CacheEngine {
                     merged_blocks.push((bid, full));
                     pos += chunk_len;
                 }
-                self.backend.flush()?;
+                self.backend.sync_writebacks()?;
                 self.metrics
                     .normal_flushed_bytes
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -1235,14 +1235,7 @@ impl CacheEngine {
             let chunk_len = (block_size - in_block_off).min(data.len() - pos);
             let slice = &data[pos..pos + chunk_len];
 
-            // 准备完整的目标块数据（如果是部分块写入，需先 Read-Modify-Write）
-            let full_block = if in_block_off == 0 && chunk_len == block_size {
-                slice.to_vec()
-            } else {
-                let mut existing = self.fetch_block_for_rmw(block_id, block_size)?;
-                existing[in_block_off..in_block_off + chunk_len].copy_from_slice(slice);
-                existing
-            };
+            let full_block = self.merge_deferred_block(block_id, block_size, in_block_off, slice)?;
 
             let mut urgent_needed = false;
             {
@@ -1318,7 +1311,7 @@ impl CacheEngine {
                         .as_ref()
                         .is_some_and(|l2| l2.is_dirty(block_id));
                     if l2_has_dirty {
-                        self.backend.flush()?;
+                        self.backend.sync_writebacks()?;
                     }
                     self.metrics
                         .urgent_flushed_bytes
@@ -1337,7 +1330,26 @@ impl CacheEngine {
         Ok(())
     }
 
-    /// L2 SSD 延迟写缓存写入路径：无需 L1 内存，批量合并直写本地高速 SSD，后台 2MB 顺序聚合刷回 NAS/机械盘！
+    fn merge_deferred_block(
+        &self, bid: u64, block_size: usize, within: usize, bytes: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if within == 0 && bytes.len() == block_size {
+            return Ok(bytes.to_vec());
+        }
+        // Explorer often preallocates the entire file. If this write covers
+        // every valid byte in its final block, no old bytes need fetching.
+        let start = bid * block_size as u64;
+        let mut block = if within == 0
+            && self.backend.readable_end_for_offset(start) <= start.saturating_add(bytes.len() as u64)
+        {
+            vec![0; block_size]
+        } else {
+            self.fetch_block_for_rmw(bid, block_size)?
+        };
+        block[within..within + bytes.len()].copy_from_slice(bytes);
+        Ok(block)
+    }
+
     fn write_to_l2_defer(&self, offset: u64, data: &[u8], block_size: usize) -> io::Result<()> {
         let now = Instant::now();
         // 1. 组装本次写入覆盖的全部完整块（对齐块直接零拷贝切片，仅头尾非对齐块做 RMW）
@@ -1348,13 +1360,7 @@ impl CacheEngine {
             let bid = cur_off / block_size as u64;
             let in_off = (cur_off % block_size as u64) as usize;
             let chunk_len = (block_size - in_off).min(data.len() - pos);
-            let full = if in_off == 0 && chunk_len == block_size {
-                data[pos..pos + chunk_len].to_vec()
-            } else {
-                let mut existing = self.fetch_block_for_rmw(bid, block_size)?;
-                existing[in_off..in_off + chunk_len].copy_from_slice(&data[pos..pos + chunk_len]);
-                existing
-            };
+            let full = self.merge_deferred_block(bid, block_size, in_off, &data[pos..pos + chunk_len])?;
             owned_blocks.push((bid, full));
             pos += chunk_len;
         }
@@ -1436,7 +1442,7 @@ impl CacheEngine {
             flushed_bytes += merged.len() as u64;
             i = j;
         }
-        self.backend.flush()?;
+        self.backend.sync_writebacks()?;
         self.metrics
             .urgent_flushed_bytes
             .fetch_add(flushed_bytes, Ordering::Relaxed);
@@ -1540,7 +1546,7 @@ impl CacheEngine {
                             &block[..]
                         };
                         self.backend.write_back_at(head_bid * block_size, write_slice)?;
-                        self.backend.flush()?;
+                        self.backend.sync_writebacks()?;
                         let mut g = self.inner.lock().unwrap();
                         if let Some(ref mut l2) = g.l2 {
                             l2.discard_block(head_bid)?;
@@ -1629,7 +1635,7 @@ impl CacheEngine {
                         }
                     } else {
                         self.backend.write_back_at(tail_bid * block_size, &block)?;
-                        self.backend.flush()?;
+                        self.backend.sync_writebacks()?;
                         let mut g = self.inner.lock().unwrap();
                         if let Some(ref mut l2) = g.l2 {
                             l2.discard_block(tail_bid)?;
@@ -1771,7 +1777,7 @@ impl CacheEngine {
         let mut flushed = 0;
         if !l1_candidates.is_empty() {
             flushed = self.flush_block_ids(&l1_candidates, block_size, free_on_written, false, || {
-                self.backend.flush()
+                self.backend.sync_writebacks()
             })?;
         }
         let mut synced_backend = flushed > 0;
@@ -1784,9 +1790,7 @@ impl CacheEngine {
             }
         }
         drop(_l2_pin);
-        if !synced_backend {
-            self.backend.flush()?;
-        }
+        self.backend.finish_flush(synced_backend)?;
         Ok(flushed)
     }
 
@@ -2122,7 +2126,7 @@ impl CacheEngine {
             if pending_pairs.is_empty() {
                 return Ok(());
             }
-            if let Err(err) = self.backend.flush() {
+            if let Err(err) = self.backend.sync_writebacks() {
                 self.metrics.record_flush_error(err.to_string());
                 return Err(err);
             }
@@ -2471,7 +2475,7 @@ impl CacheEngine {
                         if pending_pairs.is_empty() {
                             return;
                         }
-                        let res = backend.flush().and_then(|_| {
+                        let res = backend.sync_writebacks().and_then(|_| {
                             let mut g = inner.lock().unwrap();
                             if let Some(ref mut l2) = g.l2 {
                                 l2.mark_dirty_flushed_batch(pending_pairs, free_on_written)?;
@@ -2601,14 +2605,23 @@ impl CacheEngine {
                     && !flush_backoff_until.is_some_and(|u| Instant::now() < u)
                 {
                     last_meta_sync = Instant::now();
-                    match backend.sync_pending_metadata() {
-                        Ok(more) => {
+                    // Preallocated files already have their final length even
+                    // when all their data is still dirty. Never publish a
+                    // read-only attribute while a writeback is outstanding.
+                    let dirty = {
+                        let g = inner.lock().unwrap();
+                        g.l1.dirty_block_count() != 0
+                            || g.l2.as_ref().is_some_and(|l2| l2.dirty_block_count() != 0)
+                    };
+                    match (!dirty).then(|| backend.sync_pending_metadata()) {
+                        None => more_metadata_ready = false,
+                        Some(Ok(more)) => {
                             more_metadata_ready = more;
                             if let Some(previous) = metadata_retry.take() {
                                 metrics.clear_matching_flush_error(&previous);
                             }
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             more_metadata_ready = false;
                             let message = format!("同步源文件元数据失败：{err}");
                             metrics.record_flush_error(message.clone());
